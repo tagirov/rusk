@@ -143,7 +143,7 @@ fn write_new_file(to: &Path, template: &fs::Metadata, fill: Fill<'_>) -> io::Res
             Ok(())
         }
         Err(e) => {
-            let _ = fs::remove_file(to);
+            let _ = retry_if_refused(|| fs::remove_file(to));
             Err(e)
         }
     }
@@ -203,7 +203,7 @@ fn retry_if_refused(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()
     let mut result = action();
     for _ in 1..attempts {
         match &result {
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(e) if is_refusal(e) => {
                 std::thread::sleep(Duration::from_millis(20));
                 result = action();
             }
@@ -211,6 +211,16 @@ fn retry_if_refused(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()
         }
     }
     result
+}
+
+/// Which error it is depends on whether the file is the one to be replaced
+/// or the one to be moved or removed. There is no `ErrorKind` for the
+/// latter.
+fn is_refusal(error: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
 }
 
 fn replace(
@@ -366,6 +376,8 @@ pub(crate) struct Claim {
     /// The file as it was then: `made` by the clock of the file system, and
     /// who this writer is.
     as_made: Option<fs::Metadata>,
+    /// Earlier claims of this writer whose files could not be removed yet.
+    left: Vec<(u64, TempFile)>,
 }
 
 /// Somebody else's [`Claim`], as the directory shows it.
@@ -424,13 +436,20 @@ impl Claim {
             id,
             unlocked,
             content: None,
+            left: Vec::new(),
         })
     }
 
     /// Takes this claim back and makes another one on the same database.
     pub(crate) fn renew(mut self) -> io::Result<Self> {
         self.withdraw();
-        Self::at(self.place, self.unlocked, unique)
+        if self.temp.is_armed() {
+            self.left.push((self.id, self.temp));
+        }
+        Ok(Self {
+            left: self.left,
+            ..Self::at(self.place, self.unlocked, unique)?
+        })
     }
 
     /// Takes the claim back; what it knows about the place is kept for the
@@ -464,6 +483,10 @@ impl Claim {
             };
             let ClaimFile { id, unlocked, part } = file;
             if id == self.id {
+                continue;
+            }
+            if self.left.iter().any(|(left, _)| *left == id) {
+                let _ = fs::remove_file(entry.path());
                 continue;
             }
             if part == Part::CalledOff {
@@ -709,7 +732,7 @@ impl Claim {
             io::Write::write_all(&mut database, rest)?;
             database.sync_all()?;
         }
-        let _ = fs::remove_file(&copy);
+        let _ = retry_if_refused(|| fs::remove_file(&copy));
         Ok(if rest.is_empty() { CutOff::Done } else { CutOff::Completed })
     }
 
@@ -796,7 +819,7 @@ impl Claim {
             // under both its names: whoever called it off too late has left
             // it here.
             self.temp.remove();
-            let _ = fs::remove_file(&away);
+            let _ = retry_if_refused(|| fs::remove_file(&away));
         } else if temp.exists() || away.exists() {
             // To be kept, but it could not get another name. Without the
             // marker the next save would remove it; with it, that one
@@ -1214,9 +1237,15 @@ impl TempFile {
         open_to_look(self.path()).is_ok()
     }
 
+    /// Removes the file. One that cannot be removed now is tried again when
+    /// this is dropped.
     fn remove(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
+        let Some(path) = &self.path else {
+            return;
+        };
+        match retry_if_refused(|| fs::remove_file(path)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => self.disarm(),
         }
     }
 
@@ -1941,6 +1970,68 @@ pub(crate) mod tests {
         assert!(claim.rivals().unwrap().is_empty());
         drop(claim);
         assert_eq!(names_in(dir.path()), [""; 0]);
+    }
+
+    /// A claim taken back whose file could not be removed (somebody has it
+    /// open, on Windows) is not taken for another writer's, and goes as soon
+    /// as it can.
+    #[test]
+    fn a_writer_does_not_wait_for_a_claim_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let claim = claim_on(&path);
+        let (id, first) = (claim.id(), claim.temp.path().to_path_buf());
+        let mut claim = claim.renew().unwrap();
+        assert!(!first.exists() && claim.left.is_empty());
+
+        fs::write(&first, "").unwrap();
+        let temp = TempFile {
+            path: Some(first.clone()),
+        };
+        claim.left.push((id, temp));
+        assert!(claim.rivals().unwrap().is_empty());
+        assert!(!first.exists());
+    }
+
+    /// Opened the way an antivirus does it: whoever wants to remove or
+    /// rename the file is refused until it is closed again.
+    #[cfg(windows)]
+    fn held_open(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap()
+    }
+
+    /// What is held open for a moment only is removed all the same, and what
+    /// stays open for longer is remembered.
+    #[test]
+    #[cfg(windows)]
+    fn a_file_somebody_has_open_is_removed_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut claim = claim_on(&path);
+        claim.file = None;
+        let first = claim.temp.path().to_path_buf();
+        let held = held_open(&first);
+        assert!(is_refusal(&fs::remove_file(&first).unwrap_err()));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(held);
+            });
+            claim.withdraw();
+        });
+        assert!(!first.exists() && !claim.temp.is_armed());
+
+        let mut claim = claim_on(&path);
+        claim.file = None;
+        let first = claim.temp.path().to_path_buf();
+        let held = held_open(&first);
+        let claim = claim.renew().unwrap();
+        assert!(first.exists() && claim.rivals().unwrap().is_empty());
+        drop(held);
+        assert!(claim.rivals().unwrap().is_empty());
+        assert!(!first.exists());
     }
 
     /// The database changed after the content was written, so the save is

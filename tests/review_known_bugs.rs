@@ -2859,6 +2859,109 @@ fn r12_parallel_adds_lose_nothing() {
     assert_eq!(ids, (1..=N as u64).collect::<Vec<_>>(), "ids must be 1..=N, each once");
 }
 
+/// Where the filesystem has no locks (some network disks), parallel `rusk
+/// add` processes used to drop each other's tasks: every one of them exited
+/// 0 and said "Added task", and two thirds of the tasks were not there. A
+/// directory in the place of the lock file makes for the same: no process
+/// gets a lock.
+#[test]
+fn parallel_adds_lose_nothing_without_a_lock() {
+    const WRITERS: usize = 6;
+    const EACH: usize = 6;
+    let sb = Sandbox::with_db("[]");
+    let dir = sb.db_dir();
+    fs::create_dir(dir.join("tasks.json.lock")).unwrap();
+
+    std::thread::scope(|scope| {
+        for w in 0..WRITERS {
+            let sb = &sb;
+            scope.spawn(move || {
+                for n in 0..EACH {
+                    let out = sb.cmd().args(["add", &format!("w{w}n{n}")]).output().unwrap();
+                    assert!(out.status.success(), "w{w}n{n}: {}", stderr_of(&out));
+                    assert_eq!(stderr_of(&out), "", "w{w}n{n} had something to complain about");
+                }
+            });
+        }
+    });
+
+    let tasks = db_tasks(&sb);
+    let mut texts: Vec<_> = tasks.iter().map(|t| t["text"].as_str().unwrap()).collect();
+    texts.sort_unstable();
+    let wanted: Vec<_> = (0..WRITERS)
+        .flat_map(|w| (0..EACH).map(move |n| format!("w{w}n{n}")))
+        .collect();
+    assert_eq!(texts, wanted, "a confirmed task is not in the database");
+    let mut ids: Vec<u64> = tasks.iter().map(|t| t["id"].as_u64().unwrap()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, (1..=(WRITERS * EACH) as u64).collect::<Vec<_>>());
+    assert_eq!(names_in(&dir), ["tasks.json", "tasks.json.backup"]);
+}
+
+/// A save that gets stuck for longer than the others wait for it (ten
+/// seconds) used to overwrite what they had saved meanwhile, and both sides
+/// said "Added task". The process is stopped in the middle of its save,
+/// with the lock in its hands, and goes on once another one is through.
+#[test]
+#[cfg(unix)]
+fn a_save_that_got_stuck_does_not_overwrite_what_was_saved_meanwhile() {
+    let signal = |child: &std::process::Child, name: &str| {
+        let sent = std::process::Command::new("kill").args([name, &child.id().to_string()]).status().unwrap();
+        assert!(sent.success(), "kill {name}");
+    };
+    // Its temp file is there from the start of the save to its end. A big
+    // database makes that long enough to be seen.
+    let filler = "x".repeat(4000);
+    let tasks: Vec<_> = (1..=2000)
+        .map(|id| serde_json::json!({ "id": id, "text": format!("{id} {filler}"), "done": false }))
+        .collect();
+    let content = serde_json::to_string(&tasks).unwrap();
+    let mut caught = None;
+    for _ in 0..20 {
+        let sb = Sandbox::with_db(&content);
+        let is_saving = || names_in(&sb.db_dir()).iter().any(|name| {
+            name.strip_prefix("tasks.json.").is_some_and(|rest| rest.len() == 20 && rest.ends_with(".tmp"))
+        });
+        let mut stuck = sb
+            .cmd()
+            .args(["add", "from the stuck one"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        while !is_saving() && stuck.try_wait().unwrap().is_none() {}
+        if stuck.try_wait().unwrap().is_none() {
+            signal(&stuck, "-STOP");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if is_saving() {
+                caught = Some((sb, stuck));
+                break;
+            }
+            signal(&stuck, "-CONT");
+        }
+        stuck.wait().unwrap();
+    }
+    let (sb, stuck) = caught.expect("no save could be stopped half-way in 20 attempts");
+
+    let started = std::time::Instant::now();
+    let next = sb.cmd().args(["add", "from the next one"]).output().unwrap();
+    let waited = started.elapsed().as_secs();
+    signal(&stuck, "-CONT");
+    let stuck = stuck.wait_with_output().unwrap();
+
+    assert!(next.status.success(), "{}", stderr_of(&next));
+    assert!((9..30).contains(&waited), "waited for {waited} s");
+    assert!(stderr_of(&next).contains("saving without waiting any longer"), "{}", stderr_of(&next));
+    assert!(stuck.status.success(), "{}", stderr_of(&stuck));
+    assert!(stdout_of(&next).contains("2001"), "{}", stdout_of(&next));
+    assert!(stdout_of(&stuck).contains("2002"), "{}", stdout_of(&stuck));
+    let tasks = db_tasks(&sb);
+    assert_eq!(tasks.len(), 2002);
+    assert_eq!(text_of(&tasks, 2001), "from the next one");
+    assert_eq!(text_of(&tasks, 2002), "from the stuck one");
+    assert_eq!(names_in(&sb.db_dir()), ["tasks.json", "tasks.json.backup"]);
+}
+
 /// A debug build seeds sample tasks into an empty database. Several first
 /// runs at once all find it empty; the seeding used to be a plain save, so
 /// all but one of them failed with "changed by another process".

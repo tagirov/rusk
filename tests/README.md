@@ -235,8 +235,12 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
   binary (file databases only: a debug binary ignores `RUSK_DB`), and, for
   SQLite across processes, the test binary starting itself as a worker
   (`r12_sqlite_worker`, a no-op unless `RUSK_R12_WORKER_DB` is set).
-- **R14**: the write path in `src/atomic.rs`, the writer lock in
-  `src/lock.rs`.
+- **R14**: the write path in `src/atomic.rs`; what keeps writers apart in
+  `src/lock.rs`, with threads and a shortened patience. The two losses it
+  closed are also staged with whole processes in `review_known_bugs.rs`: a
+  directory in the place of the lock file takes the lock away from
+  everybody, and `SIGSTOP` holds a writer in the middle of its save (that
+  test waits out the real ten seconds).
 - **R16**: the page script of `rusk serve` (`src/web/template.html`) has no
   in-repo harness. The API under it is covered by `web_tests.rs` and the
   unit tests of `src/web/api.rs`; the page itself was checked black-box in

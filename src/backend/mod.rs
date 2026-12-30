@@ -526,7 +526,7 @@ impl Backend {
         // Writers stay out from the look at the current database to its
         // replacement: what gets replaced is exactly what was kept as
         // `.before_restore`. (SQLite guards its own write, see `sqlite`.)
-        let _lock = match self {
+        let mut lock = match self {
             Backend::File(b) => Some(b.lock()?),
             #[cfg(any(
                 feature = "backend-sqlite",
@@ -616,8 +616,10 @@ impl Backend {
             }
         }
 
-        let replaced = match (self, &backup.raw) {
-            (Backend::File(b), Some(raw)) => b.write_raw(raw, backup.tasks.len(), Change::Restore),
+        let replaced = match (self, &backup.raw, &mut lock) {
+            (Backend::File(b), Some(raw), Some(lock)) => {
+                b.write_raw(lock, raw, backup.tasks.len(), Change::Restore)
+            }
             _ => self.write(&backup.tasks, Change::Restore),
         };
         if let Err(e) = replaced {

@@ -34,8 +34,8 @@ src/
 ├── args.rs              # Clap structs: Cli, Command, CompletionAction, SyncDirection
 ├── model.rs             # Task struct (serde, chrono); normalize: the rules every list read from storage follows
 ├── storage.rs           # TaskManager: CRUD over a Backend; every change is an `update` (read-modify-write)
-├── atomic.rs            # The one local write path: unique temp + fsync + rename, mode/owner kept
-├── lock.rs              # Advisory writer lock of a file database (`<db>.lock`)
+├── atomic.rs            # The one local write path: unique temp + fsync + rename, mode/owner kept; Claim: the database's, step by step
+├── lock.rs              # Keeps the writers of a file database apart: the lock (`<db>.lock`) and the claims
 ├── revision.rs          # Content identities: file fingerprint, task-list revision (ETag, sync hash)
 ├── width.rs             # Text measured in terminal cells: grapheme clusters, wide chars, cut points
 ├── printable.rs         # Task text on its way to a terminal: control characters escaped
@@ -606,8 +606,25 @@ Check and write are one step:
 
 - A file database is written under an exclusive advisory lock on
   `<db>.lock` (`lock.rs`): an empty file that stays in place, released by
-  the OS with the process, skipped with a warning after 10 s or where
-  locking is unsupported (the content check still applies).
+  the OS with the process. The lock only makes the writers queue. A holder
+  that is stuck is waited for 10 s, and some filesystems have no lock, or
+  none that reaches other machines, so no save relies on it.
+- What it relies on is its claim (`atomic::Claim`), the temp file the new
+  content goes to: create it, look for the claims of other writers, wait
+  until those are gone, check that the database still holds what the change
+  was made from, rename. Of two writers the later one sees the claim of the
+  earlier one, or what it wrote. One look is enough: whoever comes after it
+  sees this claim and waits in turn. Of two that see each other the one
+  with the higher digits makes way, it takes its claim back until the other
+  is done.
+- A claim that stays for 10 s (2 s if it was made under the lock, which its
+  maker has let go of) is called off by taking the file away: the rename of
+  a stuck writer then fails, whenever it comes, and the save starts over.
+  The outcome does not depend on how long anything takes.
+- Names: `<db>.<hex>.tmp`, `<db>.<hex>.unlocked.tmp` for a claim made
+  without the lock, `….inplace.tmp` for the marker of a database that cannot
+  be renamed over (a bind mount) and is being rewritten, which nobody calls
+  off, and `….gone.tmp` for a claim that was called off, until it is removed.
 - SQLite uses `BEGIN IMMEDIATE`, and notices when the path was made to name
   another file than the one its kept connection has open. The `.backup`
   copy is SQLite's own image of the database, made through the connection
@@ -618,7 +635,8 @@ Check and write are one step:
   growing pause.
 - ssh has neither lock nor compare-and-swap: content read more than ~2 s
   ago (an editor or prompt sat in between) is read again and compared
-  before the write.
+  before the write. Its temp file on the remote has the name of a claim,
+  so that a rusk running there waits for it.
 - The `.backup` rotation and the git commit happen inside that step, after
   the staleness check, so a refused save leaves the backup alone.
 

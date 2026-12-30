@@ -259,8 +259,9 @@ A zero-config alternative is [Tailscale](https://tailscale.com): bind
 The CLI and the web UI can be used side by side:
 
 - Every request, like every CLI command, applies its change to the database
-  as it is at that moment (a file database is written under a lock,
-  `tasks.json.lock`), so neither overwrites the other.
+  as it is at that moment, and saves take turns (see
+  [Concurrent writers](STORAGE.md#concurrent-writers)), so neither
+  overwrites the other.
 - The page additionally tells the server which state of a task it is
   showing (see `If-Match` in the [API](#api)). If that task was changed
   elsewhere since, or deleted and its id given to a new task (so row 3 is a
@@ -434,7 +435,7 @@ and sends them to the remote, unless the remote has changed too.
 - Pull is a remote `cat`, fenced so that whatever the remote login shell
   prints of its own (a banner, an `echo` in an rc file) cannot end up in the
   database.
-- Push streams the file to a temp sibling of its own (`<path>.<hex>.tmp`),
+- Push streams the file to a temp sibling of its own (`<path>.<hex>.unlocked.tmp`),
   checks that every byte arrived, keeps the previous content as
   `<path>.backup` and `mv`s the new one into place. A transfer that ends
   early leaves the remote file exactly as it was and takes its temp file

@@ -435,8 +435,10 @@ Details in [STORAGE.md](STORAGE.md#remote-and-git-backed-databases).
 - A database that cannot be read is never taken for an empty one. The
   command stops instead of saving zero tasks over your data.
 - Commands running at the same time (two terminals, a cron job, `rusk serve`)
-  all take effect. Saves take turns on a lock, and every change is applied to
-  the database as it is at the moment of the save.
+  all take effect. Saves take turns, also on a disk without file locks, and
+  every change is applied to the database as it is at the moment of the save.
+  A save that got stuck does not hold up the others for more than ten
+  seconds, and does not overwrite theirs when it goes on.
 - A command that changes nothing writes nothing.
 
 Details in [STORAGE.md](STORAGE.md#data-safety).

@@ -291,7 +291,8 @@ Reads and writes the remote file over the system `ssh`: keys, agent and
   `rusk sync`.
 - There is no lock on the remote side. After an editor or a prompt the file
   is read again and compared before it is replaced, which leaves a window of
-  one round trip.
+  one round trip. (A `rusk` running on the remote itself waits for a
+  transfer that is under way.)
 
 ### git_backend
 
@@ -352,6 +353,19 @@ copy.
   when it started.
 - Saves of a file database take turns on a writer lock, `tasks.json.lock`,
   an empty file that stays next to the database.
+- A save that is stuck (a stopped process, a disk that does not answer) is
+  waited for ten seconds; then the others go ahead of it, with a warning.
+  The stuck one notices when it moves again and applies its change to what
+  has been saved in the meantime.
+- Saves take turns without the lock as well, where the filesystem has none
+  or keeps it to one machine (network disks): the temp file of a save,
+  `tasks.json.<hex>.tmp`, tells the others that somebody is at it. Between
+  machines that is as good as the disk is at showing one of them what the
+  other has just written. Where there is a choice, one `rusk serve` with
+  the others [connected to it](#remote-and-git-backed-databases) is the
+  safer way to share a database.
+- A save waits for a minute at the most. If the database is never free for
+  that long, the command says that nothing was saved.
 - A command that changes nothing writes nothing (no backup rotation
   either).
 - `rusk edit` in the editor saves each task as soon as you press Ctrl+S. If
@@ -362,8 +376,10 @@ copy.
   error instead.
 - `rusk rm` deletes what you confirmed. A task that was changed, or deleted
   and its id reused, while the prompt was waiting is reported instead.
-- Anything else that writes the file (an editor, a sync tool) is noticed as
-  well, but without the lock there is a window of a few milliseconds.
+- Anything else that writes the file (an editor, a sync tool) knows of none
+  of this. What it wrote is noticed up to the moment the file is replaced,
+  and the change is applied to that; a window of well under a millisecond
+  remains.
 
 ### Restore
 

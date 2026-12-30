@@ -400,7 +400,9 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 /// - a directory in place of the database is named, not silently filled
 ///   with a `tasks.json/tasks.json.tmp`;
 /// - the temp file carries a per-call suffix, so two writers never share
-///   one, and it is removed whenever it is not renamed away;
+///   one, and it is removed whenever it is not renamed away. Its name is
+///   the one rusk on the remote gives to a save without the lock (see
+///   `lock`): it waits for this one to end;
 /// - the `.backup` copy is best effort: it is not worth losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
@@ -418,7 +420,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
-        "tmp=$dst.$4.tmp; ",
+        "tmp=$dst.$4.unlocked.tmp; ",
         "cat > \"$tmp\" || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",

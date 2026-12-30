@@ -19,12 +19,17 @@
 //! `<name>.<16 hex digits>.tmp` file behind. It is never read; the next
 //! successful write of the same file removes such leftovers once they are
 //! an hour old.
+//!
+//! The database goes through the same steps one by one ([`Claim`]): its
+//! temp file is also what keeps two writers from dropping each other's
+//! changes, see [`crate::lock`].
 
+use crate::revision::Fingerprint;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Where the permissions of a file rusk names itself come from. Unix only;
 /// other platforms keep their default.
@@ -52,29 +57,15 @@ pub enum Replaced {
     Streamed,
 }
 
-/// Replaces a file the user keeps their data in: the database.
-///
-/// A symlink of the user's own is followed, so the link survives and the
-/// file it points to is replaced; a dangling link, or one that belongs to
-/// another user, is an error. The mode of the replaced file is kept. Where
-/// a rename cannot replace the destination (a bind-mounted file) it is
-/// rewritten in place, see [`Replaced::InPlace`]; a failure that a rewrite
-/// would hit as well (disk full, no temp file possible) is returned with
-/// the old content untouched.
-pub fn replace_user_file(path: &Path, data: &[u8]) -> io::Result<Replaced> {
-    replace(path, Perms::Keep, Trust::UserData, &REAL, &mut |out| {
-        io::Write::write_all(out, data)
-    })
-}
-
 /// Replaces a file rusk generates at a path the user chose: `rusk gen -o`.
 ///
-/// Like [`replace_user_file`], but the content can be generated again, so
-/// getting it there matters more than how: a file in a directory that does
-/// not allow a temp file next to it (a page pre-created for the user in a
-/// root-owned web root) is rewritten in place.
+/// A symlink of the user's own is followed and the mode of the replaced file
+/// kept, as for the database (see [`Claim`]). But the content can be
+/// generated again, so getting it there matters more than how: a file in a
+/// directory that does not allow a temp file next to it (a page pre-created
+/// for the user in a root-owned web root) is rewritten in place.
 pub fn replace_output_file(path: &Path, data: &[u8]) -> io::Result<Replaced> {
-    replace(path, Perms::Keep, Trust::UserOutput, &REAL, &mut |out| {
+    replace(path, Perms::Keep, Trust::UserNamed, &REAL, &mut |out| {
         io::Write::write_all(out, data)
     })
 }
@@ -157,25 +148,14 @@ fn write_new_file(to: &Path, template: &fs::Metadata, fill: Fill<'_>) -> io::Res
     }
 }
 
-/// Whether the destination name can be trusted to be what the user meant,
-/// and how much a degraded write is worth.
+/// Whether the destination name can be trusted to be what the user meant.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Trust {
-    /// The user named this path and keeps data there: follow their
-    /// symlink, tolerate a destination that cannot be renamed over, but
-    /// never start a write that cannot be completed safely.
-    UserData,
-    /// The user named this path for generated output: as above, and a
-    /// plain rewrite is fine where no temp file can be created.
-    UserOutput,
+    /// The user named this path: follow their symlink, tolerate a
+    /// destination that cannot be renamed over.
+    UserNamed,
     /// rusk derived this name: whatever sits there may have been planted.
     OwnName,
-}
-
-impl Trust {
-    fn user_named(self) -> bool {
-        self != Trust::OwnName
-    }
 }
 
 /// Where the mode of the new file comes from (see [`Mode`]).
@@ -208,16 +188,20 @@ const REAL: Hooks = Hooks {
 type Fill<'a> = &'a mut dyn FnMut(&mut File) -> io::Result<()>;
 
 fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
-    // Windows refuses to replace a file that another process holds open
-    // without delete sharing (an antivirus scan, an indexer, a reader).
-    // That is momentary, so retry briefly before giving up on the rename.
+    retry_if_refused(|| fs::rename(from, to))
+}
+
+/// Windows refuses to replace or remove a file that another process holds
+/// open without delete sharing (an antivirus scan, an indexer, a reader).
+/// That is momentary, so it is tried again briefly before giving up.
+fn retry_if_refused(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     let attempts = if cfg!(windows) { 10 } else { 1 };
-    let mut result = fs::rename(from, to);
+    let mut result = action();
     for _ in 1..attempts {
         match &result {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 std::thread::sleep(Duration::from_millis(20));
-                result = fs::rename(from, to);
+                result = action();
             }
             _ => break,
         }
@@ -232,25 +216,13 @@ fn replace(
     hooks: &Hooks,
     fill: Fill<'_>,
 ) -> io::Result<Replaced> {
-    if trust.user_named() && is_special_file(path) {
-        let mut out = OpenOptions::new().write(true).open(path)?;
-        fill(&mut out)?;
-        return Ok(Replaced::Streamed);
+    if trust == Trust::UserNamed && is_special_file(path) {
+        return stream_into(path, fill);
     }
-    let (dest, followed_link) = if trust.user_named() {
-        resolve_symlink(path)?
-    } else {
-        (path.to_path_buf(), None)
-    };
-    let name = dest.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("'{}' has no file name", dest.display()),
-        )
-    })?;
-    let dir = parent_dir(&dest);
+    let place = Place::of(path, trust)?;
+    let (dest, dir) = (&place.path, place.dir());
 
-    let replaced = replaced_file_metadata(&dest, trust);
+    let replaced = replaced_file_metadata(dest, trust);
     // Never readable more widely than the final mode, not even while the
     // content is being written: only a brand-new `Keep` file is created
     // with the umask default it will end up with anyway.
@@ -262,23 +234,18 @@ fn replace(
     };
 
     // `file` is declared last, so it is closed before `temp` removes it.
-    let (mut temp, mut file) = match create_temp(dir, name, create_mode, hooks.unique) {
+    let (mut temp, mut file) = match create_temp(dir, &place.name, TEMP, create_mode, hooks.unique) {
         Ok(created) => created,
         Err(e)
-            if trust == Trust::UserOutput
+            if trust == Trust::UserNamed
                 && e.kind() == io::ErrorKind::PermissionDenied
                 && replaced.is_some() =>
         {
-            return rewrite_without_temp(&dest, e, fill);
+            return rewrite_without_temp(dest, e, fill);
         }
-        Err(e) => {
-            return Err(io::Error::new(
-                e.kind(),
-                format!("cannot create a temporary file in '{}' ({e})", dir.display()),
-            ));
-        }
+        Err(e) => return Err(no_temp_file(dir, &e)),
     };
-    if let Some(link) = &followed_link {
+    if let Some(link) = &place.link {
         refuse_foreign_symlink(link, &file)?;
     }
     fill(&mut file)?;
@@ -288,18 +255,442 @@ fn replace(
     file.sync_all()?;
     drop(file);
 
-    match (hooks.rename)(temp.path(), &dest) {
+    match (hooks.rename)(temp.path(), dest) {
         Ok(()) => {
             temp.disarm();
             sync_dir(dir);
-            remove_stale_temps(dir, name, &dest);
+            remove_stale_temps(dir, &place.name, dest);
             Ok(Replaced::Atomically)
         }
-        Err(rename_error) if trust.user_named() && cannot_be_renamed_over(&rename_error) => {
-            rewrite_in_place(temp, &dest, rename_error)
+        Err(rename_error)
+            if trust == Trust::UserNamed && cannot_be_renamed_over(&rename_error) =>
+        {
+            rewrite_in_place(&mut temp, dest, rename_error)
         }
         Err(rename_error) => Err(rename_error),
     }
+}
+
+/// What is not a regular file has no content to replace: the data is written
+/// straight into it.
+fn stream_into(path: &Path, fill: Fill<'_>) -> io::Result<Replaced> {
+    let mut out = OpenOptions::new().write(true).open(path)?;
+    fill(&mut out)?;
+    Ok(Replaced::Streamed)
+}
+
+/// Writes `data` into a database that is no regular file (`/dev/stdout`, a
+/// FIFO); `None` for one that is, or that is yet to be made.
+pub(crate) fn write_into_special_file(path: &Path, data: &[u8]) -> Option<io::Result<Replaced>> {
+    is_special_file(path).then(|| stream_into(path, &mut |out| io::Write::write_all(out, data)))
+}
+
+fn no_temp_file(dir: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot create a temporary file in '{}' ({error})", dir.display()),
+    )
+}
+
+/// Where a file that is about to be replaced really is.
+#[derive(Debug, Clone)]
+struct Place {
+    path: PathBuf,
+    name: OsString,
+    /// The symlink that was followed to it.
+    link: Option<fs::Metadata>,
+}
+
+impl Place {
+    fn of(path: &Path, trust: Trust) -> io::Result<Self> {
+        let (path, link) = if trust == Trust::UserNamed {
+            resolve_symlink(path)?
+        } else {
+            (path.to_path_buf(), None)
+        };
+        let name = path.file_name().map(OsStr::to_os_string).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("'{}' has no file name", path.display()),
+            )
+        })?;
+        Ok(Self { path, name, link })
+    }
+
+    fn dir(&self) -> &Path {
+        parent_dir(&self.path)
+    }
+}
+
+/// The save of a database, one step at a time: the temp file its new
+/// content goes to, which at the same time tells every other writer that
+/// somebody is at it (see [`crate::lock`]). Dropped, it is withdrawn.
+///
+/// A symlink of the user's own is followed, so the link survives and the
+/// file it points to is replaced; a dangling link, or one that belongs to
+/// another user, is an error. The mode of the replaced file is kept. Where
+/// a rename cannot replace the destination (a bind-mounted file) it is
+/// rewritten in place, see [`Replaced::InPlace`]; a failure that a rewrite
+/// would hit as well (disk full, no temp file possible) is returned with
+/// the old content untouched.
+#[derive(Debug)]
+pub(crate) struct Claim {
+    // Declared first, so it is closed before `temp` removes the file.
+    file: Option<File>,
+    temp: TempFile,
+    place: Place,
+    id: String,
+    unlocked: bool,
+    /// What the file holds, once it is written.
+    content: Option<Fingerprint>,
+    made: Instant,
+    /// `made` by the clock of the file system.
+    stamp: Option<SystemTime>,
+}
+
+/// Somebody else's [`Claim`], as the directory shows it.
+#[derive(Debug)]
+pub(crate) struct Rival {
+    /// The digits in its name. Of two writers waiting for each other, the
+    /// one with the lower ones goes first.
+    pub(crate) id: String,
+    /// Made without the writer lock of the database.
+    pub(crate) unlocked: bool,
+    /// Its writer is past the point where it could be stopped: it rewrites
+    /// the database in place.
+    pub(crate) in_place: bool,
+    /// Its temp file was taken away, whatever is still to be seen of it.
+    called_off: bool,
+    /// When its file was last written to, by the clock of the file system.
+    stamp: Option<SystemTime>,
+}
+
+impl Claim {
+    /// `unlocked`: the writer does not hold the lock of the database.
+    pub(crate) fn make(db_path: &Path, unlocked: bool) -> io::Result<Self> {
+        Self::at(Place::of(db_path, Trust::UserNamed)?, unlocked, unique)
+    }
+
+    fn at(place: Place, unlocked: bool, unique: fn() -> u64) -> io::Result<Self> {
+        // As in `replace`: only a brand-new database is created with the
+        // umask default it will end up with anyway.
+        let mode = match replaced_file_metadata(&place.path, Trust::UserNamed) {
+            Some(_) => PRIVATE,
+            None => UMASK_DEFAULT,
+        };
+        let suffix = if unlocked { UNLOCKED_TEMP } else { TEMP };
+        let (temp, file) = create_temp(place.dir(), &place.name, suffix, mode, unique)
+            .map_err(|e| no_temp_file(place.dir(), &e))?;
+        if let Some(link) = &place.link {
+            refuse_foreign_symlink(link, &file)?;
+        }
+        let id = temp
+            .path()
+            .file_name()
+            .and_then(|name| parse_temp_name(name, &place.name))
+            .map(|(id, _)| id.to_string())
+            .expect("create_temp made this name");
+        Ok(Self {
+            stamp: file.metadata().and_then(|meta| meta.modified()).ok(),
+            made: Instant::now(),
+            file: Some(file),
+            temp,
+            place,
+            id,
+            unlocked,
+            content: None,
+        })
+    }
+
+    /// Takes this claim back and makes another one on the same database.
+    pub(crate) fn renew(mut self) -> io::Result<Self> {
+        self.withdraw();
+        Self::at(self.place.clone(), self.unlocked, unique)
+    }
+
+    /// Takes the claim back; what it knows about the place is kept for the
+    /// next one, see [`renew`](Self::renew).
+    pub(crate) fn withdraw(&mut self) {
+        self.file = None;
+        self.temp.remove();
+    }
+
+    pub(crate) fn is_withdrawn(&self) -> bool {
+        self.file.is_none()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn age(&self) -> Duration {
+        self.made.elapsed()
+    }
+
+    /// The claims of other writers that are there now.
+    pub(crate) fn rivals(&self) -> io::Result<Vec<Rival>> {
+        let mut found: Vec<Rival> = Vec::new();
+        let mut is_powerless = None;
+        for entry in fs::read_dir(self.place.dir())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some((id, unlocked, in_place)) = parse_claim(&name, &self.place.name) else {
+                if is_called_off(&name, &self.place.name) {
+                    // Could not be removed when it was renamed.
+                    let _ = fs::remove_file(entry.path());
+                }
+                continue;
+            };
+            if id == self.id {
+                continue;
+            }
+            // DirEntry::metadata does not follow symlinks.
+            let stamp = match entry.metadata() {
+                Ok(meta) => {
+                    let is_powerless = is_powerless.get_or_insert_with(|| self.powerless());
+                    if !meta.is_file() || is_powerless(&meta) {
+                        continue;
+                    }
+                    meta.modified().ok()
+                }
+                // Gone since it was listed. But there may be a marker since
+                // then as well: `finds` tells.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            // Two files of one writer: the claim, and the marker that goes
+            // with a rewrite in place.
+            match found.iter_mut().find(|rival| rival.id == id) {
+                Some(rival) => {
+                    rival.in_place |= in_place;
+                    rival.stamp = rival.stamp.max(stamp);
+                }
+                None => found.push(Rival {
+                    id: id.to_string(),
+                    unlocked,
+                    in_place,
+                    called_off: false,
+                    stamp,
+                }),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Where a file can be replaced by its owner only (`/tmp`), the temp
+    /// file of another user is no claim on a database of this one: they
+    /// cannot put it in place. This user cannot remove it either, so taken
+    /// seriously it would hold up every save for good.
+    #[cfg(unix)]
+    fn powerless(&self) -> impl Fn(&fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let owner_and_mode = |meta: fs::Metadata| (meta.uid(), meta.mode());
+        let ours = self.file.as_ref().and_then(|file| file.metadata().ok());
+        let dir = fs::metadata(self.place.dir()).ok().map(owner_and_mode);
+        let database = fs::metadata(&self.place.path).ok().map(owner_and_mode);
+        move |theirs| match (&ours, dir) {
+            (Some(ours), Some(dir)) => cannot_replace(theirs.uid(), ours.uid(), dir, database),
+            _ => false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn powerless(&self) -> impl Fn(&fs::Metadata) -> bool {
+        |_| false
+    }
+
+    /// Whether the rival is still at it.
+    pub(crate) fn finds(&self, rival: &mut Rival) -> bool {
+        // In this order: a writer that finds its temp file gone begins no
+        // rewrite in place, whether or not it has made the marker by then.
+        let (temp, _) = self.files_of(rival);
+        !(rival.called_off || is_gone(&temp)) || self.finds_marker_of(rival)
+    }
+
+    /// Whether the rival is rewriting the database in place by now.
+    pub(crate) fn finds_marker_of(&self, rival: &mut Rival) -> bool {
+        let (_, marker) = self.files_of(rival);
+        let was_in_place = std::mem::replace(&mut rival.in_place, !is_gone(&marker));
+        if rival.in_place && !was_in_place {
+            rival.stamp = fs::symlink_metadata(marker).and_then(|meta| meta.modified()).ok();
+        }
+        rival.in_place
+    }
+
+    /// How long ago the rival's file was written to. Both ends of that are
+    /// taken from the clock that stamps the files: on a network disk it is
+    /// not this machine's.
+    pub(crate) fn age_of(&self, rival: &Rival) -> Duration {
+        let now = self.stamp.and_then(|stamp| stamp.checked_add(self.age()));
+        match (now, rival.stamp) {
+            (Some(now), Some(stamp)) => now.duration_since(stamp).unwrap_or_default(),
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Takes the rival's temp file away: the rename that was to put it in
+    /// place fails, however late it comes.
+    pub(crate) fn call_off(&self, rival: &mut Rival) -> io::Result<()> {
+        let (temp, _) = self.files_of(rival);
+        // Windows, and any server that shares files the way it does, may go
+        // on listing a removed file for as long as its writer has it open.
+        // Under another name it is not taken for a claim meanwhile.
+        let away = temp.with_extension(CALLED_OFF_TEMP);
+        let taken_away = match retry_if_refused(|| fs::rename(&temp, &away)) {
+            Ok(()) => {
+                let _ = fs::remove_file(&away);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            // Not every filesystem renames a file that is open.
+            Err(_) => fs::remove_file(&temp),
+        };
+        match taken_away {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "another save did not get finished, and its file '{}' cannot be removed ({e})",
+                    temp.display()
+                ),
+            )),
+            _ => {
+                rival.called_off = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// The rival's temp file, and the marker beside it while it rewrites
+    /// the database in place. Neither has to be there.
+    pub(crate) fn files_of(&self, rival: &Rival) -> (PathBuf, PathBuf) {
+        let mut name = self.place.name.clone();
+        name.push(format!(
+            ".{}.{}",
+            rival.id,
+            if rival.unlocked { UNLOCKED_TEMP } else { TEMP }
+        ));
+        let temp = self.place.dir().join(name);
+        let marker = temp.with_extension(IN_PLACE_TEMP);
+        (temp, marker)
+    }
+
+    /// Keeps the temp file of a rival that died while it rewrote the
+    /// database in place: it is the only complete copy of what was being
+    /// written. Returned is where, unless there is none.
+    pub(crate) fn keep_content_of(&self, rival: &Rival) -> Option<PathBuf> {
+        let (temp, _) = self.files_of(rival);
+        TempFile { path: Some(temp) }.keep()
+    }
+
+    /// Declares the rewrite in place of a dead rival over.
+    pub(crate) fn remove_marker_of(&self, rival: &Rival) -> io::Result<()> {
+        let (_, marker) = self.files_of(rival);
+        match retry_if_refused(|| fs::remove_file(&marker)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes the new content to the temp file, down to the disk. Done
+    /// again (the database turned out to have changed), it replaces what
+    /// was written the first time.
+    pub(crate) fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(withdrawn)?;
+        if io::Seek::stream_position(file)? > 0 {
+            file.set_len(0)?;
+            io::Seek::rewind(file)?;
+        }
+        // Before the content: by now there may be a database that was not
+        // there when the file was made, and a private one.
+        if let Some(template) = replaced_file_metadata(&self.place.path, Trust::UserNamed) {
+            apply_template(file, &template, self.place.dir());
+        }
+        io::Write::write_all(file, data)?;
+        self.content = Some(Fingerprint::of(data));
+        file.sync_all()
+    }
+
+    /// Replaces the database by what was [written](Self::write). `None`:
+    /// this claim had been called off, and nothing was replaced.
+    pub(crate) fn put_in_place(self) -> io::Result<Option<Replaced>> {
+        self.put_in_place_with(&REAL)
+    }
+
+    fn put_in_place_with(mut self, hooks: &Hooks) -> io::Result<Option<Replaced>> {
+        // Closed before the rename: some filesystems refuse to rename an open
+        // file (a VirtualBox shared folder), others put it off.
+        let written = self.file.take().and_then(|file| file.metadata().ok());
+        let rename_error = match (hooks.rename)(self.temp.path(), &self.place.path) {
+            Ok(()) => {
+                self.temp.disarm();
+                sync_dir(self.place.dir());
+                return Ok(Some(Replaced::Atomically));
+            }
+            Err(e) => e,
+        };
+        if rename_error.kind() == io::ErrorKind::NotFound || !self.temp.is_there() {
+            let replaced = written.is_some_and(|written| self.is_in_place(&written));
+            return Ok(replaced.then_some(Replaced::Atomically));
+        }
+        if !cannot_be_renamed_over(&rename_error) {
+            return Err(rename_error);
+        }
+        // A rename happens or fails, but from the first byte written in
+        // place on there is no stopping. So the marker that says so comes
+        // first, and only then a last look at the claim: whoever calls it
+        // off looks for others again afterwards, and finds the marker.
+        let marker_path = self.temp.path().with_extension(IN_PLACE_TEMP);
+        create_exclusive(&marker_path, PRIVATE).map_err(|e| no_temp_file(self.place.dir(), &e))?;
+        let _marker = TempFile {
+            path: Some(marker_path),
+        };
+        if !self.temp.is_there() {
+            return Ok(None);
+        }
+        let replaced = rewrite_in_place(&mut self.temp, &self.place.path, rename_error)?;
+        // Removed before the marker, which is what others go by.
+        self.temp.remove();
+        Ok(Some(replaced))
+    }
+
+    /// Whether the file of this claim, `written`, is the database now. A
+    /// rename that finds nothing to rename may be one that was done already:
+    /// over a network the answer can get lost, and the question asked again.
+    #[cfg(unix)]
+    fn is_in_place(&self, written: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let same_file = fs::metadata(&self.place.path)
+            .is_ok_and(|db| (db.dev(), db.ino()) == (written.dev(), written.ino()));
+        // The number of a file that was removed goes to the next one made.
+        same_file
+            && fs::read(&self.place.path)
+                .is_ok_and(|data| self.content == Some(Fingerprint::of(&data)))
+    }
+
+    #[cfg(not(unix))]
+    fn is_in_place(&self, _written: &fs::Metadata) -> bool {
+        false
+    }
+}
+
+/// The file is opened to find out: what a network disk tells about one that
+/// is not opened may be old. Anything but a clear "not there" is a no.
+fn is_gone(path: &Path) -> bool {
+    File::open(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+fn withdrawn() -> io::Error {
+    io::Error::other("the temporary file was given up")
+}
+
+/// See [`Claim::powerless`]. `dir` and `database` are owner and mode.
+#[cfg(unix)]
+fn cannot_replace(them: u32, us: u32, dir: (u32, u32), database: Option<(u32, u32)>) -> bool {
+    const STICKY: u32 = 0o1000;
+    let (dir_owner, dir_mode) = dir;
+    dir_mode & STICKY != 0
+        && ![us, 0, dir_owner].contains(&them)
+        && database.is_none_or(|(owner, mode)| owner == us && mode & 0o022 == 0)
 }
 
 /// The rename failures that say "this destination cannot be replaced by a
@@ -318,7 +709,11 @@ fn cannot_be_renamed_over(error: &io::Error) -> bool {
 /// The fallback for destinations that cannot be renamed over. The complete
 /// new content already sits in the temp file, so a failure half-way leaves
 /// that file behind as the only full copy instead of deleting it.
-fn rewrite_in_place(mut temp: TempFile, dest: &Path, rename_error: io::Error) -> io::Result<Replaced> {
+fn rewrite_in_place(
+    temp: &mut TempFile,
+    dest: &Path,
+    rename_error: io::Error,
+) -> io::Result<Replaced> {
     let opened = File::open(temp.path()).and_then(|source| {
         let out = OpenOptions::new()
             .write(true)
@@ -340,14 +735,12 @@ fn rewrite_in_place(mut temp: TempFile, dest: &Path, rename_error: io::Error) ->
     match io::copy(&mut source, &mut out).and_then(|_| out.sync_all()) {
         Ok(()) => Ok(Replaced::InPlace(rename_error)),
         Err(copy_error) => {
-            let kept = temp.keep();
+            let kept = temp.keep().map_or_else(String::new, |kept| {
+                format!(" — the complete new content was kept in '{}'", kept.display())
+            });
             Err(io::Error::new(
                 copy_error.kind(),
-                format!(
-                    "{rename_error}; rewriting in place failed half-way ({copy_error}) — \
-                     the complete new content was kept in '{}'",
-                    kept.display()
-                ),
+                format!("{rename_error}; rewriting in place failed half-way ({copy_error}){kept}"),
             ))
         }
     }
@@ -376,8 +769,8 @@ fn is_special_file(path: &Path) -> bool {
 fn resolve_symlink(path: &Path) -> io::Result<(PathBuf, Option<fs::Metadata>)> {
     match fs::symlink_metadata(path) {
         // Callers name the path in their own message.
-        Ok(link) if link.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(target) => Ok((target, Some(link))),
+        Ok(link) if link.file_type().is_symlink() => match fs::metadata(path) {
+            Ok(_) => Ok((followed(path), Some(link))),
             Err(e) => Err(io::Error::new(
                 e.kind(),
                 format!("it is a symbolic link whose target cannot be resolved ({e})"),
@@ -385,6 +778,36 @@ fn resolve_symlink(path: &Path) -> io::Result<(PathBuf, Option<fs::Metadata>)> {
         },
         _ => Ok((path.to_path_buf(), None)),
     }
+}
+
+/// `path` with a symbolic link (or a chain of them) followed to the file
+/// it names, a relative target read against the directory of its link.
+/// Anything that is no link is returned as given; so is a chain that does
+/// not end (the write itself reports a loop of links).
+///
+/// The link is read, never resolved with `canonicalize`: that opens the
+/// file and asks the OS for its name, and on Windows a database that
+/// another writer is replacing at that very moment answers with the name
+/// of its deleted-file holding area (`\\?\C:\$Extend\$Deleted\...`), where
+/// neither a lock file nor a temp file can be made.
+pub(crate) fn followed(path: &Path) -> PathBuf {
+    const HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..HOPS {
+        let is_link =
+            fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_link {
+            return current;
+        }
+        let Ok(target) = fs::read_link(&current) else {
+            return current;
+        };
+        current = match current.parent() {
+            Some(dir) if !target.is_absolute() && !dir.as_os_str().is_empty() => dir.join(target),
+            _ => target,
+        };
+    }
+    current
 }
 
 /// A link is followed only when it is the user's own (or root's): in a
@@ -417,7 +840,7 @@ fn may_follow(link_owner: u32, user: u32) -> bool {
 /// a name rusk derived itself the entry is inspected without following it:
 /// a planted symlink must not lend its target's mode.
 fn replaced_file_metadata(dest: &Path, trust: Trust) -> Option<fs::Metadata> {
-    let meta = if trust.user_named() {
+    let meta = if trust == Trust::UserNamed {
         fs::metadata(dest)
     } else {
         fs::symlink_metadata(dest)
@@ -448,12 +871,13 @@ fn create_exclusive(path: &Path, mode: u32) -> io::Result<File> {
 fn create_temp(
     dir: &Path,
     name: &OsStr,
+    suffix: &str,
     mode: u32,
     unique: fn() -> u64,
 ) -> io::Result<(TempFile, File)> {
     for _ in 0..TEMP_NAME_ATTEMPTS {
         let mut temp_name = OsString::from(name);
-        temp_name.push(format!(".{:016x}.tmp", unique()));
+        temp_name.push(format!(".{:016x}.{suffix}", unique()));
         let path = dir.join(temp_name);
         match create_exclusive(&path, mode) {
             Ok(file) => return Ok((TempFile { path: Some(path) }, file)),
@@ -467,19 +891,53 @@ fn create_temp(
     ))
 }
 
-/// `<name>.<16 lowercase hex digits>.tmp`: exactly what `create_temp` makes
-/// for `name`, and nothing a user would name a file of their own.
+/// The temp file of a write, and of a database save under the writer lock.
+const TEMP: &str = "tmp";
+/// That of a database save without the lock.
+const UNLOCKED_TEMP: &str = "unlocked.tmp";
+/// What `tmp` turns into in the name of the marker that says a database is
+/// being rewritten in place.
+const IN_PLACE_TEMP: &str = "inplace.tmp";
+/// What `tmp` turns into in the name of a claim that was called off.
+const CALLED_OFF_TEMP: &str = "gone.tmp";
+
+/// Takes `<name>.<16 lowercase hex digits>.<suffix>` apart into the digits
+/// and the suffix: what `create_temp` makes for `name`, and nothing a user
+/// would name a file of their own. Compared as bytes: not every name is
+/// UTF-8.
+fn parse_temp_name<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(&'a str, &'a str)> {
+    let rest = candidate
+        .as_encoded_bytes()
+        .strip_prefix(name.as_encoded_bytes())?
+        .strip_prefix(b".")?;
+    let (hex, suffix) = std::str::from_utf8(rest).ok()?.split_once('.')?;
+    let is_hex = hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    is_hex.then_some((hex, suffix))
+}
+
 fn is_temp_name_of(candidate: &OsStr, name: &OsStr) -> bool {
-    let (Some(candidate), Some(name)) = (candidate.to_str(), name.to_str()) else {
-        return false;
+    parse_temp_name(candidate, name).is_some_and(|(_, suffix)| suffix == TEMP)
+}
+
+/// The name of a file that belongs to a claim on the database `name`: its
+/// digits, whether it was made without the lock, and whether it is the
+/// marker of a rewrite in place.
+fn parse_claim<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(&'a str, bool, bool)> {
+    let (id, suffix) = parse_temp_name(candidate, name)?;
+    let (unlocked, in_place) = match suffix {
+        TEMP => (false, false),
+        UNLOCKED_TEMP => (true, false),
+        IN_PLACE_TEMP => (false, true),
+        "unlocked.inplace.tmp" => (true, true),
+        _ => return None,
     };
-    candidate
-        .strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-        .is_some_and(|hex| {
-            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
+    Some((id, unlocked, in_place))
+}
+
+/// The name of a claim that was called off, see [`Claim::call_off`].
+fn is_called_off(candidate: &OsStr, name: &OsStr) -> bool {
+    parse_temp_name(candidate, name)
+        .is_some_and(|(_, suffix)| matches!(suffix, CALLED_OFF_TEMP | "unlocked.gone.tmp"))
 }
 
 /// Unique temp names are never reused, so what a killed process left
@@ -529,6 +987,7 @@ pub(crate) fn unique() -> u64 {
 }
 
 /// Removes the temp file unless it was renamed away or deliberately kept.
+#[derive(Debug)]
 struct TempFile {
     path: Option<PathBuf>,
 }
@@ -543,24 +1002,34 @@ impl TempFile {
         self.path = None;
     }
 
-    /// Leaves the content on disk and returns where. It moves to an
-    /// `.unsaved` name: under its temp name the next successful write would
-    /// sweep it away as a leftover.
-    fn keep(&mut self) -> PathBuf {
+    /// Whether nobody has removed the file. It is opened to find out:
+    /// Windows may still show a file that is on its way out.
+    fn is_there(&self) -> bool {
+        File::open(self.path()).is_ok()
+    }
+
+    fn remove(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Leaves the content on disk and returns where, if it still is there.
+    /// It moves to an `.unsaved` name: under its temp name the next
+    /// successful write would sweep it away as a leftover.
+    fn keep(&mut self) -> Option<PathBuf> {
         let temp = self.path.take().expect("the temp path is set until consumed");
         let unsaved = temp.with_extension("unsaved");
         match fs::rename(&temp, &unsaved) {
-            Ok(()) => unsaved,
-            Err(_) => temp,
+            Ok(()) => Some(unsaved),
+            Err(_) => temp.exists().then_some(temp),
         }
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = fs::remove_file(path);
-        }
+        self.remove();
     }
 }
 
@@ -632,18 +1101,30 @@ mod tests {
         })
     }
 
+    /// A save of the database, all steps in a row and nobody else there.
+    fn save(path: &Path, data: &[u8]) -> io::Result<Replaced> {
+        save_with(path, &REAL, data)
+    }
+
+    fn save_with(path: &Path, hooks: &Hooks, data: &[u8]) -> io::Result<Replaced> {
+        let mut claim = Claim::at(Place::of(path, Trust::UserNamed)?, false, hooks.unique)?;
+        claim.write(data)?;
+        let replaced = claim.put_in_place_with(hooks)?;
+        Ok(replaced.expect("nobody called it off"))
+    }
+
     #[test]
     fn creates_and_replaces_without_leaving_temp_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tasks.json");
 
         assert!(matches!(
-            replace_user_file(&path, b"one").unwrap(),
+            save(&path, b"one").unwrap(),
             Replaced::Atomically
         ));
         assert_eq!(fs::read(&path).unwrap(), b"one");
 
-        replace_user_file(&path, b"two").unwrap();
+        save(&path, b"two").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"two");
         assert_eq!(names_in(dir.path()), ["tasks.json"]);
     }
@@ -660,7 +1141,7 @@ mod tests {
         let path = dir.path().join("tasks.json");
         fs::write(&path, "old").unwrap();
 
-        let result = replace(&path, Perms::Keep, Trust::UserData, &REAL, &mut |out| {
+        let result = replace(&path, Perms::Keep, Trust::UserNamed, &REAL, &mut |out| {
             io::Write::write_all(out, b"half of the new cont")?;
             Err(io::Error::other("disk full"))
         });
@@ -682,7 +1163,7 @@ mod tests {
         fs::write(&path, "old").unwrap();
         fs::hard_link(&path, &witness).unwrap();
 
-        replace_user_file(&path, b"new").unwrap();
+        save(&path, b"new").unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         assert_eq!(fs::read_to_string(&witness).unwrap(), "old");
@@ -711,7 +1192,7 @@ mod tests {
             let _ = fs::remove_file(&path);
             fs::write(&path, "old").unwrap();
             chmod(&path, mode);
-            replace_user_file(&path, b"new").unwrap();
+            save(&path, b"new").unwrap();
             assert_eq!(mode_of(&path), mode, "mode {mode:o} was not kept");
             assert_eq!(fs::read_to_string(&path).unwrap(), "new");
         }
@@ -764,7 +1245,7 @@ mod tests {
         fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        replace_user_file(&link, b"new").unwrap();
+        save(&link, b"new").unwrap();
 
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&real).unwrap(), "new");
@@ -790,7 +1271,7 @@ mod tests {
         let link = dir.path().join("tasks.json");
         std::os::unix::fs::symlink(dir.path().join("unmounted/tasks.json"), &link).unwrap();
 
-        let err = replace_user_file(&link, b"new").unwrap_err();
+        let err = save(&link, b"new").unwrap_err();
 
         assert!(err.to_string().contains("symbolic link"), "{err}");
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
@@ -816,6 +1297,7 @@ mod tests {
         assert_ne!(mode_of(&backup), 0o604);
     }
 
+    #[cfg(unix)]
     fn planted_then_free() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
         static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -843,7 +1325,7 @@ mod tests {
             unique: planted_then_free,
         };
 
-        replace_with(&path, Perms::Keep, Trust::UserData, &hooks, b"new").unwrap();
+        save_with(&path, &hooks, b"new").unwrap();
 
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
@@ -903,12 +1385,13 @@ mod tests {
     #[test]
     fn leftovers_of_a_killed_writer_are_removed_once_stale() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tasks.json");
-        let stale = dir.path().join("tasks.json.00000000000000aa.tmp");
-        let fresh = dir.path().join("tasks.json.00000000000000bb.tmp");
-        let foreign = dir.path().join("notes.json.00000000000000cc.tmp");
+        let path = dir.path().join("tasks.json.backup");
+        let stale = dir.path().join("tasks.json.backup.00000000000000aa.tmp");
+        let fresh = dir.path().join("tasks.json.backup.00000000000000bb.tmp");
+        // The database's own are claims: they are for its next save.
+        let foreign = dir.path().join("tasks.json.00000000000000cc.tmp");
         for leftover in [&stale, &fresh, &foreign] {
-            fs::write(leftover, "half a database").unwrap();
+            fs::write(leftover, "half a backup").unwrap();
         }
         let long_ago = SystemTime::now() - 2 * STALE_TEMP_AGE;
         for old in [&stale, &foreign] {
@@ -920,14 +1403,14 @@ mod tests {
                 .unwrap();
         }
 
-        replace_user_file(&path, b"new").unwrap();
+        replace_aux_file(&path, b"new", Mode::Keep).unwrap();
 
         assert_eq!(
             names_in(dir.path()),
             [
-                "notes.json.00000000000000cc.tmp",
-                "tasks.json",
-                "tasks.json.00000000000000bb.tmp"
+                "tasks.json.00000000000000cc.tmp",
+                "tasks.json.backup",
+                "tasks.json.backup.00000000000000bb.tmp"
             ]
         );
     }
@@ -938,16 +1421,20 @@ mod tests {
     fn a_kept_copy_does_not_look_like_a_leftover() {
         let dir = tempfile::tempdir().unwrap();
         let (mut temp, file) =
-            create_temp(dir.path(), OsStr::new("tasks.json"), PRIVATE, unique).unwrap();
+            create_temp(dir.path(), OsStr::new("tasks.json"), TEMP, PRIVATE, unique).unwrap();
         drop(file);
 
-        let kept = temp.keep();
+        let kept = temp.keep().unwrap();
         drop(temp);
 
         assert!(kept.exists());
         let kept_name = kept.file_name().unwrap();
         assert!(kept_name.to_string_lossy().ends_with(".unsaved"), "{kept_name:?}");
+        assert!(parse_temp_name(kept_name, OsStr::new("tasks.json")).is_some_and(|(_, suffix)| {
+            suffix == "unsaved"
+        }));
         assert!(!is_temp_name_of(kept_name, OsStr::new("tasks.json")));
+        assert!(parse_claim(kept_name, OsStr::new("tasks.json")).is_none());
     }
 
     /// As root the temp file could be created in `/dev`, and the rename
@@ -958,7 +1445,7 @@ mod tests {
         use std::os::unix::fs::FileTypeExt;
         let device = Path::new("/dev/null");
 
-        let outcome = replace_user_file(device, b"discarded").unwrap();
+        let outcome = write_into_special_file(device, b"discarded").unwrap().unwrap();
 
         assert!(matches!(outcome, Replaced::Streamed));
         assert!(fs::metadata(device).unwrap().file_type().is_char_device());
@@ -990,7 +1477,7 @@ mod tests {
             unique,
         };
 
-        let result = replace_with(&path, Perms::Keep, Trust::UserData, &hooks, b"new");
+        let result = save_with(&path, &hooks, b"new");
 
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
@@ -1003,7 +1490,7 @@ mod tests {
         let path = dir.path().join("tasks.json");
         fs::write(&path, "old and longer than the new content").unwrap();
 
-        let outcome = replace_with(&path, Perms::Keep, Trust::UserData, &REFUSED, b"new").unwrap();
+        let outcome = save_with(&path, &REFUSED, b"new").unwrap();
 
         assert!(matches!(outcome, Replaced::InPlace(_)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "new");
@@ -1045,7 +1532,7 @@ mod tests {
         }
 
         let page_outcome = replace_output_file(&page, b"next page");
-        let db_outcome = replace_user_file(&db, b"new");
+        let db_outcome = save(&db, b"new");
         chmod(&locked, 0o755);
 
         assert!(matches!(page_outcome.unwrap(), Replaced::InPlace(_)));
@@ -1054,6 +1541,298 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(err.to_string().contains("temporary file"), "{err}");
         assert_eq!(fs::read_to_string(&db).unwrap(), "old");
+    }
+
+    fn claim_on(path: &Path) -> Claim {
+        Claim::make(path, true).unwrap()
+    }
+
+    #[test]
+    fn claims_are_told_from_other_files_by_their_names() {
+        let name = OsStr::new("tasks.json");
+        let claim = |candidate: &'static str| parse_claim(OsStr::new(candidate), name);
+        assert_eq!(claim("tasks.json.0123456789abcdef.tmp"), Some(("0123456789abcdef", false, false)));
+        assert_eq!(
+            claim("tasks.json.0123456789abcdef.unlocked.tmp"),
+            Some(("0123456789abcdef", true, false))
+        );
+        assert_eq!(
+            claim("tasks.json.0123456789abcdef.inplace.tmp"),
+            Some(("0123456789abcdef", false, true))
+        );
+        assert_eq!(
+            claim("tasks.json.0123456789abcdef.unlocked.inplace.tmp"),
+            Some(("0123456789abcdef", true, true))
+        );
+        for other in [
+            "tasks.json",
+            "tasks.json.tmp",
+            "tasks.json.unlocked.tmp",
+            "tasks.json.0123456789abcdef.unsaved",
+            "tasks.json.0123456789abcdef.gone.tmp",
+            "tasks.json.0123456789abcdef.unlocked.gone.tmp",
+            "tasks.json.backup.0123456789abcdef.tmp",
+            "other.json.0123456789abcdef.tmp",
+        ] {
+            assert_eq!(claim(other), None, "{other}");
+        }
+    }
+
+    /// Not every file name is text.
+    #[test]
+    #[cfg(unix)]
+    fn a_name_that_is_no_utf8_has_claims_too() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"t\xffsks.json");
+        let temp = OsStr::from_bytes(b"t\xffsks.json.0123456789abcdef.tmp");
+        assert!(is_temp_name_of(temp, name));
+        assert!(parse_claim(temp, name).is_some());
+        assert!(parse_claim(temp, OsStr::new("tasks.json")).is_none());
+    }
+
+    /// What the whole protocol of `crate::lock` stands on: a writer whose
+    /// claim is gone replaces nothing, and is told so.
+    #[test]
+    fn a_claim_that_was_called_off_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        fs::write(&path, "old").unwrap();
+        let mut stuck = claim_on(&path);
+        stuck.write(b"from the stuck one").unwrap();
+        assert!(names_in(dir.path())[1].ends_with(".unlocked.tmp"));
+
+        let mut next = claim_on(&path);
+        let mut rivals = next.rivals().unwrap();
+        assert_eq!(rivals.len(), 1);
+        assert_eq!(rivals[0].id, stuck.id());
+        assert!(rivals[0].unlocked && !rivals[0].in_place);
+        assert!(next.finds(&mut rivals[0]));
+        next.call_off(&mut rivals[0]).unwrap();
+        assert!(!next.finds(&mut rivals[0]));
+        assert!(next.rivals().unwrap().is_empty());
+        // Twice does no harm: another waiting writer may have been faster.
+        next.call_off(&mut rivals[0]).unwrap();
+
+        assert!(stuck.put_in_place().unwrap().is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        next.write(b"from the next one").unwrap();
+        assert!(matches!(next.put_in_place().unwrap(), Some(Replaced::Atomically)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "from the next one");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// Renamed out of the way and not removed (the server of a network disk
+    /// refused, or the process was killed in between), it is no claim, and
+    /// goes with the next look at the directory.
+    #[test]
+    fn what_is_left_of_a_claim_that_was_called_off_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "tasks.json.0123456789abcdef.gone.tmp",
+            "tasks.json.0123456789abcdef.unlocked.gone.tmp",
+            "notes.json.0123456789abcdef.gone.tmp",
+        ] {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let claim = claim_on(&dir.path().join("tasks.json"));
+        assert!(claim.rivals().unwrap().is_empty());
+        drop(claim);
+        assert_eq!(names_in(dir.path()), ["notes.json.0123456789abcdef.gone.tmp"]);
+    }
+
+    /// The database changed after the content was written, so the save is
+    /// worked out once more under the same claim. (Written after the first
+    /// one, the second content left a file with both: found on two sshfs
+    /// mounts of one directory.)
+    #[test]
+    fn content_written_again_replaces_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut claim = claim_on(&path);
+        claim.write(b"the first and longer content").unwrap();
+        claim.write(b"the second").unwrap();
+        claim.put_in_place().unwrap().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "the second");
+    }
+
+    /// Called off after the rename was refused, before the first byte was
+    /// written in place: the old content must stay.
+    #[test]
+    fn a_claim_called_off_before_the_rewrite_in_place_replaces_nothing() {
+        fn refused_and_called_off(from: &Path, _: &Path) -> io::Result<()> {
+            fs::remove_file(from)?;
+            Err(io::ErrorKind::ResourceBusy.into())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        fs::write(&path, "old").unwrap();
+        let mut claim = claim_on(&path);
+        claim.write(b"new").unwrap();
+        let hooks = Hooks {
+            rename: refused_and_called_off,
+            unique,
+        };
+
+        assert!(claim.put_in_place_with(&hooks).unwrap().is_none());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// The rewrite in place cannot be called off, so it is announced before
+    /// the first byte. A FIFO holds the writer right there: its open waits
+    /// for a reader.
+    #[test]
+    #[cfg(unix)]
+    fn a_rewrite_in_place_is_announced_before_it_begins() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string, and nothing else is passed.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut claim = claim_on(&path);
+        claim.write(b"new").unwrap();
+
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            let watcher = claim_on(&path);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !watcher.rivals().unwrap().iter().any(|rival| rival.in_place) {
+                assert!(Instant::now() < deadline, "{:?}", names_in(dir.path()));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+            // (A FIFO has nothing to sync, which counts as a failed write.)
+            let outcome = writer.join().unwrap();
+            assert!(outcome.unwrap_err().to_string().contains(".unsaved"));
+            assert!(watcher.rivals().unwrap().is_empty(), "{:?}", names_in(dir.path()));
+        });
+    }
+
+    /// Over a network the answer to a rename can get lost; asked again, the
+    /// server finds nothing to rename. Doing the save again would add the
+    /// task twice.
+    #[test]
+    #[cfg(unix)]
+    fn a_rename_that_went_through_unnoticed_counts() {
+        fn answer_lost(from: &Path, to: &Path) -> io::Result<()> {
+            fs::rename(from, to)?;
+            fs::rename(from, to)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        fs::write(&path, "old").unwrap();
+        let hooks = Hooks {
+            rename: answer_lost,
+            unique,
+        };
+
+        assert!(matches!(save_with(&path, &hooks, b"new").unwrap(), Replaced::Atomically));
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// Called off, and the number of its file given to the one of the writer
+    /// that went ahead (ext4 does that at once).
+    #[test]
+    #[cfg(unix)]
+    fn another_file_with_the_same_number_is_not_taken_for_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut claim = claim_on(&path);
+        claim.write(b"ours").unwrap();
+        fs::hard_link(claim.temp.path(), &path).unwrap();
+        let written = claim.file.as_ref().unwrap().metadata().unwrap();
+        assert!(claim.is_in_place(&written));
+        fs::write(&path, "theirs").unwrap();
+        assert!(!claim.is_in_place(&written));
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "ours").unwrap();
+        assert!(!claim.is_in_place(&written));
+    }
+
+    /// Some filesystems refuse to rename a file that is open.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_claim_is_closed_before_it_is_renamed() {
+        fn only_if_closed(from: &Path, to: &Path) -> io::Result<()> {
+            let from = fs::canonicalize(from)?;
+            for fd in fs::read_dir("/proc/self/fd")?.flatten() {
+                assert_ne!(fs::read_link(fd.path()).ok().as_ref(), Some(&from), "still open");
+            }
+            fs::rename(from, to)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = Hooks {
+            rename: only_if_closed,
+            unique,
+        };
+        save_with(&dir.path().join("tasks.json"), &hooks, b"new").unwrap();
+    }
+
+    /// A database made private while the claim was waiting: the content
+    /// must not be readable more widely, not even on its way.
+    #[test]
+    #[cfg(unix)]
+    fn a_claim_takes_the_mode_the_database_has_when_it_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut claim = claim_on(&path);
+        fs::write(&path, "old").unwrap();
+        chmod(&path, 0o600);
+
+        claim.write(b"new").unwrap();
+        assert_eq!(mode_of(claim.temp.path()), 0o600);
+        claim.put_in_place().unwrap().unwrap();
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    /// The age of a claim goes by the clock that stamps the files; a stamp
+    /// from the future is no age at all.
+    #[test]
+    fn the_age_of_a_claim_is_taken_from_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let old = dir.path().join("tasks.json.00000000000000aa.tmp");
+        let early = dir.path().join("tasks.json.00000000000000bb.tmp");
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        for (file, stamp) in [(&old, now - hour), (&early, now + hour)] {
+            File::create(file).unwrap().set_modified(stamp).unwrap();
+        }
+        let claim = claim_on(&path);
+        for rival in claim.rivals().unwrap() {
+            let age = claim.age_of(&rival);
+            match rival.id.as_str() {
+                "00000000000000aa" => assert!(age > hour / 2 && age < 2 * hour, "{age:?}"),
+                _ => assert_eq!(age, Duration::ZERO),
+            }
+        }
+    }
+
+    /// Whose files they are cannot be staged without a second account; the
+    /// rule itself can be pinned. In `/tmp` anybody can leave a file named
+    /// like a claim, and only its owner can remove it.
+    #[test]
+    #[cfg(unix)]
+    fn a_claim_that_cannot_replace_the_database_is_none() {
+        const US: u32 = 1000;
+        const THEM: u32 = 1001;
+        let sticky = (0, 0o41777);
+        let ours = Some((US, 0o100600));
+        assert!(cannot_replace(THEM, US, sticky, ours));
+        assert!(cannot_replace(THEM, US, sticky, None));
+        // This user's own, root's, and those of the directory's owner count.
+        assert!(!cannot_replace(US, US, sticky, ours));
+        assert!(!cannot_replace(0, US, sticky, ours));
+        assert!(!cannot_replace(THEM, US, (THEM, 0o41777), ours));
+        // A database everybody writes to, or that belongs to them.
+        assert!(!cannot_replace(THEM, US, sticky, Some((US, 0o100666))));
+        assert!(!cannot_replace(THEM, US, sticky, Some((THEM, 0o100600))));
+        // A shared directory without the sticky bit.
+        assert!(!cannot_replace(THEM, US, (US, 0o42775), ours));
     }
 
     /// Writers racing on one destination: every write succeeds, the file is
@@ -1071,7 +1850,7 @@ mod tests {
                 let path = &path;
                 scope.spawn(move || {
                     for _ in 0..ROUNDS {
-                        replace_user_file(path, payload(writer).as_bytes()).unwrap();
+                        save(path, payload(writer).as_bytes()).unwrap();
                     }
                 });
             }

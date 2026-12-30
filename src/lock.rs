@@ -1,45 +1,99 @@
-//! Advisory writer lock of a local file database.
+//! Keeps the writers of a local file database apart.
 //!
 //! A save is "look at what is there, decide, replace the file". Two rusk
 //! processes doing that at the same moment would both find the old content
 //! in place, and the second rename would drop the first writer's change
-//! without a trace. So the whole step runs under an exclusive lock on a
-//! `<database>.lock` sibling.
+//! without a trace.
 //!
-//! The lock file is empty and stays where it is: removing it would race
-//! with the processes waiting on it. The lock itself belongs to the open
-//! file and is released by the OS when the holder exits, however it exits,
-//! so there is never a stale lock to clean up.
+//! The **lock** makes them queue: the whole step runs under an exclusive
+//! lock on a `<database>.lock` sibling. That file is empty and stays where
+//! it is: removing it would race with the processes waiting on it. The lock
+//! itself belongs to the open file and is released by the OS when the
+//! holder exits, however it exits, so there is never a stale lock to clean
+//! up. But not every save has it. Some network and FUSE filesystems cannot
+//! lock, or lock for one machine only, and a holder that is stuck (a disk
+//! that does not answer, a stopped process) is not waited for longer than
+//! [`PATIENCE`].
 //!
-//! Best effort by design. Where the lock file cannot be created or the
-//! filesystem cannot lock, the save goes ahead without it: the content
-//! check in the backend still catches every conflict except two writers
-//! inside the same few milliseconds. Readers never take the lock — the
-//! atomic replace already shows them the old content or the new one.
+//! So what a save relies on is its **claim**: the temp file its new content
+//! goes to ([`Claim`]), made with or without the lock.
+//!
+//! 1. Make the claim, a file with a name of its own next to the database.
+//! 2. Look for the claims of others, and wait until those are gone. One
+//!    that stays for too long is called off: its file is removed.
+//! 3. Check that the database still holds what the change was made from;
+//!    if not, start over from what it holds now.
+//! 4. Rename the claim over the database.
+//!
+//! Of any two writers one makes its claim first, and the other, which looks
+//! only after making its own, finds it there — unless it is gone already:
+//! either renamed, and then step 3 sees the content it brought, or called
+//! off, and then its rename has nothing to rename. That writer, however
+//! long it was stuck, learns that it has replaced nothing and starts over.
+//! No change is lost whatever takes how long: patience decides who goes
+//! first and nothing else. All it takes is a filesystem that shows a writer
+//! what the others have done to the directory before.
+//!
+//! One look is enough: whoever makes a claim after it finds this one, and
+//! waits in turn. So a crowd does not hold up the writer that is next. Two
+//! that made their claims at the same time find each other; then the one
+//! whose name comes later makes way: it takes its claim back until the
+//! other is done.
+//!
+//! Where the database cannot be renamed over, it is rewritten in place,
+//! which nobody can call off half-way: a marker file says so, and the
+//! others keep out, see [`Claim::put_in_place`].
+//!
+//! Readers take no part in this: the atomic replace already shows them the
+//! old content or the new one.
 
+use crate::atomic::{Claim, Replaced, Rival, followed};
 use crate::backend::warn_yellow;
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Far longer than a save takes. A holder that needs more is stuck (a git
-/// hook waiting for a passphrase), and blocking every other rusk command
-/// behind it forever would be worse than saving next to it.
+/// Far longer than a save takes. A writer that needs more is stuck (a git
+/// hook waiting for a passphrase holds the lock), and blocking every other
+/// rusk command behind it forever would be worse than going ahead of it.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Of [`PATIENCE`], for a claim made under the lock this writer holds now:
+/// whoever made it has let go of the lock, so most likely it was killed
+/// during its save. (Or it is at work on another machine, where the lock
+/// does not reach.)
+const FOR_A_LEFTOVER: u32 = 5;
+/// Of [`PATIENCE`], for all waiting taken together. A database that is
+/// never free for so long is reported instead of waited for.
+const IN_ALL: u32 = 6;
+/// How often a save may be called off by others before it gives up.
+const CALLED_OFF_LIMIT: u32 = 5;
+/// Of [`PATIENCE`], the most [`WriterLock::respect`] grows to. Less than
+/// [`IN_ALL`], or a dead writer's claim would outlast the wait for it.
+const MOST_RESPECT: u32 = 4;
 const LONGEST_NAP: Duration = Duration::from_millis(20);
+/// A writer that waits makes its claim anew this often: to the others an
+/// old one looks stuck. Less often where a look at the directory takes long
+/// (a network disk): it has to live to see the others make way.
+const CLAIM_LIFETIME: Duration = Duration::from_secs(1);
+const LOOKS_IN_A_LIFETIME: u32 = 10;
 
-/// Keeps the lock until dropped. It may hold nothing, see the module docs.
+/// The right to replace a database, until dropped.
 #[derive(Debug)]
 pub(crate) struct WriterLock {
-    _file: Option<File>,
-}
-
-impl WriterLock {
-    #[cfg(test)]
-    fn is_held(&self) -> bool {
-        self._file.is_some()
-    }
+    db_path: PathBuf,
+    // Declared before the lock: whoever gets that next finds no claim left.
+    claim: Option<Claim>,
+    /// `None` where there is no lock to be had, see the module docs.
+    lock: Option<File>,
+    patience: Duration,
+    /// How long another writer's claim is respected: `patience`, doubled
+    /// each time this writer is called off itself. Two that take longer
+    /// than that for one save would keep calling each other off.
+    respect: Duration,
+    waited: Duration,
+    called_off: u32,
 }
 
 /// Waits for the writer lock of the database at `db_path`. The directory
@@ -49,6 +103,18 @@ pub(crate) fn acquire(db_path: &Path) -> WriterLock {
 }
 
 fn acquire_within(db_path: &Path, patience: Duration) -> WriterLock {
+    WriterLock {
+        db_path: db_path.to_path_buf(),
+        claim: None,
+        lock: lock_within(db_path, patience),
+        patience,
+        respect: patience,
+        waited: Duration::ZERO,
+        called_off: 0,
+    }
+}
+
+fn lock_within(db_path: &Path, patience: Duration) -> Option<File> {
     let path = lock_path(db_path);
     let file = match open(&path, db_path) {
         Ok(file) => file,
@@ -58,17 +124,17 @@ fn acquire_within(db_path: &Path, patience: Duration) -> WriterLock {
                  saving without the writer lock",
                 path.display()
             ));
-            return WriterLock { _file: None };
+            return None;
         }
         // A directory that takes no new file: the write itself reports it.
-        Err(_) => return WriterLock { _file: None },
+        Err(_) => return None,
     };
 
     let started = Instant::now();
     let mut nap = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return WriterLock { _file: Some(file) },
+            Ok(()) => return Some(file),
             Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(LONGEST_NAP);
@@ -80,51 +146,209 @@ fn acquire_within(db_path: &Path, patience: Duration) -> WriterLock {
                     path.display(),
                     patience.as_secs()
                 ));
-                return WriterLock { _file: None };
+                return None;
             }
             // No lock support here (some network and FUSE filesystems).
-            Err(TryLockError::Error(_)) => return WriterLock { _file: None },
+            Err(TryLockError::Error(_)) => return None,
         }
+    }
+}
+
+impl WriterLock {
+    /// The claim of this writer, once those before it are gone. From here
+    /// on nobody replaces the database — or if somebody does, having lost
+    /// patience with this writer, [`put_in_place`](Self::put_in_place)
+    /// tells.
+    pub(crate) fn claim(&mut self) -> io::Result<&mut Claim> {
+        let claim = match self.claim.take() {
+            Some(claim) => claim,
+            None => {
+                let started = Instant::now();
+                let claim = Claim::make(&self.db_path, self.lock.is_none())?;
+                let next = self.wait_for_those_before(claim, started);
+                self.waited += started.elapsed();
+                next?
+            }
+        };
+        Ok(self.claim.insert(claim))
+    }
+
+    fn wait_for_those_before(&self, mut claim: Claim, started: Instant) -> io::Result<Claim> {
+        let goes_first = |claim: &Claim, before: &[Rival]| {
+            before.iter().all(|rival| claim.id() < rival.id.as_str())
+        };
+        // By name, and by whether it was rewriting the database in place.
+        let mut first_seen: HashMap<(String, bool), Instant> = HashMap::new();
+        // Those that are out of the way for good. A directory listing may
+        // go on showing them.
+        let mut settled: Vec<String> = Vec::new();
+        loop {
+            let started_to_look = Instant::now();
+            let mut before = match claim.rivals() {
+                Ok(rivals) => rivals,
+                // A directory that can be written to but not read. Whoever
+                // goes by the lock is kept out by that.
+                Err(_) if self.lock.is_some() => return Ok(claim),
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("cannot look for other writers in its directory ({e})"),
+                    ));
+                }
+            };
+            before.retain(|rival| !settled.contains(&rival.id));
+            if before.is_empty() {
+                return Ok(claim);
+            }
+            let looked = Instant::now();
+            let lifetime = CLAIM_LIFETIME
+                .max((looked - started_to_look) * LOOKS_IN_A_LIFETIME)
+                .min(self.patience / 2);
+            let mut nap = Duration::from_millis(1);
+            loop {
+                if !goes_first(&claim, &before) {
+                    claim.withdraw();
+                }
+                for rival in &mut before {
+                    let as_seen = (rival.id.clone(), rival.in_place);
+                    let since = *first_seen.entry(as_seen).or_insert_with(Instant::now);
+                    let watched = since.elapsed();
+                    if watched.max(claim.age_of(rival)) < self.respect_for(rival) {
+                        continue;
+                    }
+                    match self.overrule(&claim, rival, watched) {
+                        Ok(()) => {}
+                        // Another user's, in a directory where everybody
+                        // removes only their own files. It was made under
+                        // the lock, and that is here: its writer is gone.
+                        Err(_) if self.is_leftover(rival) => settled.push(rival.id.clone()),
+                        Err(e) => return Err(e),
+                    }
+                }
+                let waited = self.waited + started.elapsed();
+                if waited > self.patience * IN_ALL {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "other processes have been saving it for {} s without a pause; \
+                             nothing was saved — run the command again",
+                            waited.as_secs()
+                        ),
+                    ));
+                }
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(LONGEST_NAP);
+
+                before.retain_mut(|rival| {
+                    let there = !settled.contains(&rival.id) && claim.finds(rival);
+                    if !there {
+                        settled.push(rival.id.clone());
+                    }
+                    there
+                });
+                if before.is_empty() && !claim.is_withdrawn() {
+                    return Ok(claim);
+                }
+                let made_way = claim.is_withdrawn() && goes_first(&claim, &before);
+                if made_way || looked.elapsed() > lifetime {
+                    break;
+                }
+            }
+            claim = claim.renew()?;
+        }
+    }
+
+    /// Made under the lock that this writer holds now.
+    fn is_leftover(&self, rival: &Rival) -> bool {
+        self.lock.is_some() && !rival.unlocked
+    }
+
+    fn respect_for(&self, rival: &Rival) -> Duration {
+        if self.is_leftover(rival) && !rival.in_place {
+            self.respect / FOR_A_LEFTOVER
+        } else {
+            self.respect
+        }
+    }
+
+    /// Ends the claim of a writer that took too long; `watched` is how much
+    /// of that was spent here, waiting for it.
+    fn overrule(&self, claim: &Claim, rival: &mut Rival, watched: Duration) -> io::Result<()> {
+        if !rival.in_place && claim.finds_marker_of(rival) {
+            // Since the directory was listed: to be judged as what it is.
+            return Ok(());
+        }
+        if !rival.in_place {
+            claim.call_off(rival)?;
+            if watched >= self.patience {
+                warn_yellow(&format!(
+                    "Warning: another process has been saving '{}' for more than {} s; \
+                     saving without waiting any longer",
+                    self.db_path.display(),
+                    watched.as_secs()
+                ));
+            }
+            return Ok(());
+        }
+        // Once it has begun to rewrite the database, only the lock tells
+        // whether it still is at it.
+        if self.is_leftover(rival) {
+            if let Some(kept) = claim.keep_content_of(rival) {
+                warn_yellow(&format!(
+                    "Warning: an earlier save of '{}' was cut off while it rewrote the file \
+                     in place; what it was writing was kept in '{}'",
+                    self.db_path.display(),
+                    kept.display()
+                ));
+            }
+            return claim.remove_marker_of(rival);
+        }
+        let (content, marker) = claim.files_of(rival);
+        let check = if content.exists() {
+            format!(
+                "compare the database with '{}', which has all it was writing",
+                content.display()
+            )
+        } else {
+            "check the database".to_string()
+        };
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "another process began to rewrite it in place and has not finished; \
+                 nothing was saved. If that process is gone, {check}, and remove '{}'",
+                marker.display()
+            ),
+        ))
+    }
+
+    /// Replaces the database by the content written to the claim. `None`:
+    /// another writer has called this one off, nothing was replaced, and
+    /// the save has to be done again, from the look at the database on.
+    pub(crate) fn put_in_place(&mut self) -> io::Result<Option<Replaced>> {
+        let Some(claim) = self.claim.take() else {
+            return Ok(None);
+        };
+        let replaced = claim.put_in_place()?;
+        if replaced.is_none() {
+            self.called_off += 1;
+            self.respect = (self.respect * 2).min(self.patience * MOST_RESPECT);
+            if self.called_off >= CALLED_OFF_LIMIT {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "it took so long that other processes went ahead each time; \
+                     nothing was saved — run the command again",
+                ));
+            }
+        }
+        Ok(replaced)
     }
 }
 
 /// The database is replaced where it really lives (a symlinked path is
-/// followed, see `atomic::replace_user_file`), so that is where the writers
-/// have to meet.
-///
-/// The link is read, never resolved with `canonicalize`: that opens the
-/// file and asks the OS for its name, and on Windows a database that
-/// another writer is replacing at that very moment answers with the name
-/// of its deleted-file holding area (`\\?\C:\$Extend\$Deleted\...`). No
-/// lock file can be made there, so the save went ahead without the lock
-/// and dropped the other writer's change — seen on CI, one run in dozens
-/// of `r12_parallel_adds_lose_nothing`.
+/// followed, see [`Claim`]), so that is where the writers have to meet.
 fn lock_path(db_path: &Path) -> PathBuf {
     crate::backend::aux_path(&followed(db_path), "lock")
-}
-
-/// `path` with a symbolic link (or a chain of them) followed to the file
-/// it names, a relative target read against the directory of its link.
-/// Anything that is no link is returned as given; so is a chain that does
-/// not end (the write itself reports a loop of links).
-fn followed(path: &Path) -> PathBuf {
-    const HOPS: usize = 40;
-    let mut current = path.to_path_buf();
-    for _ in 0..HOPS {
-        let is_link =
-            fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !is_link {
-            return current;
-        }
-        let Ok(target) = fs::read_link(&current) else {
-            return current;
-        };
-        current = match current.parent() {
-            Some(dir) if !target.is_absolute() && !dir.as_os_str().is_empty() => dir.join(target),
-            _ => target,
-        };
-    }
-    current
 }
 
 fn open(path: &Path, db_path: &Path) -> io::Result<File> {
@@ -166,19 +390,19 @@ mod tests {
         let db = dir.path().join("tasks.json");
 
         let first = acquire(&db);
-        assert!(first.is_held());
+        assert!(first.lock.is_some());
         assert!(dir.path().join("tasks.json.lock").exists());
 
         // Held elsewhere: the wait runs out and the caller goes on unlocked.
         let impatient = acquire_within(&db, Duration::from_millis(30));
-        assert!(!impatient.is_held());
+        assert!(impatient.lock.is_none());
 
         // Released on drop: the next writer gets it. Not necessarily at
         // once: a process another test thread is starting holds a copy of
         // every descriptor of this one from its fork to its exec, the lock
         // with it (seen once under a full `cargo test`).
         drop(first);
-        assert!(acquire_within(&db, Duration::from_secs(5)).is_held());
+        assert!(acquire_within(&db, Duration::from_secs(5)).lock.is_some());
     }
 
     #[test]
@@ -189,7 +413,7 @@ mod tests {
 
         let waiter = {
             let db = db.clone();
-            std::thread::spawn(move || acquire(&db).is_held())
+            std::thread::spawn(move || acquire(&db).lock.is_some())
         };
         std::thread::sleep(Duration::from_millis(50));
         drop(first);
@@ -200,7 +424,7 @@ mod tests {
     fn a_missing_directory_means_no_lock_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("no-such-dir").join("tasks.json");
-        assert!(!acquire(&db).is_held());
+        assert!(acquire(&db).lock.is_none());
     }
 
     /// The lock file is named after the database as given, not after a
@@ -216,7 +440,7 @@ mod tests {
             lock_path(&roundabout),
             dir.path().join("sub").join("..").join("tasks.json.lock")
         );
-        assert!(acquire(&roundabout).is_held());
+        assert!(acquire(&roundabout).lock.is_some());
         assert!(dir.path().join("tasks.json.lock").exists());
     }
 
@@ -235,12 +459,12 @@ mod tests {
         std::os::unix::fs::symlink("links/first", &link).unwrap();
 
         let through_links = acquire(&link);
-        assert!(through_links.is_held());
+        assert!(through_links.lock.is_some());
         assert!(real_dir.join("tasks.json.lock").exists());
         assert!(!dir.path().join("tasks.json.lock").exists());
         assert!(!link_dir.join("first.lock").exists());
         let direct = acquire_within(&real_dir.join("tasks.json"), Duration::ZERO);
-        assert!(!direct.is_held());
+        assert!(direct.lock.is_none());
     }
 
     #[cfg(unix)]
@@ -254,11 +478,11 @@ mod tests {
         std::os::unix::fs::symlink(real_dir.join("tasks.json"), &link).unwrap();
 
         let through_link = acquire(&link);
-        assert!(through_link.is_held());
+        assert!(through_link.lock.is_some());
         assert!(real_dir.join("tasks.json.lock").exists());
         assert!(!dir.path().join("tasks.json.lock").exists());
         let direct = acquire_within(&real_dir.join("tasks.json"), Duration::ZERO);
-        assert!(!direct.is_held());
+        assert!(direct.lock.is_none());
     }
 
     #[cfg(unix)]
@@ -270,7 +494,7 @@ mod tests {
         fs::write(&db, "[]").unwrap();
         fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
 
-        assert!(acquire(&db).is_held());
+        assert!(acquire(&db).lock.is_some());
         let lock = fs::metadata(dir.path().join("tasks.json.lock")).unwrap();
         assert_eq!(lock.permissions().mode() & 0o777, 0o600);
     }
@@ -284,7 +508,369 @@ mod tests {
         fs::write(&victim, "keep").unwrap();
         std::os::unix::fs::symlink(&victim, dir.path().join("tasks.json.lock")).unwrap();
 
-        assert!(!acquire(&db).is_held());
+        assert!(acquire(&db).lock.is_none());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    /// A directory where the lock file goes: there is no lock to be had, as
+    /// on a filesystem that has none.
+    fn without_locks(dir: &Path) -> PathBuf {
+        fs::create_dir(dir.join("tasks.json.lock")).unwrap();
+        dir.join("tasks.json")
+    }
+
+    fn leave(dir: &Path, name: &str, age: Duration) -> PathBuf {
+        let path = dir.join(name);
+        let file = File::create(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age).unwrap();
+        path
+    }
+
+    fn save(writer: &mut WriterLock, data: &[u8]) -> io::Result<Option<Replaced>> {
+        writer.claim()?.write(data)?;
+        writer.put_in_place()
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "tasks.json.lock")
+            .collect();
+        names.sort();
+        names
+    }
+
+    const SHORT: Duration = Duration::from_millis(200);
+    /// The clock that stamps files goes in steps of some milliseconds.
+    const NEARLY_SHORT: Duration = Duration::from_millis(180);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// Read, add one, write, from several threads that have no lock: the
+    /// smallest program that loses updates.
+    #[test]
+    fn without_a_lock_the_claims_alone_keep_writers_apart() {
+        const WRITERS: usize = 6;
+        const ROUNDS: usize = 15;
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        fs::write(&db, "0").unwrap();
+
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    for _ in 0..ROUNDS {
+                        let mut writer = acquire(&db);
+                        assert!(writer.lock.is_none());
+                        writer.claim().unwrap();
+                        let count: usize = fs::read_to_string(&db).unwrap().parse().unwrap();
+                        let next = (count + 1).to_string();
+                        assert!(save(&mut writer, next.as_bytes()).unwrap().is_some());
+                    }
+                });
+            }
+        });
+
+        assert_eq!(fs::read_to_string(&db).unwrap(), (WRITERS * ROUNDS).to_string());
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// The writer that is stuck learns that others went ahead, whether or
+    /// not it has the lock.
+    #[test]
+    fn a_stuck_writer_is_not_waited_for_and_finds_out() {
+        for with_lock in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = if with_lock {
+                dir.path().join("tasks.json")
+            } else {
+                without_locks(dir.path())
+            };
+            let mut stuck = acquire(&db);
+            assert_eq!(stuck.lock.is_some(), with_lock);
+            let started = Instant::now();
+            stuck.claim().unwrap().write(b"stuck").unwrap();
+
+            let mut next = acquire_within(&db, SHORT);
+            assert!(save(&mut next, b"next").unwrap().is_some());
+            assert!(started.elapsed() >= NEARLY_SHORT, "{:?}", started.elapsed());
+            drop(next);
+
+            assert!(stuck.put_in_place().unwrap().is_none());
+            assert_eq!(fs::read_to_string(&db).unwrap(), "next");
+            // Once more, and with more patience for the others.
+            assert_eq!(stuck.respect, 2 * PATIENCE);
+            assert!(save(&mut stuck, b"stuck, again").unwrap().is_some());
+            assert_eq!(fs::read_to_string(&db).unwrap(), "stuck, again");
+            assert_eq!(names_in(dir.path()), ["tasks.json"]);
+        }
+    }
+
+    /// A file that is removed may stay in sight for as long as its writer
+    /// has it open (network disks that work the way Windows does).
+    #[test]
+    fn a_claim_that_was_called_off_is_not_waited_for_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let name = "tasks.json.00000000000000aa.unlocked.tmp";
+        leave(dir.path(), name, HOUR);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let again = leave(dir.path(), "again", HOUR);
+                    fs::rename(again, dir.path().join(name)).unwrap();
+                }
+            });
+            let started = Instant::now();
+            let saved = save(&mut acquire(&db), b"new").map(|replaced| replaced.is_some());
+            done.store(true, Ordering::Relaxed);
+            assert!(saved.unwrap());
+            assert!(started.elapsed() < PATIENCE / 2, "{:?}", started.elapsed());
+        });
+    }
+
+    /// What a killed writer leaves behind is out of the way at once when it
+    /// is old, and soon when it is not.
+    #[test]
+    fn leftovers_do_not_hold_up_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.json");
+        leave(dir.path(), "tasks.json.00000000000000aa.tmp", HOUR);
+        leave(dir.path(), "tasks.json.00000000000000bb.unlocked.tmp", HOUR);
+        leave(dir.path(), "tasks.json.00000000000000cc.inplace.tmp", HOUR);
+        let other = leave(dir.path(), "notes.json.00000000000000dd.tmp", HOUR);
+
+        let mut writer = acquire(&db);
+        let started = Instant::now();
+        writer.claim().unwrap();
+        assert!(started.elapsed() < PATIENCE / FOR_A_LEFTOVER, "{:?}", started.elapsed());
+        assert_eq!(names_in(dir.path()).len(), 2, "{:?}", names_in(dir.path()));
+        assert!(other.exists());
+        drop(writer);
+
+        // Just now, by a writer that had the lock this one has.
+        let started = Instant::now();
+        leave(dir.path(), "tasks.json.00000000000000ee.tmp", Duration::ZERO);
+        let mut writer = acquire_within(&db, FOR_A_LEFTOVER * SHORT);
+        writer.claim().unwrap();
+        assert!(started.elapsed() >= NEARLY_SHORT, "{:?}", started.elapsed());
+        assert!(started.elapsed() < FOR_A_LEFTOVER * SHORT, "{:?}", started.elapsed());
+    }
+
+    /// The claims in `dir`, but for the one with the digits `not`.
+    fn claims_in(dir: &Path, not: &str) -> Vec<String> {
+        let mut names = names_in(dir);
+        names.retain(|name| name.ends_with(".tmp") && !name.contains(not));
+        names
+    }
+
+    /// Two that find each other: the one whose name comes first stays, and
+    /// is never taken for a stuck one, however long that takes...
+    #[test]
+    fn a_waiting_writer_keeps_its_claim_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let last = "ffffffffffffffff";
+        let other = leave(dir.path(), &format!("tasks.json.{last}.unlocked.tmp"), Duration::ZERO);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| acquire(&db).claim().map(|_| ()));
+            let mut seen: Vec<String> = Vec::new();
+            let watched = Instant::now();
+            while watched.elapsed() < 5 * CLAIM_LIFETIME / 2 {
+                for name in claims_in(dir.path(), last) {
+                    let modified = fs::metadata(dir.path().join(&name)).and_then(|m| m.modified());
+                    let age = modified.map(|at| at.elapsed().unwrap_or_default());
+                    assert!(age.is_ok_and(|age| age < PATIENCE / 2) || !dir.path().join(&name).exists());
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(seen.len() > 1, "{seen:?}");
+            fs::remove_file(other).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+    }
+
+    /// ... and the other makes way: the first one could not go ahead while
+    /// it is there.
+    #[test]
+    fn of_two_writers_that_wait_for_each_other_one_makes_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let first = "0000000000000000";
+        let other = leave(dir.path(), &format!("tasks.json.{first}.unlocked.tmp"), Duration::ZERO);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| acquire(&db).claim().map(|_| ()));
+            let (mut there, mut away) = (0, 0);
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(5));
+                match claims_in(dir.path(), first).len() {
+                    0 => away += 1,
+                    _ => there += 1,
+                }
+            }
+            assert!(there < away, "{there} times there, {away} times away");
+            assert!(!waiter.is_finished());
+            fs::remove_file(other).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+    }
+
+    /// Whoever comes after its look at the directory does not hold up a
+    /// writer: a crowd would never let anybody through.
+    #[test]
+    fn only_those_that_were_there_before_are_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let last = "ffffffffffffffff";
+        let other = leave(dir.path(), &format!("tasks.json.{last}.unlocked.tmp"), Duration::ZERO);
+        std::thread::scope(|scope| {
+            let started = Instant::now();
+            let waiter = scope.spawn(|| save(&mut acquire(&db), b"new").map(|_| ()));
+            while claims_in(dir.path(), last).is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            leave(dir.path(), "tasks.json.fffffffffffffffe.unlocked.tmp", Duration::ZERO);
+            fs::remove_file(other).unwrap();
+            waiter.join().unwrap().unwrap();
+            assert!(started.elapsed() < PATIENCE / 2, "{:?}", started.elapsed());
+        });
+        assert_eq!(fs::read_to_string(&db).unwrap(), "new");
+    }
+
+    /// Cut off while it rewrote the database in place, a save leaves the
+    /// only complete copy of what it was writing. With the lock in hand the
+    /// next writer knows that it is over, keeps the copy and goes on;
+    /// without it, nothing is done to a database somebody may still be
+    /// writing to.
+    #[test]
+    fn a_rewrite_in_place_that_never_ended_is_not_run_over() {
+        let content = "tasks.json.00000000000000aa.tmp";
+        let marker = "tasks.json.00000000000000aa.inplace.tmp";
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.json");
+        fs::write(&db, "ha").unwrap();
+        fs::write(leave(dir.path(), content, HOUR), "half and half").unwrap();
+        let started = Instant::now();
+        leave(dir.path(), marker, Duration::ZERO);
+        let mut writer = acquire_within(&db, SHORT);
+        writer.claim().unwrap();
+        assert!(started.elapsed() >= NEARLY_SHORT, "{:?}", started.elapsed());
+        drop(writer);
+        let kept = "tasks.json.00000000000000aa.unsaved";
+        assert_eq!(names_in(dir.path()), ["tasks.json", kept]);
+        assert_eq!(fs::read_to_string(dir.path().join(kept)).unwrap(), "half and half");
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        fs::write(&db, "ha").unwrap();
+        let copy = leave(dir.path(), content, HOUR);
+        leave(dir.path(), marker, HOUR);
+        let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains(content) && error.contains(marker), "{error}");
+        assert_eq!(names_in(dir.path()), ["tasks.json", marker, content]);
+        fs::remove_file(copy).unwrap();
+        let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
+        assert!(!error.contains(content) && error.contains(marker), "{error}");
+        assert_eq!(fs::read_to_string(&db).unwrap(), "ha");
+    }
+
+    /// Called off too late: it was past its last look at its claim, and
+    /// rewrites the database. That takes as long as it takes.
+    #[test]
+    fn a_rewrite_in_place_that_began_meanwhile_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let name = "tasks.json.00000000000000aa.unlocked";
+        let claim = leave(dir.path(), &format!("{name}.tmp"), Duration::ZERO);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| acquire_within(&db, 10 * SHORT).claim().map(|_| ()));
+            std::thread::sleep(5 * SHORT);
+            let marker = leave(dir.path(), &format!("{name}.inplace.tmp"), Duration::ZERO);
+            fs::remove_file(claim).unwrap();
+            // Past the patience there was left for the claim.
+            std::thread::sleep(6 * SHORT);
+            fs::remove_file(marker).unwrap();
+            waiter.join().unwrap().unwrap();
+        });
+    }
+
+    /// Whatever goes on around it, a save ends: all the waiting it does is
+    /// taken together.
+    #[test]
+    fn waiting_has_an_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let mut writer = acquire_within(&db, SHORT);
+        leave(dir.path(), "tasks.json.00000000000000aa.unlocked.tmp", Duration::ZERO);
+        writer.claim().unwrap();
+        assert!(writer.waited >= NEARLY_SHORT, "{:?}", writer.waited);
+        drop(writer);
+
+        let mut writer = acquire(&db);
+        writer.waited = IN_ALL * PATIENCE;
+        leave(dir.path(), "tasks.json.00000000000000bb.unlocked.tmp", Duration::ZERO);
+        let error = writer.claim().map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("nothing was saved"), "{error}");
+        assert_eq!(names_in(dir.path()), ["tasks.json.00000000000000bb.unlocked.tmp"]);
+    }
+
+    /// Two that cannot keep up with each other's patience do not go on for
+    /// ever either.
+    #[test]
+    fn a_writer_that_is_always_called_off_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = without_locks(dir.path());
+        let mut writer = acquire(&db);
+        for round in 1..=CALLED_OFF_LIMIT {
+            writer.claim().unwrap().write(b"late").unwrap();
+            for name in names_in(dir.path()) {
+                fs::remove_file(dir.path().join(name)).unwrap();
+            }
+            let outcome = writer.put_in_place();
+            if round < CALLED_OFF_LIMIT {
+                assert!(outcome.unwrap().is_none());
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("nothing was saved"));
+            }
+        }
+        assert!(!db.exists());
+    }
+
+    /// A directory that can be written to but not listed. With the lock the
+    /// others are known to be out; without it there is no telling.
+    #[cfg(unix)]
+    #[test]
+    fn without_the_lock_a_directory_that_cannot_be_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = tempfile::tempdir().unwrap();
+        let unlocked = tempfile::tempdir().unwrap();
+        let with_lock = locked.path().join("tasks.json");
+        let without_lock = without_locks(unlocked.path());
+        let chmod = |mode| {
+            for dir in [&locked, &unlocked] {
+                fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        chmod(0o300);
+        let readable = fs::read_dir(locked.path()).is_ok();
+        let first = save(&mut acquire(&with_lock), b"new").map(|replaced| replaced.is_some());
+        let second = save(&mut acquire(&without_lock), b"new").map(|_| ());
+        chmod(0o700);
+        if readable {
+            eprintln!("skipping: running as a user that ignores directory modes (root?)");
+            return;
+        }
+        assert!(first.unwrap());
+        let error = second.unwrap_err().to_string();
+        assert!(error.contains("other writers"), "{error}");
+        assert_eq!(names_in(unlocked.path()), [""; 0]);
     }
 }

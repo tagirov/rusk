@@ -51,7 +51,34 @@
 
 ## Install
 
+### Ready-made builds
+
+[Releases](https://github.com/tagirov/rusk/releases) after 0.7.3 come with
+one file per system. It holds the program with everything in it, SQLite
+databases included.
+
+| System | Intel/AMD | ARM |
+|---|---|---|
+| Linux, any distribution | `rusk-x86_64-unknown-linux-musl.tar.gz` | `rusk-aarch64-unknown-linux-musl.tar.gz` |
+| macOS 11 or later | `rusk-x86_64-apple-darwin.tar.gz` | `rusk-aarch64-apple-darwin.tar.gz` |
+| Windows | `rusk-x86_64-pc-windows-msvc.zip` | `rusk-aarch64-pc-windows-msvc.zip` |
+
+Linux/macOS, in the directory of the downloaded file:
+
+```bash
+tar -xzf rusk-*.tar.gz rusk
+sudo mkdir -p /usr/local/bin
+sudo install -m 755 rusk /usr/local/bin
+```
+
+macOS blocks a program that a browser has downloaded. Allow this one with
+`xattr -d com.apple.quarantine rusk` before you install it.
+
+Windows: unpack `rusk.exe` into a directory that is on your `PATH`.
+
 ### Cargo (Linux, macOS, Windows)
+
+Needs Rust 1.89 or newer (`rustup update`), like every build from source.
 
 ```bash
 cargo install --git https://github.com/tagirov/rusk

@@ -1,0 +1,163 @@
+name: Release builds
+
+# The files of a release: rusk for every platform, each tried out as packed.
+#
+# For a draft: Actions, "Release builds", "Run workflow", and the tag of the
+# draft. It gets the files, and its tag will be made at the commit they were
+# built from. Publishing it stays a decision of its own. A release that is
+# published without files gets them afterwards.
+#
+# A push that changes this file or the dependencies builds everything and
+# attaches nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to attach the files to (empty: only build them)"
+        type: string
+        default: ""
+  release:
+    types: [ published ]
+  push:
+    branches: [ "main" ]
+    paths: [ ".github/workflows/release.yml", "Cargo.lock" ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  check:
+
+    # Not for a release that was published with its files.
+    if: github.event_name != 'release' || !github.event.release.assets[0]
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: The release is the version that is about to be built
+      if: env.TAG != ''
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+        if [ "$TAG" != "$version" ]; then
+          echo "::error::this commit is version $version, not $TAG"
+          exit 1
+        fi
+        # A draft has no tag yet; a published release is what its tag says.
+        tagged=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f 1)
+        if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
+          echo "::error::$TAG is published from $tagged; run this workflow on the tag"
+          exit 1
+        fi
+
+  build:
+
+    needs: check
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        # Static (musl), so that one file runs on any distribution.
+        - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+        - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+        - { target: aarch64-apple-darwin, os: macos-latest }
+        - { target: x86_64-apple-darwin, os: macos-26-intel }
+        - { target: x86_64-pc-windows-msvc, os: windows-latest }
+        - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # Smaller files for a longer build.
+      CARGO_PROFILE_RELEASE_LTO: "true"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      # For SQLite; cc would look for a compiler named after the target.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+      # The oldest macOS that runs on both kinds of processor.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      # Runs without the Visual C++ runtime installed.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: C compiler for musl (SQLite)
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y musl-tools
+    - name: Build
+      run: |
+        rustup target add "$TARGET"
+        cargo build --release --locked --features backend-sqlite --target "$TARGET"
+    - name: Pack
+      env:
+        COPYFILE_DISABLE: "1" # no ._* files in a tar made on macOS
+      run: |
+        mkdir pack
+        cp LICENSE README.md pack/
+        if [ "$RUNNER_OS" = Windows ]; then
+          cp "target/$TARGET/release/rusk.exe" pack/
+          cd pack && 7z a "../rusk-$TARGET.zip" rusk.exe LICENSE README.md
+        else
+          cp "target/$TARGET/release/rusk" pack/
+          tar -C pack -czf "rusk-$TARGET.tar.gz" rusk LICENSE README.md
+        fi
+    - name: Try what was packed
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+        mkdir try && cd try
+        if [ "$RUNNER_OS" = Windows ]; then
+          7z x "../rusk-$TARGET.zip"
+        else
+          tar -xzf "../rusk-$TARGET.tar.gz"
+        fi
+        if [ "$RUNNER_OS" = Linux ]; then
+          file rusk | grep -E 'static(ally|-pie) linked'
+        fi
+        ./rusk --version | grep -F "$version"
+        export RUSK_CONFIG=""
+        for db in tasks.json tasks.md tasks.db; do
+          export RUSK_DB="$db"
+          ./rusk add "built for $TARGET"
+          ./rusk mark 1
+          ./rusk 1 --json | tee task.json
+          grep -F "built for $TARGET" task.json | grep -F '"done":true'
+        done
+    - uses: actions/upload-artifact@v7
+      with:
+        name: rusk-${{ matrix.target }}
+        path: rusk-${{ matrix.target }}.*
+        if-no-files-found: error
+
+  attach:
+
+    needs: build
+    if: github.event_name == 'release' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        path: files
+        merge-multiple: true
+    - name: Attach the files to the release
+      working-directory: files
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        sha256sum rusk-* | tee SHA256SUMS
+        if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then
+          gh release edit "$TAG" --target "$GITHUB_SHA"
+        fi
+        gh release upload "$TAG" --clobber rusk-* SHA256SUMS

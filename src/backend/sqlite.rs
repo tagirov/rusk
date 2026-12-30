@@ -445,14 +445,39 @@ fn upgrade_schema(tx: &Connection, layout: &Layout, at: At<'_>) -> Result<()> {
 /// the file format versions: 2 is WAL), so the copy is read without a WAL
 /// of its own.
 fn image(conn: &Connection, at: At<'_>) -> Result<Vec<u8>> {
-    let mut image = conn
-        .serialize(rusqlite::MAIN_DB)
-        .map_err(at.failed("Failed to copy the database"))?
-        .to_vec();
+    let mut image = serialized(conn).map_err(at.failed("Failed to copy the database"))?;
     if image.get(18..20) == Some(&[2, 2]) {
         image[18..20].copy_from_slice(&[1, 1]);
     }
     Ok(image)
+}
+
+/// SQLite's own copy of the database. `Connection::serialize` wants the
+/// connection for itself (`&mut` since rusqlite 0.41, as it may hand out the
+/// pages SQLite works on), and an open transaction has it borrowed. This
+/// asks for a copy every time, and holds nothing of SQLite's when it
+/// returns.
+fn serialized(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
+    use rusqlite::ffi;
+    let mut len = 0;
+    // SAFETY: the handle is open while `conn` is borrowed, and used on this
+    // thread only (`Connection` is not `Sync`). Without
+    // `SQLITE_SERIALIZE_NOCOPY` the result is null, or `len` bytes that are
+    // the caller's to free.
+    unsafe {
+        let db = conn.handle();
+        let data = ffi::sqlite3_serialize(db, c"main".as_ptr(), &raw mut len, 0);
+        if data.is_null() {
+            let message = std::ffi::CStr::from_ptr(ffi::sqlite3_errmsg(db));
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_NOMEM),
+                Some(message.to_string_lossy().into_owned()),
+            ));
+        }
+        let copy = std::slice::from_raw_parts(data, len as usize).to_vec();
+        ffi::sqlite3_free(data.cast());
+        Ok(copy)
+    }
 }
 
 /// After a commit that left a quarter of the file or more free (tasks

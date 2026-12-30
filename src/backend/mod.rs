@@ -540,7 +540,7 @@ impl Backend {
         // replacement: what gets replaced is exactly what was kept as
         // `.before_restore`. (SQLite guards its own write, see `sqlite`.)
         let mut lock = match self {
-            Backend::File(b) => Some(b.lock()?),
+            Backend::File(b) => Some(b.lock().context("Failed to restore from backup")?),
             #[cfg(any(
                 feature = "backend-sqlite",
                 feature = "backend-http",

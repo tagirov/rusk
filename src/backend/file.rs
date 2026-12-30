@@ -29,6 +29,9 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reading {
     Database,
+    /// The database at first sight. What makes no sense then is looked at
+    /// again before anything is said about it, see [`FileBackend::read`].
+    FirstLook,
     /// The `.backup` copy, for `rusk restore`.
     Backup,
 }
@@ -44,7 +47,8 @@ pub(super) enum Change {
 
 /// How often [`FileBackend::update`] starts over when the database keeps
 /// changing under it. Other rusk processes keep out while it saves; this
-/// is for programs that do not know of the arrangement.
+/// is for programs that do not know of the arrangement, and for a save so
+/// slow that the others went ahead of it.
 const UPDATE_ATTEMPTS: u32 = 5;
 
 #[derive(Debug)]
@@ -90,7 +94,10 @@ impl FileBackend {
     }
 
     pub(super) fn read(&self) -> Result<super::Loaded> {
-        let (tasks, seen) = self.read_current()?;
+        let (tasks, seen) = match self.read_as(Reading::FirstLook) {
+            Err(_) if self.can_be_read_again() => self.read_again()?,
+            read => read?,
+        };
         self.set_seen(seen);
         Ok(super::Loaded {
             tasks,
@@ -98,13 +105,34 @@ impl FileBackend {
         })
     }
 
+    /// What comes out of a device or a FIFO is there once.
+    fn can_be_read_again(&self) -> bool {
+        !atomic::is_special_file(&self.path)
+    }
+
+    /// Reads a file that made no sense once more. One that is rewritten in
+    /// place may have been read half-way: while a writer was at it, or after
+    /// one was cut off. A turn among the writers ends both.
+    fn read_again(&self) -> Result<(Vec<Task>, Seen)> {
+        let _turn = if atomic::is_being_rewritten(&self.path) {
+            Some(self.turn("read")?)
+        } else {
+            None
+        };
+        self.read_current()
+    }
+
     /// The tasks in the file right now, with the identity of the content
     /// they were decoded from.
     fn read_current(&self) -> Result<(Vec<Task>, Seen)> {
+        self.read_as(Reading::Database)
+    }
+
+    fn read_as(&self, reading: Reading) -> Result<(Vec<Task>, Seen)> {
         let Some(data) = self.read_text()? else {
             return Ok((Vec::new(), Seen::Missing));
         };
-        let tasks = self.records(&data, Reading::Database)?;
+        let tasks = self.records(&data, reading)?;
         Ok((tasks, Seen::Content(Fingerprint::of(data.as_bytes()))))
     }
 
@@ -167,9 +195,9 @@ impl FileBackend {
         Ok(now == seen)
     }
 
-    /// Creates the database directory and takes the writer lock. Looking at
-    /// the current content, deciding and replacing it all have to happen
-    /// while the returned guard lives.
+    /// Creates the database directory, takes the writer lock and waits until
+    /// it is this writer's turn. Looking at the current content, deciding
+    /// and replacing it all have to happen while the returned guard lives.
     pub(super) fn lock(&self) -> Result<WriterLock> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -179,7 +207,20 @@ impl FileBackend {
                 )
             })?;
         }
-        Ok(lock::acquire(&self.path))
+        self.turn("write")
+    }
+
+    /// `action` is what the turn is for, as in [`failed_to`](Self::failed_to).
+    fn turn(&self, action: &str) -> Result<WriterLock> {
+        let mut lock = lock::acquire(&self.path);
+        match lock.claim() {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                Err(anyhow::Error::new(NotBegun(format!("{}: {e}", self.failed_to(action)))))
+            }
+            // Any other reason why there is no turn to be had is for the
+            // save to report: there may be nothing to save.
+            _ => Ok(lock),
+        }
     }
 
     /// Reads a `.backup` copy for `rusk restore`: the tasks plus the raw
@@ -207,7 +248,10 @@ impl FileBackend {
         let records = self.decode(data, reading)?;
         if records.is_empty() && !self.format.is_empty_database(data) {
             match reading {
-                Reading::Database => super::warn_once(&format!(
+                Reading::FirstLook if self.can_be_read_again() => {
+                    bail!("no tasks were recognized")
+                }
+                Reading::FirstLook | Reading::Database => super::warn_once(&format!(
                     "Warning: no tasks were recognized in '{}', and it is not an empty {} \
                      database either; the next save will overwrite its content",
                     self.path.display(),
@@ -238,7 +282,7 @@ impl FileBackend {
             // that fails during `rusk restore` must not be answered with
             // "restore from backup".)
             if self.format == DbFormat::Json
-                && reading == Reading::Database
+                && reading != Reading::Backup
                 && let Some(decode_err) = e.downcast_ref::<serde_json::Error>()
             {
                 // serde_json stops at the first thing that is not a task
@@ -294,7 +338,7 @@ impl FileBackend {
                     "Failed to parse the {} {} at '{}': {e:#}",
                     self.format.name(),
                     match reading {
-                        Reading::Database => "database file",
+                        Reading::Database | Reading::FirstLook => "database file",
                         Reading::Backup => "backup",
                     },
                     self.path.display()
@@ -415,9 +459,7 @@ impl FileBackend {
         task_count: usize,
         change: Change,
     ) -> Result<()> {
-        let report = |e: std::io::Error| {
-            format!("Failed to write the database file '{}': {e}", self.path.display())
-        };
+        let report = |e: std::io::Error| format!("{}: {e}", self.failed_to("write"));
         let not_begun = |e| anyhow::Error::new(NotBegun(report(e)));
         let failed = |e| anyhow::anyhow!(report(e));
         let still_expected = || match self.holds(expected)? {
@@ -610,6 +652,69 @@ mod tests {
 
     fn texts(tasks: &[Task]) -> Vec<&str> {
         tasks.iter().map(|task| task.text.as_str()).collect()
+    }
+
+    /// A file that is rewritten in place holds a part of the tasks for a
+    /// moment, or none. "There is no such task" is no answer then, and
+    /// "this is no task list" neither: both wait until it is whole.
+    #[test]
+    fn half_a_file_is_not_taken_for_all_of_it() {
+        let list = |tasks: &[Task]| serde_json::to_string(tasks).unwrap();
+        let all = list(&[task(1, "task 1"), task(2, "task 2")]);
+        // In most formats the first half of a list is a list as well. Of the
+        // JSON one stands in for them that has the first task only.
+        for begun in [list(&[task(1, "task 1")]), all[..all.len() / 2].to_string()] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tasks.json");
+            fs::create_dir(dir.path().join("tasks.json.lock")).unwrap();
+            fs::write(&path, &begun).unwrap();
+            let marker = dir.path().join("tasks.json.00000000000000aa.unlocked.inplace.tmp");
+            fs::write(&marker, "").unwrap();
+
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    fs::write(&path, &all).unwrap();
+                    fs::remove_file(&marker).unwrap();
+                });
+                let backend = FileBackend::new(path.clone()).unwrap();
+                let snapshot = backend.load().unwrap();
+                let updated = backend
+                    .update(&snapshot, true, &mut |tasks: &mut Vec<Task>| {
+                        Ok(tasks.iter().any(|task| task.id == 2))
+                    })
+                    .unwrap();
+                assert!(updated.value, "{begun:?}");
+                assert_eq!(texts(&updated.tasks), ["task 1", "task 2"]);
+            });
+        }
+    }
+
+    /// What comes out of a FIFO (`<(...)` in a shell) is there once. A second
+    /// look at it would wait for somebody to write into it, for ever.
+    #[test]
+    #[cfg(unix)]
+    fn a_stream_is_looked_at_once() {
+        for (data, tasks) in [("no task list", None), ("", Some(0)), ("[]", Some(0))] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tasks.json");
+            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+            // SAFETY: a valid NUL-terminated path of our own directory.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            let (done, outcome) = std::sync::mpsc::channel();
+            let reader = path.clone();
+            std::thread::spawn(move || {
+                let loaded = FileBackend::new(reader).unwrap().load();
+                done.send(loaded.map(|tasks| tasks.len()).map_err(|e| format!("{e:#}"))).unwrap();
+            });
+            fs::write(&path, data).unwrap();
+            let loaded = outcome.recv_timeout(std::time::Duration::from_secs(20));
+            let loaded = loaded.expect("still waiting for more to come");
+            if let Err(error) = &loaded {
+                assert!(error.contains("JSON parsing error"), "{error}");
+            }
+            assert_eq!(loaded.ok(), tasks, "{data:?}");
+        }
     }
 
     /// Somebody who knows nothing of locks and claims (an editor, a sync

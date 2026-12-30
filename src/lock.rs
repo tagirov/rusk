@@ -42,12 +42,15 @@
 //!
 //! Where the database cannot be renamed over, it is rewritten in place,
 //! which nobody can call off half-way: a marker file says so, and the
-//! others keep out, see [`Claim::put_in_place`].
+//! others keep out, see [`Claim::put_in_place`]. If its writer dies during
+//! that, the next one completes what it had begun ([`Claim::settle`]).
 //!
 //! Readers take no part in this: the atomic replace already shows them the
-//! old content or the new one.
+//! old content or the new one. (A file rewritten in place can be read
+//! half-way. A writer reads when it is its turn; whoever cannot make sense
+//! of what is there takes a turn as well, see `FileBackend::read`.)
 
-use crate::atomic::{Claim, Replaced, Rival, followed};
+use crate::atomic::{Claim, CutOff, Replaced, Rival, STALE_TEMP_AGE, followed};
 use crate::backend::warn_yellow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -159,6 +162,10 @@ impl WriterLock {
     /// on nobody replaces the database — or if somebody does, having lost
     /// patience with this writer, [`put_in_place`](Self::put_in_place)
     /// tells.
+    ///
+    /// An error of the kind `TimedOut` says that another save is in the way
+    /// and stays there; the database may be half written then. Any other
+    /// one says why this writer cannot make a claim.
     pub(crate) fn claim(&mut self) -> io::Result<&mut Claim> {
         let claim = match self.claim.take() {
             Some(claim) => claim,
@@ -182,6 +189,8 @@ impl WriterLock {
         // Those that are out of the way for good. A directory listing may
         // go on showing them.
         let mut settled: Vec<String> = Vec::new();
+        // Of these, the ones that left the database half written.
+        let mut cut_off: Vec<Rival> = Vec::new();
         loop {
             let started_to_look = Instant::now();
             let mut before = match claim.rivals() {
@@ -198,6 +207,7 @@ impl WriterLock {
             };
             before.retain(|rival| !settled.contains(&rival.id));
             if before.is_empty() {
+                self.complete(&claim, &cut_off)?;
                 return Ok(claim);
             }
             let looked = Instant::now();
@@ -213,16 +223,14 @@ impl WriterLock {
                     let as_seen = (rival.id.clone(), rival.in_place);
                     let since = *first_seen.entry(as_seen).or_insert_with(Instant::now);
                     let watched = since.elapsed();
-                    if watched.max(claim.age_of(rival)) < self.respect_for(rival) {
+                    if watched.max(claim.age_of(rival)) < self.respect_for(&claim, rival) {
                         continue;
                     }
-                    match self.overrule(&claim, rival, watched) {
-                        Ok(()) => {}
-                        // Another user's, in a directory where everybody
-                        // removes only their own files. It was made under
-                        // the lock, and that is here: its writer is gone.
-                        Err(_) if self.is_leftover(rival) => settled.push(rival.id.clone()),
-                        Err(e) => return Err(e),
+                    if self.overrule(&claim, rival, watched)? {
+                        settled.push(rival.id.clone());
+                        if rival.in_place {
+                            cut_off.push(rival.clone());
+                        }
                     }
                 }
                 let waited = self.waited + started.elapsed();
@@ -247,6 +255,7 @@ impl WriterLock {
                     there
                 });
                 if before.is_empty() && !claim.is_withdrawn() {
+                    self.complete(&claim, &cut_off)?;
                     return Ok(claim);
                 }
                 let made_way = claim.is_withdrawn() && goes_first(&claim, &before);
@@ -258,13 +267,14 @@ impl WriterLock {
         }
     }
 
-    /// Made under the lock that this writer holds now.
-    fn is_leftover(&self, rival: &Rival) -> bool {
-        self.lock.is_some() && !rival.unlocked
+    /// Nobody is at it any more: it was made under the lock that this writer
+    /// holds now, or longer ago than any save takes.
+    fn is_leftover(&self, claim: &Claim, rival: &Rival) -> bool {
+        (self.lock.is_some() && !rival.unlocked) || claim.age_of(rival) > STALE_TEMP_AGE
     }
 
-    fn respect_for(&self, rival: &Rival) -> Duration {
-        if self.is_leftover(rival) && !rival.in_place {
+    fn respect_for(&self, claim: &Claim, rival: &Rival) -> Duration {
+        if self.is_leftover(claim, rival) && !rival.in_place {
             self.respect / FOR_A_LEFTOVER
         } else {
             self.respect
@@ -272,36 +282,37 @@ impl WriterLock {
     }
 
     /// Ends the claim of a writer that took too long; `watched` is how much
-    /// of that was spent here, waiting for it.
-    fn overrule(&self, claim: &Claim, rival: &mut Rival, watched: Duration) -> io::Result<()> {
+    /// of that was spent here, waiting for it. True when nothing more is to
+    /// come of it, whatever is still to be seen in the directory.
+    fn overrule(&self, claim: &Claim, rival: &mut Rival, watched: Duration) -> io::Result<bool> {
         if !rival.in_place && claim.finds_marker_of(rival) {
             // Since the directory was listed: to be judged as what it is.
-            return Ok(());
+            return Ok(false);
         }
+        let is_leftover = self.is_leftover(claim, rival);
         if !rival.in_place {
-            claim.call_off(rival)?;
-            if watched >= self.patience {
+            match claim.call_off(rival) {
+                // Another user's, in a directory where everybody removes
+                // only their own files.
+                Err(_) if is_leftover => return Ok(true),
+                called_off => called_off?,
+            }
+            // Its age may be known better than from watching it, so the
+            // wait can have been a little shorter than the patience.
+            if watched >= self.patience / 2 {
                 warn_yellow(&format!(
                     "Warning: another process has been saving '{}' for more than {} s; \
                      saving without waiting any longer",
                     self.db_path.display(),
-                    watched.as_secs()
+                    watched.max(claim.age_of(rival)).as_secs()
                 ));
             }
-            return Ok(());
+            return Ok(false);
         }
         // Once it has begun to rewrite the database, only the lock tells
-        // whether it still is at it.
-        if self.is_leftover(rival) {
-            if let Some(kept) = claim.keep_content_of(rival) {
-                warn_yellow(&format!(
-                    "Warning: an earlier save of '{}' was cut off while it rewrote the file \
-                     in place; what it was writing was kept in '{}'",
-                    self.db_path.display(),
-                    kept.display()
-                ));
-            }
-            return claim.remove_marker_of(rival);
+        // whether it still is at it, or a very long time.
+        if is_leftover {
+            return Ok(true);
         }
         let (content, marker) = claim.files_of(rival);
         let check = if content.exists() {
@@ -320,6 +331,42 @@ impl WriterLock {
                 marker.display()
             ),
         ))
+    }
+
+    /// Completes what was `cut_off` in the middle of the database. Done when
+    /// it is this writer's turn: two at once could get in each other's way.
+    fn complete(&self, claim: &Claim, cut_off: &[Rival]) -> io::Result<()> {
+        for rival in cut_off {
+            let done = match claim.settle(rival) {
+                Ok(CutOff::Done) => None,
+                Ok(CutOff::Completed) => Some("it has been completed".to_string()),
+                Ok(CutOff::Kept(kept)) => {
+                    Some(format!("what it was writing was kept in '{}'", kept.display()))
+                }
+                Err(e) => {
+                    let (content, _) = claim.files_of(rival);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "an earlier save was cut off while it rewrote it in place, and \
+                             cannot be completed from '{}' ({e})",
+                            content.display()
+                        ),
+                    ));
+                }
+            };
+            if let Some(done) = done {
+                warn_yellow(&format!(
+                    "Warning: an earlier save of '{}' was cut off while it rewrote the file \
+                     in place; {done}",
+                    self.db_path.display()
+                ));
+            }
+            // Another user's may have to stay, in a directory where
+            // everybody removes only their own files.
+            let _ = claim.remove_marker_of(rival);
+        }
+        Ok(())
     }
 
     /// Replaces the database by the content written to the claim. `None`:
@@ -620,7 +667,8 @@ mod tests {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
                     let again = leave(dir.path(), "again", HOUR);
-                    fs::rename(again, dir.path().join(name)).unwrap();
+                    // Windows may refuse it while the file is being looked at.
+                    let _ = fs::rename(again, dir.path().join(name));
                 }
             });
             let started = Instant::now();
@@ -734,7 +782,8 @@ mod tests {
             while claims_in(dir.path(), last).is_empty() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // Time for its look, but not for it to make another claim.
+            std::thread::sleep(4 * CLAIM_LIFETIME / 10);
             leave(dir.path(), "tasks.json.fffffffffffffffe.unlocked.tmp", Duration::ZERO);
             fs::remove_file(other).unwrap();
             waiter.join().unwrap().unwrap();
@@ -743,42 +792,135 @@ mod tests {
         assert_eq!(fs::read_to_string(&db).unwrap(), "new");
     }
 
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// Leaves in `dir` what a save has made that was cut off `age` ago while
+    /// it rewrote the database in place, `begun` being as far as it got.
+    fn cut_off(dir: &Path, begun: &str, age: Duration, digits: &str) {
+        fs::write(dir.join("tasks.json"), begun).unwrap();
+        let content = leave(dir, &format!("tasks.json.{digits}.tmp"), age);
+        let mut content = OpenOptions::new().write(true).open(content).unwrap();
+        io::Write::write_all(&mut content, b"half and half").unwrap();
+        content.set_modified(std::time::SystemTime::now() - age).unwrap();
+        leave(dir, &format!("tasks.json.{digits}.inplace.tmp"), age);
+    }
+
     /// Cut off while it rewrote the database in place, a save leaves the
     /// only complete copy of what it was writing. With the lock in hand the
-    /// next writer knows that it is over, keeps the copy and goes on;
-    /// without it, nothing is done to a database somebody may still be
-    /// writing to.
+    /// next writer knows that it is over, and completes it.
     #[test]
-    fn a_rewrite_in_place_that_never_ended_is_not_run_over() {
-        let content = "tasks.json.00000000000000aa.tmp";
-        let marker = "tasks.json.00000000000000aa.inplace.tmp";
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("tasks.json");
-        fs::write(&db, "ha").unwrap();
-        fs::write(leave(dir.path(), content, HOUR), "half and half").unwrap();
-        let started = Instant::now();
-        leave(dir.path(), marker, Duration::ZERO);
-        let mut writer = acquire_within(&db, SHORT);
-        writer.claim().unwrap();
-        assert!(started.elapsed() >= NEARLY_SHORT, "{:?}", started.elapsed());
-        drop(writer);
+    fn a_rewrite_in_place_that_was_cut_off_is_completed() {
         let kept = "tasks.json.00000000000000aa.unsaved";
-        assert_eq!(names_in(dir.path()), ["tasks.json", kept]);
-        assert_eq!(fs::read_to_string(dir.path().join(kept)).unwrap(), "half and half");
+        for (begun, then, left) in [
+            ("", "half and half", None),
+            ("half and", "half and half", None),
+            ("half and half", "half and half", None),
+            // Not begun, or repaired by hand.
+            ("something else", "something else", Some(kept)),
+            ("half and half and more", "half and half and more", Some(kept)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            cut_off(dir.path(), begun, MINUTE, "00000000000000aa");
+            let db = dir.path().join("tasks.json");
+            acquire(&db).claim().unwrap();
+            assert_eq!(fs::read_to_string(&db).unwrap(), then, "{begun:?}");
+            let names: Vec<&str> = ["tasks.json"].into_iter().chain(left).collect();
+            assert_eq!(names_in(dir.path()), names, "{begun:?}");
+            if left.is_some() {
+                assert_eq!(fs::read_to_string(dir.path().join(kept)).unwrap(), "half and half");
+            }
+        }
 
+        // The lock may not reach everybody: one that began just now is
+        // given the time it takes.
+        let dir = tempfile::tempdir().unwrap();
+        let started = Instant::now();
+        cut_off(dir.path(), "half", Duration::ZERO, "00000000000000aa");
+        let db = dir.path().join("tasks.json");
+        acquire_within(&db, SHORT).claim().unwrap();
+        assert!(started.elapsed() >= NEARLY_SHORT, "{:?}", started.elapsed());
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half and half");
+    }
+
+    /// Completing it is a change to the database like any other, and waits
+    /// for its turn.
+    #[test]
+    fn what_was_cut_off_is_completed_after_those_before() {
+        let dir = tempfile::tempdir().unwrap();
+        cut_off(dir.path(), "half", MINUTE, "00000000000000aa");
+        // Digits on either side of whatever this writer gets.
+        for digits in ["0000000000000000", "ffffffffffffffff"] {
+            leave(dir.path(), &format!("tasks.json.{digits}.unlocked.tmp"), Duration::ZERO);
+        }
+        let db = dir.path().join("tasks.json");
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| acquire(&db).claim().map(|_| ()));
+            for digits in ["0000000000000000", "ffffffffffffffff"] {
+                std::thread::sleep(SHORT);
+                assert_eq!(fs::read_to_string(&db).unwrap(), "half");
+                let other = dir.path().join(format!("tasks.json.{digits}.unlocked.tmp"));
+                fs::remove_file(other).unwrap();
+            }
+            waiter.join().unwrap().unwrap();
+        });
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half and half");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// Without the lock there is no telling whether it is over. Nothing is
+    /// done to a database somebody may still be writing to, for an hour.
+    #[test]
+    fn without_the_lock_a_rewrite_in_place_is_over_when_it_is_old() {
+        let digits = "00000000000000aa.unlocked";
+        let content = format!("tasks.json.{digits}.tmp");
+        let marker = format!("tasks.json.{digits}.inplace.tmp");
         let dir = tempfile::tempdir().unwrap();
         let db = without_locks(dir.path());
-        fs::write(&db, "ha").unwrap();
-        let copy = leave(dir.path(), content, HOUR);
-        leave(dir.path(), marker, HOUR);
+        cut_off(dir.path(), "half", 50 * MINUTE, digits);
+        let error = acquire(&db).claim().map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let error = error.to_string();
+        assert!(error.contains(&content) && error.contains(&marker), "{error}");
+        assert_eq!(names_in(dir.path()), ["tasks.json", &marker, &content]);
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half");
+
+        fs::remove_file(dir.path().join(&content)).unwrap();
         let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
-        assert!(error.contains(content) && error.contains(marker), "{error}");
-        assert_eq!(names_in(dir.path()), ["tasks.json", marker, content]);
-        fs::remove_file(copy).unwrap();
-        let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
-        assert!(!error.contains(content) && error.contains(marker), "{error}");
-        assert_eq!(fs::read_to_string(&db).unwrap(), "ha");
+        assert!(!error.contains(&content) && error.contains(&marker), "{error}");
+
+        cut_off(dir.path(), "half", HOUR + MINUTE, digits);
+        acquire(&db).claim().unwrap();
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half and half");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// The copy is not given up before the database has all of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_in_place_that_cannot_be_completed_keeps_its_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        cut_off(dir.path(), "half", MINUTE, "00000000000000aa");
+        let db = dir.path().join("tasks.json");
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o400)).unwrap();
+        if OpenOptions::new().write(true).open(&db).is_ok() {
+            eprintln!("skipping: running as a user that ignores file modes (root?)");
+            return;
+        }
+        let before = names_in(dir.path());
+        let error = acquire(&db).claim().map(|_| ()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("tasks.json.00000000000000aa.tmp"), "{error}");
+        assert_eq!(names_in(dir.path()), before);
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half");
+
+        // A copy that cannot be read (another user's) is no empty one.
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&db, "").unwrap();
+        let copy = dir.path().join("tasks.json.00000000000000aa.tmp");
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+        acquire(&db).claim().unwrap();
+        assert_eq!(names_in(dir.path()), ["tasks.json", "tasks.json.00000000000000aa.unsaved"]);
     }
 
     /// Called off too late: it was past its last look at its claim, and

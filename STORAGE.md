@@ -332,6 +332,11 @@ copy.
   fsynced and renamed into place. A crash, a full disk or a parallel `rusk`
   leaves the old content or the new one, never a truncated file. The file
   mode (e.g. `0600`) and a symlinked database path survive the save.
+- A database that cannot be replaced (a single file mounted into a
+  container) is rewritten in place instead, with a warning. If that is cut
+  off, the next command completes it from the temp file next to it. On a
+  disk without locks the process may still be at it: saves are refused then,
+  for an hour at the most, and the message names the files to look at.
 - An empty (zero-byte) database file is never copied over an existing
   backup.
 - A database that cannot be read is never taken for an empty one: no
@@ -364,8 +369,8 @@ copy.
   other has just written. Where there is a choice, one `rusk serve` with
   the others [connected to it](#remote-and-git-backed-databases) is the
   safer way to share a database.
-- A save waits for a minute at the most. If the database is never free for
-  that long, the command says that nothing was saved.
+- A save waits for little more than a minute at the most. If the database
+  is never free for that long, the command says that nothing was saved.
 - A command that changes nothing writes nothing (no backup rotation
   either).
 - `rusk edit` in the editor saves each task as soon as you press Ctrl+S. If

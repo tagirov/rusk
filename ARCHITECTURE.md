@@ -611,20 +611,26 @@ Check and write are one step:
   none that reaches other machines, so no save relies on it.
 - What it relies on is its claim (`atomic::Claim`), the temp file the new
   content goes to: create it, look for the claims of other writers, wait
-  until those are gone, check that the database still holds what the change
-  was made from, rename. Of two writers the later one sees the claim of the
-  earlier one, or what it wrote. One look is enough: whoever comes after it
-  sees this claim and waits in turn. Of two that see each other the one
-  with the higher digits makes way, it takes its claim back until the other
-  is done.
+  until those are gone, work out the change, check that the database still
+  holds what it was made from, rename. Of two writers the later one sees
+  the claim of the earlier one, or what it wrote. One look is enough:
+  whoever comes after it sees this claim and waits in turn. Of two that see
+  each other the one with the higher digits makes way, it takes its claim
+  back until the other is done.
 - A claim that stays for 10 s (2 s if it was made under the lock, which its
   maker has let go of) is called off by taking the file away: the rename of
   a stuck writer then fails, whenever it comes, and the save starts over.
   The outcome does not depend on how long anything takes.
+- A database that cannot be renamed over (a bind mount) is rewritten in
+  place. Nobody can call that off, so a marker file says that it goes on.
+  If its writer dies, the database holds the beginning of the claim's file,
+  and the next writer adds the rest when it is its turn (`Claim::settle`).
+  Without the lock a dead writer cannot be told from a stuck one: saves are
+  refused then until the marker is an hour old. A reader that finds no task
+  list in such a file takes a turn as well (`FileBackend::read`).
 - Names: `<db>.<hex>.tmp`, `<db>.<hex>.unlocked.tmp` for a claim made
-  without the lock, `….inplace.tmp` for the marker of a database that cannot
-  be renamed over (a bind mount) and is being rewritten, which nobody calls
-  off, and `….gone.tmp` for a claim that was called off, until it is removed.
+  without the lock, `….inplace.tmp` for the marker, and `….gone.tmp` for a
+  claim that was called off, until it is removed.
 - SQLite uses `BEGIN IMMEDIATE`, and notices when the path was made to name
   another file than the one its kept connection has open. The `.backup`
   copy is SQLite's own image of the database, made through the connection

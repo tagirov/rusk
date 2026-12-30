@@ -9,7 +9,7 @@
 //!
 //! - a reader, a crash or a full disk leaves the old content or the new
 //!   one, never a truncated mix;
-//! - concurrent writers never share (or delete) each other's temp file;
+//! - concurrent writers never share a temp file;
 //! - a symlink planted under a predictable name is never written through:
 //!   O_EXCL refuses it, and the final rename replaces a link instead of
 //!   following it;
@@ -22,7 +22,8 @@
 //!
 //! The database goes through the same steps one by one ([`Claim`]): its
 //! temp file is also what keeps two writers from dropping each other's
-//! changes, see [`crate::lock`].
+//! changes, and one whose writer is stuck or dead is gone much sooner, see
+//! [`crate::lock`].
 
 use crate::revision::Fingerprint;
 use std::ffi::{OsStr, OsString};
@@ -171,7 +172,7 @@ const UMASK_DEFAULT: u32 = 0o666;
 const TEMP_NAME_ATTEMPTS: usize = 32;
 /// No write takes anywhere near this long: a temp file this old belongs to
 /// a process that died.
-const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
+pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The steps tests need to control: the rename (to exercise the in-place
 /// fallback) and the temp name (to plant something exactly there).
@@ -279,6 +280,20 @@ fn stream_into(path: &Path, fill: Fill<'_>) -> io::Result<Replaced> {
     Ok(Replaced::Streamed)
 }
 
+/// Whether somebody is rewriting the database at `path` in place, or was
+/// cut off at that: then it may hold no more than the beginning.
+pub(crate) fn is_being_rewritten(path: &Path) -> bool {
+    let path = followed(path);
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let is_marker = |entry: fs::DirEntry| {
+        parse_claim(&entry.file_name(), name).is_some_and(|(_, _, in_place)| in_place)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+    };
+    fs::read_dir(parent_dir(&path)).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(is_marker)))
+}
+
 /// Writes `data` into a database that is no regular file (`/dev/stdout`, a
 /// FIFO); `None` for one that is, or that is yet to be made.
 pub(crate) fn write_into_special_file(path: &Path, data: &[u8]) -> Option<io::Result<Replaced>> {
@@ -350,7 +365,7 @@ pub(crate) struct Claim {
 }
 
 /// Somebody else's [`Claim`], as the directory shows it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Rival {
     /// The digits in its name. Of two writers waiting for each other, the
     /// one with the lower ones goes first.
@@ -364,6 +379,17 @@ pub(crate) struct Rival {
     called_off: bool,
     /// When its file was last written to, by the clock of the file system.
     stamp: Option<SystemTime>,
+}
+
+/// What became of the rewrite in place of a writer that died during it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CutOff {
+    /// The database lacked the end of it, and has it now.
+    Completed,
+    /// The database holds something else. What was being written is here.
+    Kept(PathBuf),
+    /// There was nothing left to do.
+    Done,
 }
 
 impl Claim {
@@ -589,12 +615,45 @@ impl Claim {
         (temp, marker)
     }
 
-    /// Keeps the temp file of a rival that died while it rewrote the
-    /// database in place: it is the only complete copy of what was being
-    /// written. Returned is where, unless there is none.
-    pub(crate) fn keep_content_of(&self, rival: &Rival) -> Option<PathBuf> {
+    /// Ends the rewrite in place of a rival that died during it. All it was
+    /// writing is in its temp file, and the database holds the beginning of
+    /// that, or nothing yet: it gets the rest. If it holds anything else
+    /// (the rewrite had not begun, or somebody has repaired the file), it
+    /// stays as it is and the temp file is kept.
+    ///
+    /// This writes to the database, so it takes the turn of this writer.
+    pub(crate) fn settle(&self, rival: &Rival) -> io::Result<CutOff> {
         let (temp, _) = self.files_of(rival);
-        TempFile { path: Some(temp) }.keep()
+        if self.look_at(&temp).is_none() {
+            return Ok(CutOff::Done);
+        }
+        let read = |mut file: File| {
+            let mut data = Vec::new();
+            io::Read::read_to_end(&mut file, &mut data).map(|_| data)
+        };
+        let all = open_to_look(&temp).and_then(read);
+        let begun = File::open(&self.place.path).and_then(read);
+        let rest = match (&all, &begun) {
+            // An empty list was to be saved: there is nothing to keep.
+            (Ok(all), _) if all.is_empty() => Some(&all[..]),
+            (Ok(all), Ok(begun)) => all.strip_prefix(&begun[..]),
+            // Another user's perhaps, or no database there any more.
+            _ => None,
+        };
+        let Some(rest) = rest else {
+            return Ok(TempFile { path: Some(temp) }.keep().map_or(CutOff::Done, CutOff::Kept));
+        };
+        if !rest.is_empty() {
+            // At its place, not "at the end": if the writer is alive after
+            // all, both write the same bytes to the same place.
+            let mut database = OpenOptions::new().write(true).open(&self.place.path)?;
+            let at = begun.as_ref().map_or(0, Vec::len) as u64;
+            io::Seek::seek(&mut database, io::SeekFrom::Start(at))?;
+            io::Write::write_all(&mut database, rest)?;
+            database.sync_all()?;
+        }
+        let _ = fs::remove_file(temp);
+        Ok(if rest.is_empty() { CutOff::Done } else { CutOff::Completed })
     }
 
     /// Declares the rewrite in place of a dead rival over.
@@ -786,7 +845,7 @@ fn rewrite_without_temp(dest: &Path, reason: io::Error, fill: Fill<'_>) -> io::R
 /// Something that exists but is neither a regular file nor a directory: a
 /// character device, a FIFO, a socket. Checked through symlinks
 /// (`/dev/stdout` is one).
-fn is_special_file(path: &Path) -> bool {
+pub(crate) fn is_special_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
 }
 

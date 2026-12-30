@@ -2898,26 +2898,76 @@ fn parallel_adds_lose_nothing_without_a_lock() {
     assert_eq!(names_in(&dir), ["tasks.json", "tasks.json.backup"]);
 }
 
-/// A restore that does not get its turn has changed nothing, so the copy it
-/// made of the database goes again: else every retry would leave one more.
+/// A file that looks a minute old.
+fn leave_a_minute_old(path: &Path, content: &str) {
+    fs::write(path, content).unwrap();
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+}
+
+/// A restore that does not get its turn has changed nothing, and leaves
+/// nothing behind: with every retry there would be one more copy of the
+/// database.
 #[test]
 fn a_restore_that_does_not_get_its_turn_leaves_no_copy_behind() {
     let sb = Sandbox::with_db(r#"[{"id":1,"text":"now","done":false}]"#);
     let dir = sb.db_dir();
     fs::write(dir.join("tasks.json.backup"), r#"[{"id":1,"text":"before","done":false}]"#).unwrap();
-    // Without a lock there is no telling whether the writer that began to
-    // rewrite the database in place an hour ago is still at it.
     fs::create_dir(dir.join("tasks.json.lock")).unwrap();
-    let marker = fs::File::create(dir.join("tasks.json.00000000000000aa.unlocked.inplace.tmp")).unwrap();
-    marker.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
-    let before = names_in(&dir);
+    let refused = |because: &str| {
+        let out = sb.cmd().arg("restore").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", stdout_of(&out));
+        assert!(stderr_of(&out).contains(because), "{}", stderr_of(&out));
+        assert_eq!(text_of(&db_tasks(&sb), 1), "now");
+        stdout_of(&out)
+    };
 
-    let out = sb.cmd().arg("restore").output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{}", stdout_of(&out));
-    assert!(stderr_of(&out).contains("has not finished; nothing was saved"), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("the copy was removed again"), "{}", stdout_of(&out));
+    // Without a lock there is no telling whether the writer that began to
+    // rewrite the database in place a minute ago is still at it.
+    let marker = dir.join("tasks.json.00000000000000aa.unlocked.inplace.tmp");
+    leave_a_minute_old(&marker, "");
+    let before = names_in(&dir);
+    assert_eq!(refused("has not finished; nothing was saved"), "");
     assert_eq!(names_in(&dir), before);
-    assert_eq!(text_of(&db_tasks(&sb), 1), "now");
+    fs::remove_file(marker).unwrap();
+
+    // And no telling at all in a directory that cannot be listed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let before = names_in(&dir);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        if fs::read_dir(&dir).is_err() {
+            let said = refused("cannot look for other writers");
+            assert!(said.contains("the copy was removed again"), "{said}");
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(names_in(&dir), before);
+    }
+}
+
+/// A database that cannot be replaced (a single file mounted into a
+/// container) is rewritten in place. If that is cut off, what is left was
+/// taken for the database: "appears to be corrupted, delete it" for half a
+/// file, and for an empty one zero tasks to add the next one to.
+#[test]
+fn a_save_cut_off_in_the_middle_of_the_file_is_completed_by_the_next_command() {
+    let all = r#"[{"id":1,"text":"first","done":false},{"id":2,"text":"second","done":false}]"#;
+    for (begun, command) in [("", &["list"][..]), (&all[..50], &["list"]), ("", &["add", "third"])] {
+        let sb = Sandbox::with_db(begun);
+        let dir = sb.db_dir();
+        leave_a_minute_old(&dir.join("tasks.json.00000000000000aa.tmp"), all);
+        leave_a_minute_old(&dir.join("tasks.json.00000000000000aa.inplace.tmp"), "");
+
+        let out = sb.cmd().args(command).output().unwrap();
+        assert!(out.status.success(), "{begun:?} {command:?}: {}", stderr_of(&out));
+        assert!(stderr_of(&out).contains("it has been completed"), "{}", stderr_of(&out));
+        assert!(!stderr_of(&out).contains("no tasks were recognized"), "{}", stderr_of(&out));
+        let tasks = db_tasks(&sb);
+        assert_eq!((text_of(&tasks, 1), text_of(&tasks, 2)), ("first".into(), "second".into()));
+        assert_eq!(tasks.len(), if command[0] == "add" { 3 } else { 2 });
+        assert!(names_in(&dir).iter().all(|name| !name.ends_with(".tmp")), "{:?}", names_in(&dir));
+    }
 }
 
 /// A save that gets stuck for longer than the others wait for it (ten

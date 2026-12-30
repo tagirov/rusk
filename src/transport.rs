@@ -363,6 +363,19 @@ fn parent_dir(path: &str) -> &str {
 /// to say is told apart from whatever else the remote shell prints.
 const REMOTE_SAYS: &str = "rusk:";
 
+/// The exit status of the remote script when its temp file was taken away.
+const OVERTAKEN: i32 = 24;
+
+/// What came of a write over ssh that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Written {
+    Replaced,
+    /// It took so long that a rusk on the remote went ahead of it (see
+    /// `lock`), and nothing was replaced.
+    Overtaken,
+}
+
 /// Writes a remote file over ssh atomically: stream to a temp sibling of
 /// its own, check that all of it arrived, then `mv` into place. Parent
 /// directories are created as needed; with `backup`, the content about to
@@ -373,11 +386,14 @@ const REMOTE_SAYS: &str = "rusk:";
 /// remote disk full — leaves the previous database where it was, and the
 /// temp file is removed. (Corruption that keeps the length is ssh's own
 /// business: every byte it carries is under a MAC.)
-pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Result<()> {
+pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Result<Written> {
     let mut cmd = Command::new("ssh");
     cmd.arg(target)
         .arg(ssh_write_command(path, data.len(), backup));
     let output = spawn_tool(cmd, Some(data), "ssh", Answer::Nothing)?;
+    if output.status.code() == Some(OVERTAKEN) {
+        return Ok(Written::Overtaken);
+    }
     if !output.status.success() {
         bail!("ssh failed ({}): {}", output.status, stderr_of(&output));
     }
@@ -388,7 +404,7 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
             crate::backend::warn_once(&format!("Warning:{message}"));
         }
     }
-    Ok(())
+    Ok(Written::Replaced)
 }
 
 /// The remote line for a write. POSIX sh, path as an argument (see
@@ -403,7 +419,7 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   one, and it is removed whenever it is not renamed away. Its name is
 ///   the one rusk on the remote gives to a save without the lock (see
 ///   `lock`): it waits for this one to end, or takes the file away if
-///   that takes too long;
+///   that takes too long, and the status says so ([`OVERTAKEN`]);
 /// - the `.backup` copy is best effort: it is not worth losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
@@ -421,12 +437,10 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
-        "gone() { echo \"rusk: this save took so long that another rusk on the remote \
-         went ahead of it; nothing was saved, run the command again\" >&2; exit 24; }; ",
         "tmp=$dst.$4; ",
         "cat > \"$tmp\" || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
-        "test -e \"$tmp\" || gone; ",
+        "test -e \"$tmp\" || exit 24; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
         "if test -z \"$got\" || test \"$got\" != \"$3\"; then ",
         "rm -f -- \"$tmp\"; ",
@@ -435,7 +449,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "if test -n \"$5\" && test -f \"$1\"; then ",
         "cp -p -- \"$1\" \"$1.backup\" 2>/dev/null || ",
         "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
-        "mv -- \"$tmp\" \"$dst\" || { test -e \"$tmp\" || gone; ",
+        "mv -- \"$tmp\" \"$dst\" || { test -e \"$tmp\" || exit 24; ",
         "echo \"rusk: cannot put $tmp in place of $dst\" >&2; rm -f -- \"$tmp\"; exit 23; }",
     );
 
@@ -984,9 +998,7 @@ mod tests {
             std::fs::remove_file(temp).unwrap();
             child.stdin.take().unwrap().write_all(b"[9]").unwrap();
             let out = child.wait_with_output().unwrap();
-            assert_eq!(out.status.code(), Some(24), "{shell}: {}", stderr_of(&out));
-            assert!(stderr_of(&out).starts_with("rusk: this save took"), "{}", stderr_of(&out));
-            assert!(stderr_of(&out).ends_with("run the command again"), "{}", stderr_of(&out));
+            assert_eq!(out.status.code(), Some(OVERTAKEN), "{shell}: {}", stderr_of(&out));
             assert_eq!(std::fs::read_to_string(&slow).unwrap(), "[1]");
 
             // REVIEW №25: a directory in place of the database is named.

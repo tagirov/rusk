@@ -6121,6 +6121,36 @@ fn r21_a_sync_that_cannot_be_recorded_says_so() {
     assert!(stderr_of(&out).contains("could not be recorded"), "{}", stderr_of(&out));
 }
 
+/// A rusk on the remote lost patience with a save over ssh, took its temp
+/// file away and saved its own: that is a database that has changed, as
+/// for every other backend (409 from `rusk serve`), and not a failed ssh.
+#[test]
+#[cfg(all(unix, feature = "sync"))]
+fn a_save_over_ssh_that_was_overtaken_is_a_stale_database() {
+    let sb = Sandbox::with_db(THREE_TASKS_DB);
+    let (remote_path, remote) = ssh_remote(&sb, "tasks.json");
+    let theirs = r#"[{"id":1,"text":"theirs","done":false}]"#;
+    // The write gets all of its data, but no end of it before the other
+    // rusk is done.
+    let shim = format!(
+        "#!/bin/sh\nshift\ncase $1 in *.unlocked.tmp*) ;; *) exec sh -c \"$1\" ;; esac\n\
+         {{ cat; n=0; until rm '{db}'.*.unlocked.tmp 2>/dev/null || test $n -gt 500; do \
+         n=$((n + 1)); sleep 0.01; done; printf %s '{theirs}' > '{db}'; }} | sh -c \"$1\"\n",
+        db = remote_path.display(),
+    );
+    let out = sb
+        .cmd_with_ssh_shim(&shim)
+        .env("RUSK_SYNC_REMOTE", &remote)
+        .args(["sync", "push", "--force"])
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains(&format!("the database '{remote}' was changed by another")), "{stderr}");
+    assert!(!stderr.contains("ssh failed"), "{stderr}");
+    assert_eq!(fs::read_to_string(&remote_path).unwrap(), theirs);
+}
+
 /// Review of R21: what a side holds after the sync was read back from it,
 /// so a change another writer made right after the write passed for this
 /// sync's: the next sync said "Already in sync", and a later push dropped

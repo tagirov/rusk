@@ -642,7 +642,8 @@ Check and write are one step:
 - ssh has neither lock nor compare-and-swap: content read more than ~2 s
   ago (an editor or prompt sat in between) is read again and compared
   before the write. Its temp file on the remote has the name of a claim,
-  so that a rusk running there waits for it.
+  so that a rusk running there waits for it; a save that one went ahead of
+  is a `StaleDatabase` like any other.
 - The `.backup` rotation and the git commit happen inside that step, after
   the staleness check, so a refused save leaves the backup alone.
 

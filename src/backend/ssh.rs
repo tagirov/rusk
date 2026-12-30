@@ -10,14 +10,16 @@
 //! when the content was read a while ago (an editor or a prompt sat in
 //! between), it is read again right before the write and compared. For a
 //! command that loads and saves back to back a second look would cost a
-//! round trip without narrowing the window, so there is none.
+//! round trip without narrowing the window, so there is none. A rusk on the
+//! remote does see a write that is under way, and one it went ahead of is
+//! refused the same way.
 
 use super::{ChangeFn, Loaded, StaleDatabase, Updated};
 use crate::codec::DbFormat;
 use crate::location::SshLocation;
 use crate::model::Task;
 use crate::revision::{Fingerprint, Seen};
-use crate::transport;
+use crate::transport::{self, Written};
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 use std::sync::Mutex;
@@ -196,12 +198,17 @@ impl SshBackend {
 
     /// Writes `tasks` in place of `previous`, the remote content they
     /// replace; `seen` and `content` move together, and only when the write
-    /// went through.
+    /// went through. A [`StaleDatabase`] error when a rusk on the remote
+    /// went ahead of it.
     fn write_over(&self, tasks: &[Task], previous: Option<&str>) -> Result<()> {
         let data = self.format.encode_replacing(tasks, previous)?;
         let backup = crate::config::config().backup;
-        transport::ssh_write_file(&self.destination, &self.path, data.as_bytes(), backup)
-            .with_context(|| format!("failed to save tasks to {}", self.describe()))?;
+        let written =
+            transport::ssh_write_file(&self.destination, &self.path, data.as_bytes(), backup)
+                .with_context(|| format!("failed to save tasks to {}", self.describe()))?;
+        if written == Written::Overtaken {
+            return Err(StaleDatabase::at(self.describe()));
+        }
         self.set_seen(Seen::Content(Fingerprint::of(data.as_bytes())));
         self.set_content(Some(data));
         Ok(())

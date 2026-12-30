@@ -402,7 +402,8 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 /// - the temp file carries a per-call suffix, so two writers never share
 ///   one, and it is removed whenever it is not renamed away. Its name is
 ///   the one rusk on the remote gives to a save without the lock (see
-///   `lock`): it waits for this one to end;
+///   `lock`): it waits for this one to end, or takes the file away if
+///   that takes too long;
 /// - the `.backup` copy is best effort: it is not worth losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
@@ -420,9 +421,12 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
+        "gone() { echo \"rusk: this save took so long that another rusk on the remote \
+         went ahead of it; nothing was saved, run the command again\" >&2; exit 24; }; ",
         "tmp=$dst.$4.unlocked.tmp; ",
         "cat > \"$tmp\" || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
+        "test -e \"$tmp\" || gone; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
         "if test -z \"$got\" || test \"$got\" != \"$3\"; then ",
         "rm -f -- \"$tmp\"; ",
@@ -431,7 +435,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "if test -n \"$5\" && test -f \"$1\"; then ",
         "cp -p -- \"$1\" \"$1.backup\" 2>/dev/null || ",
         "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
-        "mv -- \"$tmp\" \"$dst\" || { ",
+        "mv -- \"$tmp\" \"$dst\" || { test -e \"$tmp\" || gone; ",
         "echo \"rusk: cannot put $tmp in place of $dst\" >&2; rm -f -- \"$tmp\"; exit 23; }",
     );
 
@@ -959,6 +963,31 @@ mod tests {
                 .filter(|name| name.ends_with(".tmp"))
                 .collect();
             assert!(leftovers.is_empty(), "{shell}: {leftovers:?}");
+
+            // Taken for a stuck one by a rusk on the remote, which removed
+            // its temp file while the data was on its way.
+            let slow = at("slow.json");
+            std::fs::write(&slow, "[1]").unwrap();
+            let mut child = spawn_in(shell, &ssh_write_command(&slow, 3, false)).unwrap();
+            let started = std::time::Instant::now();
+            let temp = loop {
+                let temp = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "tmp"));
+                if let Some(temp) = temp {
+                    break temp;
+                }
+                assert!(started.elapsed().as_secs() < 20, "{shell} makes no temp file");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            };
+            std::fs::remove_file(temp).unwrap();
+            child.stdin.take().unwrap().write_all(b"[9]").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(24), "{shell}: {}", stderr_of(&out));
+            assert!(stderr_of(&out).starts_with("rusk: this save took"), "{}", stderr_of(&out));
+            assert!(stderr_of(&out).ends_with("run the command again"), "{}", stderr_of(&out));
+            assert_eq!(std::fs::read_to_string(&slow).unwrap(), "[1]");
 
             // REVIEW №25: a directory in place of the database is named.
             let isdir = at("isdir.json");

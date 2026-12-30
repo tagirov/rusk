@@ -6,7 +6,9 @@
 //! for a remote database — goes into `<temp>/rusk-<uid>` instead, a
 //! directory only its owner may look inside (REVIEW П3, №48).
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// `<temp>/rusk-<uid>`, created if need be, and known to be this user's

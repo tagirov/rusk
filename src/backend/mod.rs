@@ -575,7 +575,10 @@ impl Backend {
         #[cfg_attr(not(feature = "backend-sqlite"), allow(unused_mut))]
         let mut emptied = false;
         if exists(db_path)? {
-            let current = self.load();
+            let current = match (self, &lock) {
+                (Backend::File(b), Some(turn)) => b.load_in_turn(turn),
+                _ => self.load(),
+            };
             if self.holds_the_backup_already(db_path, &backup_path, &backup, &current) {
                 crate::outln!(
                     "The database already matches the backup ({} tasks); nothing to restore",

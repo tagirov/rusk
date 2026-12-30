@@ -2970,6 +2970,31 @@ fn a_save_cut_off_in_the_middle_of_the_file_is_completed_by_the_next_command() {
     }
 }
 
+/// The database does not read, and beside it is what a writer cut off
+/// during a rewrite in place left: to read it once more, a restore took
+/// another turn, and waited ten seconds for the lock it was holding itself.
+#[test]
+#[cfg(unix)]
+fn a_restore_does_not_wait_for_its_own_lock() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::with_db(r#"[{"id":1,"te"#);
+    let dir = sb.db_dir();
+    fs::write(dir.join("tasks.json.backup"), r#"[{"id":1,"text":"before","done":false}]"#).unwrap();
+    fs::write(dir.join("tasks.json.lock"), "").unwrap();
+    fs::write(dir.join("tasks.json.00000000000000aa.inplace.tmp"), "").unwrap();
+    // Takes no new file, so the leftovers stay.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let out = sb.cmd().arg("restore").output();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = out.unwrap();
+    if out.status.success() {
+        eprintln!("skipping: running as a user that ignores directory modes (root?)");
+        return;
+    }
+    assert!(stderr_of(&out).contains("nothing was restored"), "{}", stderr_of(&out));
+    assert!(!stderr_of(&out).contains("has been holding"), "{}", stderr_of(&out));
+}
+
 /// A save that gets stuck for longer than the others wait for it (ten
 /// seconds) used to overwrite what they had saved meanwhile, and both sides
 /// said "Added task". The process is stopped in the middle of its save,

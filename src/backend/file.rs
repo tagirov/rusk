@@ -119,6 +119,14 @@ impl FileBackend {
         self.read_current()
     }
 
+    /// [`load`](Self::load) for a writer whose turn it is: whatever the
+    /// file holds, there is nobody to wait for but this very writer.
+    pub(super) fn load_in_turn(&self, _turn: &WriterLock) -> Result<Vec<Task>> {
+        let (tasks, seen) = self.read_current()?;
+        self.set_seen(seen);
+        Ok(tasks)
+    }
+
     /// The tasks in the file right now, with the identity of the content
     /// they were decoded from.
     fn read_current(&self) -> Result<(Vec<Task>, Seen)> {

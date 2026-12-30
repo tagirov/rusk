@@ -91,10 +91,6 @@ pub(crate) struct WriterLock {
     /// `None` where there is no lock to be had, see the module docs.
     lock: Option<File>,
     patience: Duration,
-    /// How long another writer's claim is respected: `patience`, doubled
-    /// each time this writer is called off itself. Two that take longer
-    /// than that for one save would keep calling each other off.
-    respect: Duration,
     waited: Duration,
     called_off: u32,
 }
@@ -111,7 +107,6 @@ fn acquire_within(db_path: &Path, patience: Duration) -> WriterLock {
         claim: None,
         lock: lock_within(db_path, patience),
         patience,
-        respect: patience,
         waited: Duration::ZERO,
         called_off: 0,
     }
@@ -182,13 +177,13 @@ impl WriterLock {
 
     fn wait_for_those_before(&self, mut claim: Claim, started: Instant) -> io::Result<Claim> {
         let goes_first = |claim: &Claim, before: &[Rival]| {
-            before.iter().all(|rival| claim.id() < rival.id.as_str())
+            before.iter().all(|rival| claim.id() < rival.id)
         };
         // By name, and by whether it was rewriting the database in place.
-        let mut first_seen: HashMap<(String, bool), Instant> = HashMap::new();
+        let mut first_seen: HashMap<(u64, bool), Instant> = HashMap::new();
         // Those that are out of the way for good. A directory listing may
         // go on showing them.
-        let mut settled: Vec<String> = Vec::new();
+        let mut settled: Vec<u64> = Vec::new();
         // Of these, the ones that left the database half written.
         let mut cut_off: Vec<Rival> = Vec::new();
         loop {
@@ -220,16 +215,16 @@ impl WriterLock {
                     claim.withdraw();
                 }
                 for rival in &mut before {
-                    let as_seen = (rival.id.clone(), rival.in_place);
+                    let as_seen = (rival.id, rival.in_place);
                     let since = *first_seen.entry(as_seen).or_insert_with(Instant::now);
                     let watched = since.elapsed();
                     if watched.max(claim.age_of(rival)) < self.respect_for(&claim, rival) {
                         continue;
                     }
                     if self.overrule(&claim, rival, watched)? {
-                        settled.push(rival.id.clone());
+                        settled.push(rival.id);
                         if rival.in_place {
-                            cut_off.push(rival.clone());
+                            cut_off.push(*rival);
                         }
                     }
                 }
@@ -250,7 +245,7 @@ impl WriterLock {
                 before.retain_mut(|rival| {
                     let there = !settled.contains(&rival.id) && claim.finds(rival);
                     if !there {
-                        settled.push(rival.id.clone());
+                        settled.push(rival.id);
                     }
                     there
                 });
@@ -273,11 +268,18 @@ impl WriterLock {
         (self.lock.is_some() && !rival.unlocked) || claim.age_of(rival) > STALE_TEMP_AGE
     }
 
+    /// How long another writer's claim is respected: `patience`, doubled
+    /// each time this writer is called off itself. Two that take longer
+    /// than that for one save would keep calling each other off.
+    fn respect(&self) -> Duration {
+        self.patience * (1 << self.called_off).min(MOST_RESPECT)
+    }
+
     fn respect_for(&self, claim: &Claim, rival: &Rival) -> Duration {
         if self.is_leftover(claim, rival) && !rival.in_place {
-            self.respect / FOR_A_LEFTOVER
+            self.respect() / FOR_A_LEFTOVER
         } else {
-            self.respect
+            self.respect()
         }
     }
 
@@ -285,52 +287,33 @@ impl WriterLock {
     /// of that was spent here, waiting for it. True when nothing more is to
     /// come of it, whatever is still to be seen in the directory.
     fn overrule(&self, claim: &Claim, rival: &mut Rival, watched: Duration) -> io::Result<bool> {
-        if !rival.in_place && claim.finds_marker_of(rival) {
+        let is_leftover = self.is_leftover(claim, rival);
+        if rival.in_place {
+            // Once it has begun to rewrite the database, only the lock tells
+            // whether it still is at it, or a very long time.
+            return if is_leftover { Ok(true) } else { Err(still_rewriting(claim, rival)) };
+        }
+        if claim.finds_marker_of(rival) {
             // Since the directory was listed: to be judged as what it is.
             return Ok(false);
         }
-        let is_leftover = self.is_leftover(claim, rival);
-        if !rival.in_place {
-            match claim.call_off(rival) {
-                // Another user's, in a directory where everybody removes
-                // only their own files.
-                Err(_) if is_leftover => return Ok(true),
-                called_off => called_off?,
-            }
-            // Its age may be known better than from watching it, so the
-            // wait can have been a little shorter than the patience.
-            if watched >= self.patience / 2 {
-                warn_yellow(&format!(
-                    "Warning: another process has been saving '{}' for more than {} s; \
-                     saving without waiting any longer",
-                    self.db_path.display(),
-                    watched.max(claim.age_of(rival)).as_secs()
-                ));
-            }
-            return Ok(false);
+        match claim.call_off(rival) {
+            // Another user's, in a directory where everybody removes
+            // only their own files.
+            Err(_) if is_leftover => return Ok(true),
+            called_off => called_off?,
         }
-        // Once it has begun to rewrite the database, only the lock tells
-        // whether it still is at it, or a very long time.
-        if is_leftover {
-            return Ok(true);
+        // Its age may be known better than from watching it, so the
+        // wait can have been a little shorter than the patience.
+        if watched >= self.patience / 2 {
+            warn_yellow(&format!(
+                "Warning: another process has been saving '{}' for more than {} s; \
+                 saving without waiting any longer",
+                self.db_path.display(),
+                watched.max(claim.age_of(rival)).as_secs()
+            ));
         }
-        let (content, marker) = claim.files_of(rival);
-        let check = if content.exists() {
-            format!(
-                "compare the database with '{}', which has all it was writing",
-                content.display()
-            )
-        } else {
-            "check the database".to_string()
-        };
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "another process began to rewrite it in place and has not finished; \
-                 nothing was saved. If that process is gone, {check}, and remove '{}'",
-                marker.display()
-            ),
-        ))
+        Ok(false)
     }
 
     /// Completes what was `cut_off` in the middle of the database. Done when
@@ -344,7 +327,7 @@ impl WriterLock {
                     Some(format!("what it was writing was kept in '{}'", kept.display()))
                 }
                 Err(e) => {
-                    let (content, _) = claim.files_of(rival);
+                    let content = claim.temp_of(rival);
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
@@ -364,7 +347,7 @@ impl WriterLock {
             }
             // Another user's may have to stay, in a directory where
             // everybody removes only their own files.
-            let _ = claim.remove_marker_of(rival);
+            claim.remove_marker_of(rival);
         }
         Ok(())
     }
@@ -379,7 +362,6 @@ impl WriterLock {
         let replaced = claim.put_in_place()?;
         if replaced.is_none() {
             self.called_off += 1;
-            self.respect = (self.respect * 2).min(self.patience * MOST_RESPECT);
             if self.called_off >= CALLED_OFF_LIMIT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -390,6 +372,26 @@ impl WriterLock {
         }
         Ok(replaced)
     }
+}
+
+fn still_rewriting(claim: &Claim, rival: &Rival) -> io::Error {
+    let (content, marker) = (claim.temp_of(rival), claim.marker_of(rival));
+    let check = if content.exists() {
+        format!(
+            "compare the database with '{}', which has all it was writing",
+            content.display()
+        )
+    } else {
+        "check the database".to_string()
+    };
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "another process began to rewrite it in place and has not finished; \
+             nothing was saved. If that process is gone, {check}, and remove '{}'",
+            marker.display()
+        ),
+    )
 }
 
 /// The database is replaced where it really lives (a symlinked path is
@@ -579,12 +581,8 @@ mod tests {
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "tasks.json.lock")
-            .collect();
-        names.sort();
+        let mut names = crate::atomic::tests::names_in(dir);
+        names.retain(|name| name != "tasks.json.lock");
         names
     }
 
@@ -646,7 +644,7 @@ mod tests {
             assert!(stuck.put_in_place().unwrap().is_none());
             assert_eq!(fs::read_to_string(&db).unwrap(), "next");
             // Once more, and with more patience for the others.
-            assert_eq!(stuck.respect, 2 * PATIENCE);
+            assert_eq!(stuck.respect(), 2 * PATIENCE);
             assert!(save(&mut stuck, b"stuck, again").unwrap().is_some());
             assert_eq!(fs::read_to_string(&db).unwrap(), "stuck, again");
             assert_eq!(names_in(dir.path()), ["tasks.json"]);

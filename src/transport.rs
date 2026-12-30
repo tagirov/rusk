@@ -423,7 +423,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
         "gone() { echo \"rusk: this save took so long that another rusk on the remote \
          went ahead of it; nothing was saved, run the command again\" >&2; exit 24; }; ",
-        "tmp=$dst.$4.unlocked.tmp; ",
+        "tmp=$dst.$4; ",
         "cat > \"$tmp\" || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "test -e \"$tmp\" || gone; ",
@@ -440,11 +440,11 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     );
 
     format!(
-        "sh -c {} rusk {} {} {len} {:016x} {}",
+        "sh -c {} rusk {} {} {len} {} {}",
         shell_quote(SCRIPT),
         shell_quote(path),
         shell_quote(parent_dir(path)),
-        crate::atomic::unique(),
+        crate::atomic::unlocked_temp_extension(),
         shell_quote(if backup { "1" } else { "" }),
     )
 }

@@ -94,20 +94,17 @@ impl FileBackend {
     }
 
     pub(super) fn read(&self) -> Result<super::Loaded> {
-        let (tasks, seen) = match self.read_as(Reading::FirstLook) {
-            Err(_) if self.can_be_read_again() => self.read_again()?,
-            read => read?,
+        let (tasks, seen) = if atomic::is_special_file(&self.path) {
+            // What comes out of a device or a FIFO is there once.
+            self.read_current()?
+        } else {
+            self.read_as(Reading::FirstLook).or_else(|_| self.read_again())?
         };
         self.set_seen(seen);
         Ok(super::Loaded {
             tasks,
             missing: seen == Seen::Missing,
         })
-    }
-
-    /// What comes out of a device or a FIFO is there once.
-    fn can_be_read_again(&self) -> bool {
-        !atomic::is_special_file(&self.path)
     }
 
     /// Reads a file that made no sense once more. One that is rewritten in
@@ -183,7 +180,7 @@ impl FileBackend {
         if seen == Seen::Unchecked {
             return Ok(true);
         }
-        if fs::metadata(&self.path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir()) {
+        if atomic::is_special_file(&self.path) {
             return Ok(true);
         }
         // Exactly what `load` sees, errors included: a database that cannot
@@ -248,10 +245,8 @@ impl FileBackend {
         let records = self.decode(data, reading)?;
         if records.is_empty() && !self.format.is_empty_database(data) {
             match reading {
-                Reading::FirstLook if self.can_be_read_again() => {
-                    bail!("no tasks were recognized")
-                }
-                Reading::FirstLook | Reading::Database => super::warn_once(&format!(
+                Reading::FirstLook => bail!("no tasks were recognized"),
+                Reading::Database => super::warn_once(&format!(
                     "Warning: no tasks were recognized in '{}', and it is not an empty {} \
                      database either; the next save will overwrite its content",
                     self.path.display(),
@@ -471,12 +466,12 @@ impl FileBackend {
             // More than one round only when others lost patience with this
             // save, see `WriterLock::put_in_place`.
             None => loop {
-                lock.claim().map_err(not_begun)?;
+                let claim = lock.claim().map_err(not_begun)?;
                 still_expected()?;
                 if matches!(change, Change::Update) {
                     super::refresh_backup(&self.path);
                 }
-                lock.claim().and_then(|claim| claim.write(data)).map_err(not_begun)?;
+                claim.write(data).map_err(not_begun)?;
                 // Once more, as late as possible: an editor or a sync client
                 // does not ask whether anybody else is at the file.
                 still_expected()?;
@@ -698,9 +693,7 @@ mod tests {
         for (data, tasks) in [("no task list", None), ("", Some(0)), ("[]", Some(0))] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tasks.json");
-            let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
-            // SAFETY: a valid NUL-terminated path of our own directory.
-            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            atomic::tests::make_fifo(&path);
             let (done, outcome) = std::sync::mpsc::channel();
             let reader = path.clone();
             std::thread::spawn(move || {

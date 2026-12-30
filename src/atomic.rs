@@ -235,7 +235,8 @@ fn replace(
     };
 
     // `file` is declared last, so it is closed before `temp` removes it.
-    let (mut temp, mut file) = match create_temp(dir, &place.name, TEMP, create_mode, hooks.unique) {
+    let created = create_temp(dir, &place.name, TEMP, create_mode, hooks.unique);
+    let (mut temp, mut file, _) = match created {
         Ok(created) => created,
         Err(e)
             if trust == Trust::UserNamed
@@ -308,7 +309,7 @@ fn no_temp_file(dir: &Path, error: &io::Error) -> io::Error {
 }
 
 /// Where a file that is about to be replaced really is.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Place {
     path: PathBuf,
     name: OsString,
@@ -354,7 +355,7 @@ pub(crate) struct Claim {
     file: Option<File>,
     temp: TempFile,
     place: Place,
-    id: String,
+    id: u64,
     unlocked: bool,
     /// What the file holds, once it is written.
     content: Option<Fingerprint>,
@@ -365,11 +366,11 @@ pub(crate) struct Claim {
 }
 
 /// Somebody else's [`Claim`], as the directory shows it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Rival {
     /// The digits in its name. Of two writers waiting for each other, the
     /// one with the lower ones goes first.
-    pub(crate) id: String,
+    pub(crate) id: u64,
     /// Made without the writer lock of the database.
     pub(crate) unlocked: bool,
     /// Its writer is past the point where it could be stopped: it rewrites
@@ -406,17 +407,11 @@ impl Claim {
             None => UMASK_DEFAULT,
         };
         let suffix = if unlocked { UNLOCKED_TEMP } else { TEMP };
-        let (temp, file) = create_temp(place.dir(), &place.name, suffix, mode, unique)
+        let (temp, file, id) = create_temp(place.dir(), &place.name, suffix, mode, unique)
             .map_err(|e| no_temp_file(place.dir(), &e))?;
         if let Some(link) = &place.link {
             refuse_foreign_symlink(link, &file)?;
         }
-        let id = temp
-            .path()
-            .file_name()
-            .and_then(|name| parse_temp_name(name, &place.name))
-            .map(|(id, _)| id.to_string())
-            .expect("create_temp made this name");
         Ok(Self {
             as_made: file.metadata().ok(),
             made: Instant::now(),
@@ -432,7 +427,7 @@ impl Claim {
     /// Takes this claim back and makes another one on the same database.
     pub(crate) fn renew(mut self) -> io::Result<Self> {
         self.withdraw();
-        Self::at(self.place.clone(), self.unlocked, unique)
+        Self::at(self.place, self.unlocked, unique)
     }
 
     /// Takes the claim back; what it knows about the place is kept for the
@@ -446,8 +441,8 @@ impl Claim {
         self.file.is_none()
     }
 
-    pub(crate) fn id(&self) -> &str {
-        &self.id
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn age(&self) -> Duration {
@@ -493,7 +488,7 @@ impl Claim {
                     rival.stamp = rival.stamp.max(stamp);
                 }
                 None => found.push(Rival {
-                    id: id.to_string(),
+                    id,
                     unlocked,
                     in_place,
                     called_off: false,
@@ -530,13 +525,12 @@ impl Claim {
     pub(crate) fn finds(&self, rival: &mut Rival) -> bool {
         // In this order: a writer that finds its temp file gone begins no
         // rewrite in place, whether or not it has made the marker by then.
-        let (temp, _) = self.files_of(rival);
-        !(rival.called_off || is_gone(&temp)) || self.finds_marker_of(rival)
+        !(rival.called_off || is_gone(&self.temp_of(rival))) || self.finds_marker_of(rival)
     }
 
     /// Whether the rival is rewriting the database in place by now.
     pub(crate) fn finds_marker_of(&self, rival: &mut Rival) -> bool {
-        let (_, marker) = self.files_of(rival);
+        let marker = self.marker_of(rival);
         let found = if is_gone(&marker) { None } else { self.look_at(&marker) };
         if !rival.in_place && let Some(stamp) = found {
             rival.stamp = stamp;
@@ -572,7 +566,7 @@ impl Claim {
     /// Takes the rival's temp file away: the rename that was to put it in
     /// place fails, however late it comes.
     pub(crate) fn call_off(&self, rival: &mut Rival) -> io::Result<()> {
-        let (temp, _) = self.files_of(rival);
+        let temp = self.temp_of(rival);
         // Windows, and any server that shares files the way it does, may go
         // on listing a removed file for as long as its writer has it open.
         // Under another name it is not taken for a claim meanwhile.
@@ -601,18 +595,15 @@ impl Claim {
         }
     }
 
-    /// The rival's temp file, and the marker beside it while it rewrites
-    /// the database in place. Neither has to be there.
-    pub(crate) fn files_of(&self, rival: &Rival) -> (PathBuf, PathBuf) {
-        let mut name = self.place.name.clone();
-        name.push(format!(
-            ".{}.{}",
-            rival.id,
-            if rival.unlocked { UNLOCKED_TEMP } else { TEMP }
-        ));
-        let temp = self.place.dir().join(name);
-        let marker = temp.with_extension(IN_PLACE_TEMP);
-        (temp, marker)
+    /// The rival's temp file. It does not have to be there.
+    pub(crate) fn temp_of(&self, rival: &Rival) -> PathBuf {
+        let suffix = if rival.unlocked { UNLOCKED_TEMP } else { TEMP };
+        self.place.dir().join(temp_name(&self.place.name, rival.id, suffix))
+    }
+
+    /// The marker beside it while it rewrites the database in place.
+    pub(crate) fn marker_of(&self, rival: &Rival) -> PathBuf {
+        self.temp_of(rival).with_extension(IN_PLACE_TEMP)
     }
 
     /// Ends the rewrite in place of a rival that died during it. All it was
@@ -623,16 +614,15 @@ impl Claim {
     ///
     /// This writes to the database, so it takes the turn of this writer.
     pub(crate) fn settle(&self, rival: &Rival) -> io::Result<CutOff> {
-        let (temp, _) = self.files_of(rival);
+        let temp = self.temp_of(rival);
         if self.look_at(&temp).is_none() {
             return Ok(CutOff::Done);
         }
-        let read = |mut file: File| {
+        let all = open_to_look(&temp).and_then(|mut file| {
             let mut data = Vec::new();
             io::Read::read_to_end(&mut file, &mut data).map(|_| data)
-        };
-        let all = open_to_look(&temp).and_then(read);
-        let begun = File::open(&self.place.path).and_then(read);
+        });
+        let begun = fs::read(&self.place.path);
         let rest = match (&all, &begun) {
             // An empty list was to be saved: there is nothing to keep.
             (Ok(all), _) if all.is_empty() => Some(&all[..]),
@@ -657,12 +647,9 @@ impl Claim {
     }
 
     /// Declares the rewrite in place of a dead rival over.
-    pub(crate) fn remove_marker_of(&self, rival: &Rival) -> io::Result<()> {
-        let (_, marker) = self.files_of(rival);
-        match retry_if_refused(|| fs::remove_file(&marker)) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        }
+    pub(crate) fn remove_marker_of(&self, rival: &Rival) {
+        let marker = self.marker_of(rival);
+        let _ = retry_if_refused(|| fs::remove_file(&marker));
     }
 
     /// Writes the new content to the temp file, down to the disk. Done
@@ -961,13 +948,12 @@ fn create_temp(
     suffix: &str,
     mode: u32,
     unique: fn() -> u64,
-) -> io::Result<(TempFile, File)> {
+) -> io::Result<(TempFile, File, u64)> {
     for _ in 0..TEMP_NAME_ATTEMPTS {
-        let mut temp_name = OsString::from(name);
-        temp_name.push(format!(".{:016x}.{suffix}", unique()));
-        let path = dir.join(temp_name);
+        let id = unique();
+        let path = dir.join(temp_name(name, id, suffix));
         match create_exclusive(&path, mode) {
-            Ok(file) => return Ok((TempFile { path: Some(path) }, file)),
+            Ok(file) => return Ok((TempFile { path: Some(path) }, file, id)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -988,18 +974,37 @@ const IN_PLACE_TEMP: &str = "inplace.tmp";
 /// What `tmp` turns into in the name of a claim that was called off.
 const CALLED_OFF_TEMP: &str = "gone.tmp";
 
-/// Takes `<name>.<16 lowercase hex digits>.<suffix>` apart into the digits
-/// and the suffix: what `create_temp` makes for `name`, and nothing a user
+fn temp_extension(id: u64, suffix: &str) -> String {
+    format!("{id:016x}.{suffix}")
+}
+
+/// What a save over ssh appends to the name of the database, for a rusk on
+/// the remote to take its temp file for a [`Claim`] made without the lock.
+#[cfg(any(feature = "backend-http", feature = "backend-ssh"))]
+pub(crate) fn unlocked_temp_extension() -> String {
+    temp_extension(unique(), UNLOCKED_TEMP)
+}
+
+fn temp_name(name: &OsStr, id: u64, suffix: &str) -> OsString {
+    let mut temp_name = name.to_os_string();
+    temp_name.push(".");
+    temp_name.push(temp_extension(id, suffix));
+    temp_name
+}
+
+/// Takes a [`temp_name`] of `name` apart into the digits and the suffix:
+/// `<name>.<16 lowercase hex digits>.<suffix>`, which is nothing a user
 /// would name a file of their own. Compared as bytes: not every name is
 /// UTF-8.
-fn parse_temp_name<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(&'a str, &'a str)> {
+fn parse_temp_name<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(u64, &'a str)> {
     let rest = candidate
         .as_encoded_bytes()
         .strip_prefix(name.as_encoded_bytes())?
         .strip_prefix(b".")?;
     let (hex, suffix) = std::str::from_utf8(rest).ok()?.split_once('.')?;
     let is_hex = hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    is_hex.then_some((hex, suffix))
+    let id = is_hex.then(|| u64::from_str_radix(hex, 16).ok())??;
+    Some((id, suffix))
 }
 
 fn is_temp_name_of(candidate: &OsStr, name: &OsStr) -> bool {
@@ -1009,13 +1014,12 @@ fn is_temp_name_of(candidate: &OsStr, name: &OsStr) -> bool {
 /// The name of a file that belongs to a claim on the database `name`: its
 /// digits, whether it was made without the lock, and whether it is the
 /// marker of a rewrite in place.
-fn parse_claim<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(&'a str, bool, bool)> {
+fn parse_claim(candidate: &OsStr, name: &OsStr) -> Option<(u64, bool, bool)> {
     let (id, suffix) = parse_temp_name(candidate, name)?;
-    let (unlocked, in_place) = match suffix {
-        TEMP => (false, false),
-        UNLOCKED_TEMP => (true, false),
-        IN_PLACE_TEMP => (false, true),
-        "unlocked.inplace.tmp" => (true, true),
+    let (unlocked, suffix) = split_unlocked(suffix);
+    let in_place = match suffix {
+        TEMP => false,
+        IN_PLACE_TEMP => true,
         _ => return None,
     };
     Some((id, unlocked, in_place))
@@ -1024,7 +1028,15 @@ fn parse_claim<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(&'a str, bool,
 /// The name of a claim that was called off, see [`Claim::call_off`].
 fn is_called_off(candidate: &OsStr, name: &OsStr) -> bool {
     parse_temp_name(candidate, name)
-        .is_some_and(|(_, suffix)| matches!(suffix, CALLED_OFF_TEMP | "unlocked.gone.tmp"))
+        .is_some_and(|(_, suffix)| split_unlocked(suffix).1 == CALLED_OFF_TEMP)
+}
+
+/// Whether a claim was made without the lock, and its suffix without that.
+fn split_unlocked(suffix: &str) -> (bool, &str) {
+    match suffix.strip_prefix("unlocked.") {
+        Some(suffix) => (true, suffix),
+        None => (false, suffix),
+    }
 }
 
 /// Unique temp names are never reused, so what a killed process left
@@ -1163,10 +1175,18 @@ fn sync_dir(dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn names_in(dir: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    pub(crate) fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path, and nothing else is passed.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    pub(crate) fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -1507,7 +1527,7 @@ mod tests {
     #[test]
     fn a_kept_copy_does_not_look_like_a_leftover() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut temp, file) =
+        let (mut temp, file, _) =
             create_temp(dir.path(), OsStr::new("tasks.json"), TEMP, PRIVATE, unique).unwrap();
         drop(file);
 
@@ -1638,19 +1658,28 @@ mod tests {
     fn claims_are_told_from_other_files_by_their_names() {
         let name = OsStr::new("tasks.json");
         let claim = |candidate: &'static str| parse_claim(OsStr::new(candidate), name);
-        assert_eq!(claim("tasks.json.0123456789abcdef.tmp"), Some(("0123456789abcdef", false, false)));
+        assert_eq!(
+            claim("tasks.json.0123456789abcdef.tmp"),
+            Some((0x0123456789abcdef, false, false))
+        );
         assert_eq!(
             claim("tasks.json.0123456789abcdef.unlocked.tmp"),
-            Some(("0123456789abcdef", true, false))
+            Some((0x0123456789abcdef, true, false))
         );
         assert_eq!(
             claim("tasks.json.0123456789abcdef.inplace.tmp"),
-            Some(("0123456789abcdef", false, true))
+            Some((0x0123456789abcdef, false, true))
         );
         assert_eq!(
             claim("tasks.json.0123456789abcdef.unlocked.inplace.tmp"),
-            Some(("0123456789abcdef", true, true))
+            Some((0x0123456789abcdef, true, true))
         );
+        // The temp file of a save over ssh.
+        #[cfg(any(feature = "backend-http", feature = "backend-ssh"))]
+        {
+            let over_ssh = format!("tasks.json.{}", unlocked_temp_extension());
+            assert!(matches!(parse_claim(OsStr::new(&over_ssh), name), Some((_, true, false))));
+        }
         for other in [
             "tasks.json",
             "tasks.json.tmp",
@@ -1714,15 +1743,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn what_is_no_marker_is_not_taken_for_one() {
-        use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tasks.json");
         let mut dead = claim_on(&path);
         dead.write(b"never saved").unwrap();
-        let marker = dead.temp.path().with_extension(IN_PLACE_TEMP);
-        let c_path = std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid NUL-terminated path of our own directory.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        make_fifo(&dead.temp.path().with_extension(IN_PLACE_TEMP));
 
         let (done, outcome) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1801,12 +1826,9 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_rewrite_in_place_is_announced_before_it_begins() {
-        use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tasks.json");
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid C string, and nothing else is passed.
-        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        make_fifo(&path);
         let mut claim = claim_on(&path);
         claim.write(b"new").unwrap();
 
@@ -1921,8 +1943,8 @@ mod tests {
         let claim = claim_on(&path);
         for rival in claim.rivals().unwrap() {
             let age = claim.age_of(&rival);
-            match rival.id.as_str() {
-                "00000000000000aa" => assert!(age > hour / 2 && age < 2 * hour, "{age:?}"),
+            match rival.id {
+                0xaa => assert!(age > hour / 2 && age < 2 * hour, "{age:?}"),
                 _ => assert_eq!(age, Duration::ZERO),
             }
         }

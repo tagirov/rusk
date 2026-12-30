@@ -628,9 +628,16 @@ Check and write are one step:
   Without the lock a dead writer cannot be told from a stuck one: saves are
   refused then until the marker is an hour old. A reader that finds no task
   list in such a file takes a turn as well (`FileBackend::read`).
+- From the first byte of such a rewrite on, the claim's file is the only
+  complete copy, and the marker is what tells it from a leftover. So the
+  marker is synced to the disk first (a power cut must not take it alone).
+  And whoever calls a claim off takes its file away by a rename, looks for
+  the marker, and removes the file only when there is none; its writer makes
+  the marker first and opens the file after that.
 - Names: `<db>.<hex>.tmp`, `<db>.<hex>.unlocked.tmp` for a claim made
   without the lock, `….inplace.tmp` for the marker, and `….gone.tmp` for a
-  claim that was called off, until it is removed.
+  claim that was called off, until it is removed. Beside a marker that one
+  is the complete copy, and its writer removes it.
 - SQLite uses `BEGIN IMMEDIATE`, and notices when the path was made to name
   another file than the one its kept connection has open. The `.backup`
   copy is SQLite's own image of the database, made through the connection

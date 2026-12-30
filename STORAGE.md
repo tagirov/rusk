@@ -334,9 +334,10 @@ copy.
   mode (e.g. `0600`) and a symlinked database path survive the save.
 - A database that cannot be replaced (a single file mounted into a
   container) is rewritten in place instead, with a warning. If that is cut
-  off, the next command completes it from the temp file next to it. On a
-  disk without locks the process may still be at it: saves are refused then,
-  for an hour at the most, and the message names the files to look at.
+  off, by a power cut as well, the next command completes it from the temp
+  file next to it. On a disk without locks the process may still be at it:
+  saves are refused then, for an hour at the most, and the message names the
+  files to look at.
 - An empty (zero-byte) database file is never copied over an existing
   backup.
 - A database that cannot be read is never taken for an empty one: no

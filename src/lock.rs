@@ -293,15 +293,16 @@ impl WriterLock {
             // whether it still is at it, or a very long time.
             return if is_leftover { Ok(true) } else { Err(still_rewriting(claim, rival)) };
         }
-        if claim.finds_marker_of(rival) {
-            // Since the directory was listed: to be judged as what it is.
-            return Ok(false);
-        }
         match claim.call_off(rival) {
             // Another user's, in a directory where everybody removes
             // only their own files.
             Err(_) if is_leftover => return Ok(true),
             called_off => called_off?,
+        }
+        if rival.in_place {
+            // It has begun since the directory was listed, and is not over
+            // with this: to be judged as what it is.
+            return Ok(false);
         }
         // Its age may be known better than from watching it, so the
         // wait can have been a little shorter than the patience.
@@ -327,7 +328,7 @@ impl WriterLock {
                     Some(format!("what it was writing was kept in '{}'", kept.display()))
                 }
                 Err(e) => {
-                    let content = claim.temp_of(rival);
+                    let content = claim.copy_of(rival);
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         format!(
@@ -375,7 +376,7 @@ impl WriterLock {
 }
 
 fn still_rewriting(claim: &Claim, rival: &Rival) -> io::Error {
-    let (content, marker) = (claim.temp_of(rival), claim.marker_of(rival));
+    let (content, marker) = (claim.copy_of(rival), claim.marker_of(rival));
     let check = if content.exists() {
         format!(
             "compare the database with '{}', which has all it was writing",
@@ -829,6 +830,17 @@ mod tests {
             }
         }
 
+        // Called off by a writer that was too late to stop it, the copy has
+        // another name.
+        let dir = tempfile::tempdir().unwrap();
+        cut_off(dir.path(), "half", MINUTE, "00000000000000aa");
+        let copy = dir.path().join("tasks.json.00000000000000aa.tmp");
+        fs::rename(&copy, copy.with_extension("gone.tmp")).unwrap();
+        let db = dir.path().join("tasks.json");
+        acquire(&db).claim().unwrap();
+        assert_eq!(fs::read_to_string(&db).unwrap(), "half and half");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+
         // The lock may not reach everybody: one that began just now is
         // given the time it takes.
         let dir = tempfile::tempdir().unwrap();
@@ -882,9 +894,17 @@ mod tests {
         assert_eq!(names_in(dir.path()), ["tasks.json", &marker, &content]);
         assert_eq!(fs::read_to_string(&db).unwrap(), "half");
 
-        fs::remove_file(dir.path().join(&content)).unwrap();
+        // Called off too late, the content has another name.
+        let away = format!("tasks.json.{digits}.gone.tmp");
+        fs::rename(dir.path().join(&content), dir.path().join(&away)).unwrap();
         let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
-        assert!(!error.contains(&content) && error.contains(&marker), "{error}");
+        assert!(error.contains(&away) && error.contains(&marker), "{error}");
+        assert!(dir.path().join(&away).exists());
+
+        fs::remove_file(dir.path().join(&away)).unwrap();
+        let error = acquire(&db).claim().map(|_| ()).unwrap_err().to_string();
+        assert!(!error.contains(&content) && !error.contains(&away), "{error}");
+        assert!(error.contains(&marker), "{error}");
 
         cut_off(dir.path(), "half", HOUR + MINUTE, digits);
         acquire(&db).claim().unwrap();

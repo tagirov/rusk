@@ -175,15 +175,18 @@ const TEMP_NAME_ATTEMPTS: usize = 32;
 pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The steps tests need to control: the rename (to exercise the in-place
-/// fallback) and the temp name (to plant something exactly there).
+/// fallback), the temp name (to plant something exactly there) and the sync
+/// of the directory (to see what is there by then).
 struct Hooks {
     rename: fn(&Path, &Path) -> io::Result<()>,
     unique: fn() -> u64,
+    sync_dir: fn(&Path),
 }
 
 const REAL: Hooks = Hooks {
     rename: rename_over,
     unique,
+    sync_dir,
 };
 
 type Fill<'a> = &'a mut dyn FnMut(&mut File) -> io::Result<()>;
@@ -260,14 +263,14 @@ fn replace(
     match (hooks.rename)(temp.path(), dest) {
         Ok(()) => {
             temp.disarm();
-            sync_dir(dir);
+            (hooks.sync_dir)(dir);
             remove_stale_temps(dir, &place.name, dest);
             Ok(Replaced::Atomically)
         }
         Err(rename_error)
             if trust == Trust::UserNamed && cannot_be_renamed_over(&rename_error) =>
         {
-            rewrite_in_place(&mut temp, dest, rename_error)
+            rewrite_in_place(File::open(temp.path()), &mut temp, dest, rename_error)
         }
         Err(rename_error) => Err(rename_error),
     }
@@ -289,7 +292,7 @@ pub(crate) fn is_being_rewritten(path: &Path) -> bool {
         return false;
     };
     let is_marker = |entry: fs::DirEntry| {
-        parse_claim(&entry.file_name(), name).is_some_and(|(_, _, in_place)| in_place)
+        parse_claim(&entry.file_name(), name).is_some_and(|file| file.part == Part::Marker)
             && entry.file_type().is_ok_and(|kind| kind.is_file())
     };
     fs::read_dir(parent_dir(&path)).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(is_marker)))
@@ -452,20 +455,28 @@ impl Claim {
     /// The claims of other writers that are there now.
     pub(crate) fn rivals(&self) -> io::Result<Vec<Rival>> {
         let mut found: Vec<Rival> = Vec::new();
+        let mut called_off: Vec<Rival> = Vec::new();
         let mut is_powerless = None;
         for entry in fs::read_dir(self.place.dir())? {
             let entry = entry?;
-            let name = entry.file_name();
-            let Some((id, unlocked, in_place)) = parse_claim(&name, &self.place.name) else {
-                if is_called_off(&name, &self.place.name) {
-                    // Could not be removed when it was renamed.
-                    let _ = fs::remove_file(entry.path());
-                }
+            let Some(file) = parse_claim(&entry.file_name(), &self.place.name) else {
                 continue;
             };
+            let ClaimFile { id, unlocked, part } = file;
             if id == self.id {
                 continue;
             }
+            if part == Part::CalledOff {
+                called_off.push(Rival {
+                    id,
+                    unlocked,
+                    in_place: false,
+                    called_off: true,
+                    stamp: None,
+                });
+                continue;
+            }
+            let in_place = part == Part::Marker;
             // DirEntry::metadata does not follow symlinks.
             let stamp = match entry.metadata() {
                 Ok(meta) => {
@@ -494,6 +505,20 @@ impl Claim {
                     called_off: false,
                     stamp,
                 }),
+            }
+        }
+        for mut rival in called_off {
+            if found.iter().any(|other| other.id == rival.id && other.in_place) {
+                continue;
+            }
+            // The marker is older than this name, but a listing may have
+            // missed it.
+            if self.finds_marker_of(&mut rival) {
+                found.retain(|other| other.id != rival.id);
+                found.push(rival);
+            } else {
+                // Could not be removed when it was renamed.
+                let _ = fs::remove_file(self.away_from(&rival));
             }
         }
         Ok(found)
@@ -529,7 +554,7 @@ impl Claim {
     }
 
     /// Whether the rival is rewriting the database in place by now.
-    pub(crate) fn finds_marker_of(&self, rival: &mut Rival) -> bool {
+    fn finds_marker_of(&self, rival: &mut Rival) -> bool {
         let marker = self.marker_of(rival);
         let found = if is_gone(&marker) { None } else { self.look_at(&marker) };
         if !rival.in_place && let Some(stamp) = found {
@@ -564,19 +589,40 @@ impl Claim {
     }
 
     /// Takes the rival's temp file away: the rename that was to put it in
-    /// place fails, however late it comes.
+    /// place fails, however late it comes, and so does the last look at it
+    /// before a rewrite in place.
+    ///
+    /// A rival that is past that look cannot be stopped. It is `in_place`
+    /// then, and its file is left alone: that is the only complete copy of
+    /// what it writes, should it not get to the end.
     pub(crate) fn call_off(&self, rival: &mut Rival) -> io::Result<()> {
+        self.call_off_with(rival, &REAL)
+    }
+
+    fn call_off_with(&self, rival: &mut Rival, hooks: &Hooks) -> io::Result<()> {
+        if self.finds_marker_of(rival) {
+            return Ok(());
+        }
         let temp = self.temp_of(rival);
         // Windows, and any server that shares files the way it does, may go
         // on listing a removed file for as long as its writer has it open.
         // Under another name it is not taken for a claim meanwhile.
-        let away = temp.with_extension(CALLED_OFF_TEMP);
-        let taken_away = match retry_if_refused(|| fs::rename(&temp, &away)) {
+        let away = self.away_from(rival);
+        let renamed = match (hooks.rename)(&temp, &away) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            renamed => renamed,
+        };
+        // Once more, now that it does not find the file any longer: whoever
+        // did find it had made the marker before.
+        if self.finds_marker_of(rival) {
+            rival.called_off = renamed.is_ok();
+            return Ok(());
+        }
+        let taken_away = match renamed {
             Ok(()) => {
                 let _ = fs::remove_file(&away);
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             // Not every filesystem renames a file that is open.
             Err(_) => fs::remove_file(&temp),
         };
@@ -596,14 +642,32 @@ impl Claim {
     }
 
     /// The rival's temp file. It does not have to be there.
-    pub(crate) fn temp_of(&self, rival: &Rival) -> PathBuf {
+    fn temp_of(&self, rival: &Rival) -> PathBuf {
         let suffix = if rival.unlocked { UNLOCKED_TEMP } else { TEMP };
         self.place.dir().join(temp_name(&self.place.name, rival.id, suffix))
+    }
+
+    /// The name it gets when it is called off.
+    fn away_from(&self, rival: &Rival) -> PathBuf {
+        self.temp_of(rival).with_extension(CALLED_OFF_TEMP)
     }
 
     /// The marker beside it while it rewrites the database in place.
     pub(crate) fn marker_of(&self, rival: &Rival) -> PathBuf {
         self.temp_of(rival).with_extension(IN_PLACE_TEMP)
+    }
+
+    /// Where all is that a rival writes that is `in_place`: in its temp
+    /// file, whichever of its two names that has by now. (Without a marker,
+    /// a file that was called off may hold half of it.)
+    pub(crate) fn copy_of(&self, rival: &Rival) -> PathBuf {
+        let (temp, away) = (self.temp_of(rival), self.away_from(rival));
+        // In this order: that is how it moves.
+        if self.look_at(&temp).is_none() && self.look_at(&away).is_some() {
+            away
+        } else {
+            temp
+        }
     }
 
     /// Ends the rewrite in place of a rival that died during it. All it was
@@ -614,11 +678,11 @@ impl Claim {
     ///
     /// This writes to the database, so it takes the turn of this writer.
     pub(crate) fn settle(&self, rival: &Rival) -> io::Result<CutOff> {
-        let temp = self.temp_of(rival);
-        if self.look_at(&temp).is_none() {
+        let copy = self.copy_of(rival);
+        if self.look_at(&copy).is_none() {
             return Ok(CutOff::Done);
         }
-        let all = open_to_look(&temp).and_then(|mut file| {
+        let all = open_to_look(&copy).and_then(|mut file| {
             let mut data = Vec::new();
             io::Read::read_to_end(&mut file, &mut data).map(|_| data)
         });
@@ -631,7 +695,10 @@ impl Claim {
             _ => None,
         };
         let Some(rest) = rest else {
-            return Ok(TempFile { path: Some(temp) }.keep().map_or(CutOff::Done, CutOff::Kept));
+            let mut temp = TempFile {
+                path: Some(self.temp_of(rival)),
+            };
+            return Ok(temp.keep().map_or(CutOff::Done, CutOff::Kept));
         };
         if !rest.is_empty() {
             // At its place, not "at the end": if the writer is alive after
@@ -642,7 +709,7 @@ impl Claim {
             io::Write::write_all(&mut database, rest)?;
             database.sync_all()?;
         }
-        let _ = fs::remove_file(temp);
+        let _ = fs::remove_file(&copy);
         Ok(if rest.is_empty() { CutOff::Done } else { CutOff::Completed })
     }
 
@@ -684,7 +751,7 @@ impl Claim {
         let rename_error = match (hooks.rename)(self.temp.path(), &self.place.path) {
             Ok(()) => {
                 self.temp.disarm();
-                sync_dir(self.place.dir());
+                (hooks.sync_dir)(self.place.dir());
                 return Ok(Some(Replaced::Atomically));
             }
             Err(e) => e,
@@ -699,19 +766,44 @@ impl Claim {
         // A rename happens or fails, but from the first byte written in
         // place on there is no stopping. So the marker that says so comes
         // first, and only then a last look at the claim: whoever calls it
-        // off looks for others again afterwards, and finds the marker.
-        let marker_path = self.temp.path().with_extension(IN_PLACE_TEMP);
-        create_exclusive(&marker_path, PRIVATE).map_err(|e| no_temp_file(self.place.dir(), &e))?;
-        let _marker = TempFile {
+        // off looks for the marker again afterwards, and finds it.
+        let temp = self.temp.path().to_path_buf();
+        let marker_path = temp.with_extension(IN_PLACE_TEMP);
+        let marker_file = create_exclusive(&marker_path, PRIVATE)
+            .map_err(|e| no_temp_file(self.place.dir(), &e))?;
+        let mut marker = TempFile {
             path: Some(marker_path),
         };
-        if !self.temp.is_there() {
-            return Ok(None);
+        // On the disk as well: after a power cut the database may hold the
+        // beginning only, and it is the marker that tells the temp file with
+        // all of it from what a dead writer has left behind. Often they are
+        // not even on the same disk (a file mounted into a container).
+        marker_file.sync_all()?;
+        drop(marker_file);
+        (hooks.sync_dir)(self.place.dir());
+        // The last look and the opening of what is to be copied are one: in
+        // between, the file could be taken away.
+        let replaced = match open_to_look(&temp) {
+            Ok(source) => {
+                let dest = &self.place.path;
+                rewrite_in_place(Ok(source), &mut self.temp, dest, rename_error).map(Some)
+            }
+            Err(_) => Ok(None),
+        };
+        let away = temp.with_extension(CALLED_OFF_TEMP);
+        if self.temp.is_armed() {
+            // Removed before the marker, which is what others go by, and
+            // under both its names: whoever called it off too late has left
+            // it here.
+            self.temp.remove();
+            let _ = fs::remove_file(&away);
+        } else if temp.exists() || away.exists() {
+            // To be kept, but it could not get another name. Without the
+            // marker the next save would remove it; with it, that one
+            // completes what is only begun here.
+            marker.disarm();
         }
-        let replaced = rewrite_in_place(&mut self.temp, &self.place.path, rename_error)?;
-        // Removed before the marker, which is what others go by.
-        self.temp.remove();
-        Ok(Some(replaced))
+        replaced
     }
 
     /// Whether the file of this claim, `written`, is the database now. A
@@ -781,14 +873,16 @@ fn cannot_be_renamed_over(error: &io::Error) -> bool {
 }
 
 /// The fallback for destinations that cannot be renamed over. The complete
-/// new content already sits in the temp file, so a failure half-way leaves
-/// that file behind as the only full copy instead of deleting it.
+/// new content already sits in the temp file (`source`), so a failure
+/// half-way leaves that file behind as the only full copy instead of
+/// deleting it.
 fn rewrite_in_place(
+    source: io::Result<File>,
     temp: &mut TempFile,
     dest: &Path,
     rename_error: io::Error,
 ) -> io::Result<Replaced> {
-    let opened = File::open(temp.path()).and_then(|source| {
+    let opened = source.and_then(|source| {
         let out = OpenOptions::new()
             .write(true)
             .create(true)
@@ -1011,32 +1105,40 @@ fn is_temp_name_of(candidate: &OsStr, name: &OsStr) -> bool {
     parse_temp_name(candidate, name).is_some_and(|(_, suffix)| suffix == TEMP)
 }
 
-/// The name of a file that belongs to a claim on the database `name`: its
-/// digits, whether it was made without the lock, and whether it is the
-/// marker of a rewrite in place.
-fn parse_claim(candidate: &OsStr, name: &OsStr) -> Option<(u64, bool, bool)> {
+/// What the name of a file says that belongs to a claim on a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaimFile {
+    id: u64,
+    /// The claim was made without the writer lock.
+    unlocked: bool,
+    part: Part,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The claim itself: the temp file with the new content.
+    Claim,
+    /// The marker of a rewrite in place.
+    Marker,
+    /// The temp file of a claim that was called off.
+    CalledOff,
+}
+
+/// Takes the name of a file apart that belongs to a claim on the database
+/// `name`.
+fn parse_claim(candidate: &OsStr, name: &OsStr) -> Option<ClaimFile> {
     let (id, suffix) = parse_temp_name(candidate, name)?;
-    let (unlocked, suffix) = split_unlocked(suffix);
-    let in_place = match suffix {
-        TEMP => false,
-        IN_PLACE_TEMP => true,
-        _ => return None,
-    };
-    Some((id, unlocked, in_place))
-}
-
-/// The name of a claim that was called off, see [`Claim::call_off`].
-fn is_called_off(candidate: &OsStr, name: &OsStr) -> bool {
-    parse_temp_name(candidate, name)
-        .is_some_and(|(_, suffix)| split_unlocked(suffix).1 == CALLED_OFF_TEMP)
-}
-
-/// Whether a claim was made without the lock, and its suffix without that.
-fn split_unlocked(suffix: &str) -> (bool, &str) {
-    match suffix.strip_prefix("unlocked.") {
+    let (unlocked, suffix) = match suffix.strip_prefix("unlocked.") {
         Some(suffix) => (true, suffix),
         None => (false, suffix),
-    }
+    };
+    let part = match suffix {
+        TEMP => Part::Claim,
+        IN_PLACE_TEMP => Part::Marker,
+        CALLED_OFF_TEMP => Part::CalledOff,
+        _ => return None,
+    };
+    Some(ClaimFile { id, unlocked, part })
 }
 
 /// Unique temp names are never reused, so what a killed process left
@@ -1101,6 +1203,11 @@ impl TempFile {
         self.path = None;
     }
 
+    /// Whether there may be something left to remove.
+    fn is_armed(&self) -> bool {
+        self.path.is_some()
+    }
+
     /// Whether nobody has removed the file. It is opened to find out:
     /// Windows may still show a file that is on its way out.
     fn is_there(&self) -> bool {
@@ -1114,15 +1221,22 @@ impl TempFile {
     }
 
     /// Leaves the content on disk and returns where, if it still is there.
-    /// It moves to an `.unsaved` name: under its temp name the next
-    /// successful write would sweep it away as a leftover.
+    /// It moves to an `.unsaved` name: under its temp name, or the one it
+    /// got when it was called off, the next successful write would sweep it
+    /// away as a leftover.
     fn keep(&mut self) -> Option<PathBuf> {
         let temp = self.path.take().expect("the temp path is set until consumed");
         let unsaved = temp.with_extension("unsaved");
-        match fs::rename(&temp, &unsaved) {
-            Ok(()) => Some(unsaved),
-            Err(_) => temp.exists().then_some(temp),
+        let away = temp.with_extension(CALLED_OFF_TEMP);
+        // In this order: that is how it moves.
+        for path in [temp, away] {
+            match rename_over(&path, &unsaved) {
+                Ok(()) => return Some(unsaved),
+                Err(_) if path.exists() => return Some(path),
+                Err(_) => {}
+            }
         }
+        None
     }
 }
 
@@ -1184,6 +1298,36 @@ pub(crate) mod tests {
         let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid NUL-terminated path, and nothing else is passed.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    /// More than a FIFO takes in at once: whoever writes this fails when the
+    /// reader goes away after the beginning. (After all of it nothing need
+    /// fail: whether a FIFO can be synced is different everywhere.)
+    #[cfg(unix)]
+    static TOO_MUCH_FOR_A_FIFO: [u8; 1 << 20] = [b'n'; 1 << 20];
+
+    /// See [`TOO_MUCH_FOR_A_FIFO`].
+    #[cfg(unix)]
+    fn read_the_beginning(fifo: &Path) {
+        let mut beginning = [0; 10];
+        io::Read::read_exact(&mut File::open(fifo).unwrap(), &mut beginning).unwrap();
+        assert_eq!(beginning, [b'n'; 10]);
+    }
+
+    /// Lets a writer go that waits at the FIFO for a reader, should the test
+    /// fail before there is one: the test would never end.
+    #[cfg(unix)]
+    struct NobodyIsLeftWaitingAt<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for NobodyIsLeftWaitingAt<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                // Not waited for: the writer may not be there yet, or be gone.
+                let fifo = self.0.to_path_buf();
+                std::thread::spawn(move || fs::read(fifo));
+            }
+        }
     }
 
     pub(crate) fn names_in(dir: &Path) -> Vec<String> {
@@ -1428,8 +1572,8 @@ pub(crate) mod tests {
         fs::write(&victim, "do not touch").unwrap();
         std::os::unix::fs::symlink(&victim, &planted).unwrap();
         let hooks = Hooks {
-            rename: rename_over,
             unique: planted_then_free,
+            ..REAL
         };
 
         save_with(&path, &hooks, b"new").unwrap();
@@ -1569,7 +1713,7 @@ pub(crate) mod tests {
 
     const REFUSED: Hooks = Hooks {
         rename: refused_rename,
-        unique,
+        ..REAL
     };
 
     /// Truncating the old content to then fail the same way would turn a
@@ -1581,7 +1725,7 @@ pub(crate) mod tests {
         fs::write(&path, "old").unwrap();
         let hooks = Hooks {
             rename: disk_full_rename,
-            unique,
+            ..REAL
         };
 
         let result = save_with(&path, &hooks, b"new");
@@ -1657,36 +1801,30 @@ pub(crate) mod tests {
     #[test]
     fn claims_are_told_from_other_files_by_their_names() {
         let name = OsStr::new("tasks.json");
-        let claim = |candidate: &'static str| parse_claim(OsStr::new(candidate), name);
-        assert_eq!(
-            claim("tasks.json.0123456789abcdef.tmp"),
-            Some((0x0123456789abcdef, false, false))
-        );
-        assert_eq!(
-            claim("tasks.json.0123456789abcdef.unlocked.tmp"),
-            Some((0x0123456789abcdef, true, false))
-        );
-        assert_eq!(
-            claim("tasks.json.0123456789abcdef.inplace.tmp"),
-            Some((0x0123456789abcdef, false, true))
-        );
-        assert_eq!(
-            claim("tasks.json.0123456789abcdef.unlocked.inplace.tmp"),
-            Some((0x0123456789abcdef, true, true))
-        );
+        let claim = |candidate: &str| parse_claim(OsStr::new(candidate), name);
+        for (suffix, part) in [
+            ("tmp", Part::Claim),
+            ("inplace.tmp", Part::Marker),
+            ("gone.tmp", Part::CalledOff),
+        ] {
+            for (unlocked, without_the_lock) in [(false, ""), (true, "unlocked.")] {
+                let file = format!("tasks.json.0123456789abcdef.{without_the_lock}{suffix}");
+                let id = 0x0123456789abcdef;
+                assert_eq!(claim(&file), Some(ClaimFile { id, unlocked, part }), "{file}");
+            }
+        }
         // The temp file of a save over ssh.
         #[cfg(any(feature = "backend-http", feature = "backend-ssh"))]
         {
-            let over_ssh = format!("tasks.json.{}", unlocked_temp_extension());
-            assert!(matches!(parse_claim(OsStr::new(&over_ssh), name), Some((_, true, false))));
+            let over_ssh = claim(&format!("tasks.json.{}", unlocked_temp_extension())).unwrap();
+            assert!(over_ssh.unlocked && over_ssh.part == Part::Claim, "{over_ssh:?}");
         }
         for other in [
             "tasks.json",
             "tasks.json.tmp",
             "tasks.json.unlocked.tmp",
             "tasks.json.0123456789abcdef.unsaved",
-            "tasks.json.0123456789abcdef.gone.tmp",
-            "tasks.json.0123456789abcdef.unlocked.gone.tmp",
+            "tasks.json.0123456789abcdef.gone.unlocked.tmp",
             "tasks.json.backup.0123456789abcdef.tmp",
             "other.json.0123456789abcdef.tmp",
         ] {
@@ -1753,9 +1891,8 @@ pub(crate) mod tests {
         std::thread::spawn(move || {
             let next = claim_on(&path);
             let mut rival = next.rivals().unwrap().remove(0);
-            let marked = next.finds_marker_of(&mut rival);
             next.call_off(&mut rival).unwrap();
-            done.send((marked, next.finds(&mut rival))).unwrap();
+            done.send((rival.in_place, next.finds(&mut rival))).unwrap();
         });
         let outcome = outcome.recv_timeout(Duration::from_secs(20));
         assert_eq!(outcome.expect("still waiting for somebody at the FIFO"), (false, false));
@@ -1779,6 +1916,31 @@ pub(crate) mod tests {
         assert!(claim.rivals().unwrap().is_empty());
         drop(claim);
         assert_eq!(names_in(dir.path()), ["notes.json.0123456789abcdef.gone.tmp"]);
+    }
+
+    /// Unless its writer was past the last look at it: then that file is
+    /// all there is of the new content, should the writer die.
+    #[test]
+    fn what_was_called_off_too_late_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = [
+            "tasks.json.0123456789abcdef.unlocked.gone.tmp",
+            "tasks.json.0123456789abcdef.unlocked.inplace.tmp",
+        ];
+        for name in left {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let claim = claim_on(&dir.path().join("tasks.json"));
+        let mut rivals = claim.rivals().unwrap();
+        assert!(matches!(rivals[..], [Rival { in_place: true, .. }]), "{rivals:?}");
+        assert!(claim.finds(&mut rivals[0]));
+        assert_eq!(claim.copy_of(&rivals[0]), dir.path().join(left[0]));
+        // Its writer is done, and could not remove this one.
+        fs::remove_file(dir.path().join(left[1])).unwrap();
+        assert!(!claim.finds(&mut rivals[0]));
+        assert!(claim.rivals().unwrap().is_empty());
+        drop(claim);
+        assert_eq!(names_in(dir.path()), [""; 0]);
     }
 
     /// The database changed after the content was written, so the save is
@@ -1811,13 +1973,229 @@ pub(crate) mod tests {
         claim.write(b"new").unwrap();
         let hooks = Hooks {
             rename: refused_and_called_off,
-            unique,
+            ..REAL
         };
 
         assert!(claim.put_in_place_with(&hooks).unwrap().is_none());
 
         assert_eq!(fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// What is in the files of `dir`, by name.
+    fn contents_of(dir: &Path) -> Vec<(String, String)> {
+        let content = |name: &String| fs::read_to_string(dir.join(name)).unwrap();
+        names_in(dir).into_iter().map(|name| (name.clone(), content(&name))).collect()
+    }
+
+    /// The power may go at any moment from the first byte on that is gone
+    /// from the database. By then the complete content and the marker that
+    /// says what it is are on the disk, and their names as well.
+    #[test]
+    fn a_rewrite_in_place_waits_for_its_marker_to_reach_the_disk() {
+        use std::cell::RefCell;
+        thread_local! {
+            static AT_THE_SYNC: RefCell<Vec<Vec<(String, String)>>> = const { RefCell::new(Vec::new()) };
+        }
+        fn look(dir: &Path) {
+            AT_THE_SYNC.with_borrow_mut(|seen| seen.push(contents_of(dir)));
+        }
+        fn first_name() -> u64 {
+            0xaa
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        fs::write(&path, "old").unwrap();
+        let hooks = Hooks {
+            unique: first_name,
+            sync_dir: look,
+            ..REFUSED
+        };
+
+        save_with(&path, &hooks, b"new").unwrap();
+
+        let file = |name: &str, content: &str| (name.to_string(), content.to_string());
+        let before_the_rewrite = [
+            file("tasks.json", "old"),
+            file("tasks.json.00000000000000aa.inplace.tmp", ""),
+            file("tasks.json.00000000000000aa.tmp", "new"),
+        ];
+        assert_eq!(AT_THE_SYNC.take(), [before_the_rewrite]);
+        assert_eq!(contents_of(dir.path()), [file("tasks.json", "new")]);
+    }
+
+    /// Whoever calls a claim off finds no marker, and has the file only when
+    /// there is one: its writer may be rewriting the database by now. The
+    /// file stays, whether or not it could be renamed.
+    #[test]
+    fn a_claim_that_gets_its_marker_while_it_is_called_off_keeps_its_file() {
+        fn marked_and_renamed(from: &Path, to: &Path) -> io::Result<()> {
+            fs::write(from.with_extension(IN_PLACE_TEMP), "")?;
+            fs::rename(from, to)
+        }
+        fn marked_and_refused(from: &Path, to: &Path) -> io::Result<()> {
+            fs::write(from.with_extension(IN_PLACE_TEMP), "")?;
+            refused_rename(from, to)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let next = claim_on(&path);
+        for (rename, suffix) in [
+            (marked_and_renamed as fn(&Path, &Path) -> io::Result<()>, CALLED_OFF_TEMP),
+            (marked_and_refused, TEMP),
+        ] {
+            let mut late = claim_on(&path);
+            late.write(b"new").unwrap();
+            // As it is by the time the marker is made. (Removed while it is
+            // open, a file may stay in sight on Windows.)
+            late.file = None;
+            let temp = late.temp.path().to_path_buf();
+            let mut rival = next.rivals().unwrap().remove(0);
+            next.call_off_with(&mut rival, &Hooks { rename, ..REAL }).unwrap();
+            assert!(rival.in_place && next.finds(&mut rival));
+            assert_eq!(next.copy_of(&rival), temp.with_extension(suffix));
+            assert_eq!(fs::read_to_string(next.copy_of(&rival)).unwrap(), "new");
+            // With the marker in sight it is left alone from the start.
+            next.call_off(&mut rival).unwrap();
+            assert_eq!(next.copy_of(&rival), temp.with_extension(suffix));
+
+            // Its writer is done.
+            for left in [suffix, IN_PLACE_TEMP] {
+                fs::remove_file(temp.with_extension(left)).unwrap();
+            }
+            assert!(!next.finds(&mut rival));
+        }
+
+        // Not every filesystem renames a file that is open. That does not
+        // make its writer any less late.
+        let late = claim_on(&path);
+        let mut rival = next.rivals().unwrap().remove(0);
+        next.call_off_with(&mut rival, &REFUSED).unwrap();
+        assert!(!rival.in_place && !next.finds(&mut rival));
+        assert!(late.put_in_place().unwrap().is_none());
+    }
+
+    /// Takes a claim away as [`Claim::call_off`] does when the marker is
+    /// made right after it was looked for.
+    fn take_away(temp: &Path) -> PathBuf {
+        let away = temp.with_extension(CALLED_OFF_TEMP);
+        fs::rename(temp, &away).unwrap();
+        away
+    }
+
+    /// Called off between the marker and the last look. The writer gives
+    /// way, and until it has done so the other one waits: it cannot tell
+    /// whether that look was before or after.
+    #[test]
+    fn a_claim_called_off_after_the_marker_was_made_replaces_nothing() {
+        fn called_off(dir: &Path) {
+            let next = claim_on(&dir.join("tasks.json"));
+            let mut rivals = next.rivals().unwrap();
+            take_away(&next.temp_of(&rivals[0]));
+            assert!(next.finds(&mut rivals[0]) && rivals[0].in_place);
+            let rivals = next.rivals().unwrap();
+            assert!(matches!(rivals[..], [Rival { in_place: true, .. }]), "{rivals:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        fs::write(&path, "old").unwrap();
+        let mut claim = claim_on(&path);
+        claim.write(b"new").unwrap();
+        let hooks = Hooks {
+            sync_dir: called_off,
+            ..REFUSED
+        };
+
+        assert!(claim.put_in_place_with(&hooks).unwrap().is_none());
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// Called off when it was past its last look: it goes on, and the only
+    /// complete copy of what it writes stays until it is done, or for good
+    /// if it fails.
+    #[test]
+    #[cfg(unix)]
+    fn a_rewrite_in_place_that_is_called_off_too_late_keeps_its_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        make_fifo(&path);
+        let mut claim = claim_on(&path);
+        claim.write(&TOO_MUCH_FOR_A_FIFO).unwrap();
+        let temp = claim.temp.path().to_path_buf();
+        let marker = temp.with_extension(IN_PLACE_TEMP);
+
+        std::thread::scope(|scope| {
+            let _guard = NobodyIsLeftWaitingAt(&path);
+            // It opens its copy, then the FIFO, and waits for a reader.
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !marker.exists() || !is_open(&temp) {
+                assert!(Instant::now() < deadline, "{:?}", names_in(dir.path()));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let away = take_away(&temp);
+            let next = claim_on(&path);
+            for _ in 0..2 {
+                let mut rivals = next.rivals().unwrap();
+                assert!(matches!(rivals[..], [Rival { in_place: true, .. }]), "{rivals:?}");
+                next.call_off(&mut rivals[0]).unwrap();
+                assert!(next.finds(&mut rivals[0]));
+                assert_eq!(next.copy_of(&rivals[0]), away);
+                assert!(fs::read(&away).unwrap() == TOO_MUCH_FOR_A_FIFO);
+            }
+
+            read_the_beginning(&path);
+            let error = writer.join().unwrap().unwrap_err().to_string();
+            let kept = temp.with_extension("unsaved");
+            assert!(error.contains(kept.to_str().unwrap()), "{error}");
+            assert!(fs::read(&kept).unwrap() == TOO_MUCH_FOR_A_FIFO);
+            assert!(next.rivals().unwrap().is_empty(), "{:?}", names_in(dir.path()));
+        });
+    }
+
+    /// Whether some descriptor of this process has the file open.
+    #[cfg(target_os = "linux")]
+    fn is_open(path: &Path) -> bool {
+        let Ok(path) = fs::canonicalize(path) else {
+            return false;
+        };
+        let mut open = fs::read_dir("/proc/self/fd").unwrap().flatten();
+        open.any(|fd| fs::read_link(fd.path()).is_ok_and(|at| at == path))
+    }
+
+    /// Elsewhere there is only the time it takes.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn is_open(_: &Path) -> bool {
+        std::thread::sleep(Duration::from_millis(200));
+        true
+    }
+
+    /// A copy that is to be kept but cannot get another name would be taken
+    /// for what a dead writer left behind, were it not for the marker.
+    #[test]
+    #[cfg(unix)]
+    fn a_copy_that_keeps_its_name_keeps_its_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        make_fifo(&path);
+        let mut claim = claim_on(&path);
+        claim.write(&TOO_MUCH_FOR_A_FIFO).unwrap();
+        let temp = claim.temp.path().to_path_buf();
+        fs::create_dir(temp.with_extension("unsaved")).unwrap();
+
+        std::thread::scope(|scope| {
+            let _guard = NobodyIsLeftWaitingAt(&path);
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            read_the_beginning(&path);
+            let error = writer.join().unwrap().unwrap_err().to_string();
+            assert!(error.contains(temp.to_str().unwrap()), "{error}");
+        });
+        assert!(fs::read(&temp).unwrap() == TOO_MUCH_FOR_A_FIFO);
+        let next = claim_on(&path);
+        let rivals = next.rivals().unwrap();
+        assert!(matches!(rivals[..], [Rival { in_place: true, .. }]), "{rivals:?}");
     }
 
     /// The rewrite in place cannot be called off, so it is announced before
@@ -1830,9 +2208,10 @@ pub(crate) mod tests {
         let path = dir.path().join("tasks.json");
         make_fifo(&path);
         let mut claim = claim_on(&path);
-        claim.write(b"new").unwrap();
+        claim.write(&TOO_MUCH_FOR_A_FIFO).unwrap();
 
         std::thread::scope(|scope| {
+            let _guard = NobodyIsLeftWaitingAt(&path);
             let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
             let watcher = claim_on(&path);
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -1840,8 +2219,7 @@ pub(crate) mod tests {
                 assert!(Instant::now() < deadline, "{:?}", names_in(dir.path()));
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert_eq!(fs::read_to_string(&path).unwrap(), "new");
-            // (A FIFO has nothing to sync, which counts as a failed write.)
+            read_the_beginning(&path);
             let outcome = writer.join().unwrap();
             assert!(outcome.unwrap_err().to_string().contains(".unsaved"));
             assert!(watcher.rivals().unwrap().is_empty(), "{:?}", names_in(dir.path()));
@@ -1863,7 +2241,7 @@ pub(crate) mod tests {
         fs::write(&path, "old").unwrap();
         let hooks = Hooks {
             rename: answer_lost,
-            unique,
+            ..REAL
         };
 
         assert!(matches!(save_with(&path, &hooks, b"new").unwrap(), Replaced::Atomically));
@@ -1905,7 +2283,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let hooks = Hooks {
             rename: only_if_closed,
-            unique,
+            ..REAL
         };
         save_with(&dir.path().join("tasks.json"), &hooks, b"new").unwrap();
     }

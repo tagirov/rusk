@@ -139,6 +139,19 @@ impl std::fmt::Display for StaleDatabase {
 
 impl std::error::Error for StaleDatabase {}
 
+/// A save that failed before it touched the database: its turn did not come
+/// (see [`crate::lock`]), or there is no room for the new content.
+#[derive(Debug)]
+pub(crate) struct NotBegun(String);
+
+impl std::fmt::Display for NotBegun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotBegun {}
+
 /// A change to the task list for [`Backend::update`]. It may run more than
 /// once (on a fresh list each time) when the first attempt loses against
 /// another writer, so it must not have effects of its own.
@@ -663,13 +676,13 @@ impl Backend {
     }
 
     /// Whether a failed write is known to have left the database as it was:
-    /// refused as stale before anything was written — or, for SQLite, any
-    /// failure at all, its write being one transaction.
+    /// refused as stale, or over before anything was written — or, for
+    /// SQLite, any failure at all, its write being one transaction.
     fn untouched_by(&self, error: &anyhow::Error) -> bool {
         match self {
             #[cfg(feature = "backend-sqlite")]
             Backend::Sqlite(_) => true,
-            _ => error.is::<StaleDatabase>(),
+            _ => error.is::<StaleDatabase>() || error.is::<NotBegun>(),
         }
     }
 

@@ -344,8 +344,9 @@ pub(crate) struct Claim {
     /// What the file holds, once it is written.
     content: Option<Fingerprint>,
     made: Instant,
-    /// `made` by the clock of the file system.
-    stamp: Option<SystemTime>,
+    /// The file as it was then: `made` by the clock of the file system, and
+    /// who this writer is.
+    as_made: Option<fs::Metadata>,
 }
 
 /// Somebody else's [`Claim`], as the directory shows it.
@@ -391,7 +392,7 @@ impl Claim {
             .map(|(id, _)| id.to_string())
             .expect("create_temp made this name");
         Ok(Self {
-            stamp: file.metadata().and_then(|meta| meta.modified()).ok(),
+            as_made: file.metadata().ok(),
             made: Instant::now(),
             file: Some(file),
             temp,
@@ -485,11 +486,11 @@ impl Claim {
     fn powerless(&self) -> impl Fn(&fs::Metadata) -> bool {
         use std::os::unix::fs::MetadataExt;
         let owner_and_mode = |meta: fs::Metadata| (meta.uid(), meta.mode());
-        let ours = self.file.as_ref().and_then(|file| file.metadata().ok());
+        let ours = self.as_made.as_ref().map(fs::Metadata::uid);
         let dir = fs::metadata(self.place.dir()).ok().map(owner_and_mode);
         let database = fs::metadata(&self.place.path).ok().map(owner_and_mode);
-        move |theirs| match (&ours, dir) {
-            (Some(ours), Some(dir)) => cannot_replace(theirs.uid(), ours.uid(), dir, database),
+        move |theirs| match (ours, dir) {
+            (Some(ours), Some(dir)) => cannot_replace(theirs.uid(), ours, dir, database),
             _ => false,
         }
     }
@@ -510,18 +511,32 @@ impl Claim {
     /// Whether the rival is rewriting the database in place by now.
     pub(crate) fn finds_marker_of(&self, rival: &mut Rival) -> bool {
         let (_, marker) = self.files_of(rival);
-        let was_in_place = std::mem::replace(&mut rival.in_place, !is_gone(&marker));
-        if rival.in_place && !was_in_place {
-            rival.stamp = fs::symlink_metadata(marker).and_then(|meta| meta.modified()).ok();
+        let found = if is_gone(&marker) { None } else { self.look_at(&marker) };
+        if !rival.in_place && let Some(stamp) = found {
+            rival.stamp = stamp;
         }
+        rival.in_place = found.is_some();
         rival.in_place
+    }
+
+    /// When the file at `path` was last written to, as far as that is known.
+    /// `None` where there is no file, or none a writer of this database can
+    /// have made: anybody may put something in a directory all can write to.
+    fn look_at(&self, path: &Path) -> Option<Option<SystemTime>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                (meta.is_file() && !self.powerless()(&meta)).then(|| meta.modified().ok())
+            }
+            Err(e) => (e.kind() != io::ErrorKind::NotFound).then_some(None),
+        }
     }
 
     /// How long ago the rival's file was written to. Both ends of that are
     /// taken from the clock that stamps the files: on a network disk it is
     /// not this machine's.
     pub(crate) fn age_of(&self, rival: &Rival) -> Duration {
-        let now = self.stamp.and_then(|stamp| stamp.checked_add(self.age()));
+        let made = self.as_made.as_ref().and_then(|meta| meta.modified().ok());
+        let now = made.and_then(|made| made.checked_add(self.age()));
         match (now, rival.stamp) {
             (Some(now), Some(stamp)) => now.duration_since(stamp).unwrap_or_default(),
             _ => Duration::ZERO,
@@ -546,7 +561,7 @@ impl Claim {
             Err(_) => fs::remove_file(&temp),
         };
         match taken_away {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io::Error::new(
+            Err(e) if self.look_at(&temp).is_some() => Err(io::Error::new(
                 e.kind(),
                 format!(
                     "another save did not get finished, and its file '{}' cannot be removed ({e})",
@@ -673,10 +688,23 @@ impl Claim {
     }
 }
 
-/// The file is opened to find out: what a network disk tells about one that
-/// is not opened may be old. Anything but a clear "not there" is a no.
+/// Opens a file to find out whether it is there: what a network disk tells
+/// about one that is not opened may be old. If by now it is something else
+/// (a link, a FIFO), it is not followed, and nobody is waited for.
+fn open_to_look(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    options.open(path)
+}
+
+/// Anything but a clear "not there" is a no.
 fn is_gone(path: &Path) -> bool {
-    File::open(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    open_to_look(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
 fn withdrawn() -> io::Error {
@@ -1005,7 +1033,7 @@ impl TempFile {
     /// Whether nobody has removed the file. It is opened to find out:
     /// Windows may still show a file that is on its way out.
     fn is_there(&self) -> bool {
-        File::open(self.path()).is_ok()
+        open_to_look(self.path()).is_ok()
     }
 
     fn remove(&mut self) {
@@ -1619,6 +1647,35 @@ mod tests {
         assert!(matches!(next.put_in_place().unwrap(), Some(Replaced::Atomically)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "from the next one");
         assert_eq!(names_in(dir.path()), ["tasks.json"]);
+    }
+
+    /// Beside the claim of a dead writer, something else has the name that
+    /// the marker of a rewrite in place would have. It is not waited for,
+    /// and least of all by opening it.
+    #[test]
+    #[cfg(unix)]
+    fn what_is_no_marker_is_not_taken_for_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut dead = claim_on(&path);
+        dead.write(b"never saved").unwrap();
+        let marker = dead.temp.path().with_extension(IN_PLACE_TEMP);
+        let c_path = std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path of our own directory.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let (done, outcome) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let next = claim_on(&path);
+            let mut rival = next.rivals().unwrap().remove(0);
+            let marked = next.finds_marker_of(&mut rival);
+            next.call_off(&mut rival).unwrap();
+            done.send((marked, next.finds(&mut rival))).unwrap();
+        });
+        let outcome = outcome.recv_timeout(Duration::from_secs(20));
+        assert_eq!(outcome.expect("still waiting for somebody at the FIFO"), (false, false));
+        assert!(dead.put_in_place().unwrap().is_none());
     }
 
     /// Renamed out of the way and not removed (the server of a network disk

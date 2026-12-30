@@ -2898,6 +2898,28 @@ fn parallel_adds_lose_nothing_without_a_lock() {
     assert_eq!(names_in(&dir), ["tasks.json", "tasks.json.backup"]);
 }
 
+/// A restore that does not get its turn has changed nothing, so the copy it
+/// made of the database goes again: else every retry would leave one more.
+#[test]
+fn a_restore_that_does_not_get_its_turn_leaves_no_copy_behind() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"now","done":false}]"#);
+    let dir = sb.db_dir();
+    fs::write(dir.join("tasks.json.backup"), r#"[{"id":1,"text":"before","done":false}]"#).unwrap();
+    // Without a lock there is no telling whether the writer that began to
+    // rewrite the database in place an hour ago is still at it.
+    fs::create_dir(dir.join("tasks.json.lock")).unwrap();
+    let marker = fs::File::create(dir.join("tasks.json.00000000000000aa.unlocked.inplace.tmp")).unwrap();
+    marker.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    let before = names_in(&dir);
+
+    let out = sb.cmd().arg("restore").output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout_of(&out));
+    assert!(stderr_of(&out).contains("has not finished; nothing was saved"), "{}", stderr_of(&out));
+    assert!(stdout_of(&out).contains("the copy was removed again"), "{}", stdout_of(&out));
+    assert_eq!(names_in(&dir), before);
+    assert_eq!(text_of(&db_tasks(&sb), 1), "now");
+}
+
 /// A save that gets stuck for longer than the others wait for it (ten
 /// seconds) used to overwrite what they had saved meanwhile, and both sides
 /// said "Added task". The process is stopped in the middle of its save,

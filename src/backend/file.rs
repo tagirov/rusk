@@ -14,7 +14,7 @@
 //! [`save`]: FileBackend::save
 //! [`update`]: FileBackend::update
 
-use super::{ChangeFn, StaleDatabase, Updated, warn_yellow};
+use super::{ChangeFn, NotBegun, StaleDatabase, Updated, warn_yellow};
 use crate::atomic::{self, Replaced};
 use crate::codec::DbFormat;
 use crate::lock::{self, WriterLock};
@@ -415,9 +415,11 @@ impl FileBackend {
         task_count: usize,
         change: Change,
     ) -> Result<()> {
-        let failed = |e: std::io::Error| {
-            anyhow::anyhow!("Failed to write the database file '{}': {e}", self.path.display())
+        let report = |e: std::io::Error| {
+            format!("Failed to write the database file '{}': {e}", self.path.display())
         };
+        let not_begun = |e| anyhow::Error::new(NotBegun(report(e)));
+        let failed = |e| anyhow::anyhow!(report(e));
         let still_expected = || match self.holds(expected)? {
             true => Ok(()),
             false => Err(StaleDatabase::at(self.path.display())),
@@ -427,12 +429,12 @@ impl FileBackend {
             // More than one round only when others lost patience with this
             // save, see `WriterLock::put_in_place`.
             None => loop {
-                lock.claim().map_err(failed)?;
+                lock.claim().map_err(not_begun)?;
                 still_expected()?;
                 if matches!(change, Change::Update) {
                     super::refresh_backup(&self.path);
                 }
-                lock.claim().and_then(|claim| claim.write(data)).map_err(failed)?;
+                lock.claim().and_then(|claim| claim.write(data)).map_err(not_begun)?;
                 // Once more, as late as possible: an editor or a sync client
                 // does not ask whether anybody else is at the file.
                 still_expected()?;

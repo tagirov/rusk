@@ -1,4 +1,4 @@
-use ascii::AsciiString;
+use ascii::{AsciiStr, AsciiString};
 
 use std::io::Error as IoError;
 use std::io::Result as IoResult;
@@ -238,13 +238,18 @@ impl ClientConnection {
         };
 
         // building the next reader
+        let remote_addr = match self.remote_addr.as_ref() {
+            Ok(addr) => *addr,
+            Err(e) => return Err(ReadError::ReadIoError(IoError::from(e.kind()))),
+        };
+
         let request = crate::request::new_request(
             self.secure,
             method,
             path,
             version.clone(),
             headers,
-            *self.remote_addr.as_ref().unwrap(),
+            remote_addr,
             data_source,
             writer,
             Some(self.done_reading.clone()),
@@ -256,10 +261,9 @@ impl ClientConnection {
                 request::RequestCreationError::ExpectationFailed => {
                     ReadError::ExpectationFailed(version)
                 }
-                // rusk: a bad request, like a header that makes no sense
-                request::RequestCreationError::BadContentLength => {
-                    ReadError::WrongHeader(version)
-                }
+                // answered with 400, then the connection is closed: we can't tell where the next
+                // request would start
+                request::RequestCreationError::InvalidFraming => ReadError::WrongHeader(version),
             }
         })?;
 
@@ -286,9 +290,15 @@ impl ClientConnection {
                 line = self.read_next_line(None).map_err(ReadError::ReadIoError)?;
             }
 
-            parse_request_line(
-                line.as_str().trim(), // TODO: remove this conversion
-            )?
+            // rusk: a LF alone before the request line is an empty line too,
+            // and ignored (RFC 9112 §2.2 lets a server take it for the end
+            // of a line); one inside the line is not
+            let line = line.as_str().trim_start_matches('\n');
+            if line.contains(&['\r', '\n'][..]) {
+                return Err(ReadError::WrongRequestLine);
+            }
+
+            parse_request_line(line.trim())?
         };
 
         // rusk: an HTTP/0.9 request — `GET /path`, nothing else, and no
@@ -317,6 +327,10 @@ impl ClientConnection {
                 if line.is_empty() {
                     break;
                 };
+                // rusk: in a version the server speaks, as below
+                if has_bare_cr_or_lf(&line) {
+                    return Err(ReadError::WrongHeader(version.min(HTTPVersion(1, 1))));
+                }
                 headers.push(match FromStr::from_str(line.as_str().trim()) {
                     // TODO: remove this conversion
                     Ok(h) => h,
@@ -527,6 +541,13 @@ impl Drop for PacedBody {
             reader.get_mut().set_deadline(None);
         }
     }
+}
+
+/// Returns true if a line contains a CR or LF. Lines end at CRLF, so any CR or LF left in a line
+/// is a bare one. RFC 9112 section 2.2 does not allow these inside a request line or header
+/// line, and keeping them would pass them on to the application (CVE-2026-66753).
+fn has_bare_cr_or_lf(line: &AsciiStr) -> bool {
+    line.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n')
 }
 
 /// Parses a "HTTP/1.1" string.

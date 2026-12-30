@@ -91,7 +91,11 @@
 #![deny(rust_2018_idioms)]
 #![allow(clippy::match_like_matches_macro)]
 
-#[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+#[cfg(any(
+    feature = "ssl-openssl",
+    feature = "ssl-rustls",
+    feature = "ssl-native-tls"
+))]
 use zeroize::Zeroizing;
 
 use std::error::Error;
@@ -119,11 +123,20 @@ pub use test::TestRequest;
 mod client;
 mod common;
 mod connection;
+mod log;
 mod request;
 mod response;
 mod ssl;
 mod test;
 mod util;
+
+/// How long a new connection may take to complete its TLS handshake.
+#[cfg(any(
+    feature = "ssl-openssl",
+    feature = "ssl-rustls",
+    feature = "ssl-native-tls"
+))]
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The main class of this library.
 ///
@@ -300,7 +313,11 @@ impl Server {
     }
 
     /// Shortcut for an HTTPS server on a specific address.
-    #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+    #[cfg(any(
+        feature = "ssl-openssl",
+        feature = "ssl-rustls",
+        feature = "ssl-native-tls"
+    ))]
     #[inline]
     pub fn https<A>(
         addr: A,
@@ -364,22 +381,42 @@ impl Server {
         };
 
         // building the SSL capabilities
-        #[cfg(all(feature = "ssl-openssl", feature = "ssl-rustls"))]
+        #[cfg(any(
+            all(feature = "ssl-openssl", feature = "ssl-rustls"),
+            all(feature = "ssl-openssl", feature = "ssl-native-tls"),
+            all(feature = "ssl-native-tls", feature = "ssl-rustls"),
+        ))]
         compile_error!(
-            "Features 'ssl-openssl' and 'ssl-rustls' must not be enabled at the same time"
+            "Only one feature from 'ssl-openssl', 'ssl-rustls', 'ssl-native-tls' can be enabled at the same time"
         );
-        #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
+        #[cfg(not(any(
+            feature = "ssl-openssl",
+            feature = "ssl-rustls",
+            feature = "ssl-native-tls"
+        )))]
         type SslContext = ();
-        #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+        #[cfg(any(
+            feature = "ssl-openssl",
+            feature = "ssl-rustls",
+            feature = "ssl-native-tls"
+        ))]
         type SslContext = crate::ssl::SslContextImpl;
         let ssl: Option<SslContext> = {
             match ssl_config {
-                #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+                #[cfg(any(
+                    feature = "ssl-openssl",
+                    feature = "ssl-rustls",
+                    feature = "ssl-native-tls"
+                ))]
                 Some(config) => Some(SslContext::from_pem(
                     config.certificate,
                     Zeroizing::new(config.private_key),
                 )?),
-                #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
+                #[cfg(not(any(
+                    feature = "ssl-openssl",
+                    feature = "ssl-rustls",
+                    feature = "ssl-native-tls"
+                )))]
                 Some(_) => return Err(
                     "Building a server with SSL requires enabling the `ssl` feature in tiny-http"
                         .into(),
@@ -398,6 +435,8 @@ impl Server {
         let inside_close_trigger = close_trigger.clone();
         let inside_messages = messages.clone();
         let inside_connections = connections.clone();
+        // shared with the per-connection tasks, which perform the TLS handshake
+        let ssl = ssl.map(Arc::new);
         thread::spawn(move || {
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
@@ -409,13 +448,11 @@ impl Server {
                 if !inside_connections.wait_for_room(limits.max_connections, &inside_close_trigger) {
                     break;
                 }
-                let new_client = match server.accept() {
+                match server.accept() {
                     Ok((sock, _)) => {
-                        use util::RefinedTcpStream;
                         let slot = inside_connections.enter();
                         // rusk: the timeouts, before anything is read from
-                        // the connection (the reads and writes of a TLS
-                        // handshake, which is made on this thread, too)
+                        // the connection
                         if let Err(e) = sock
                             .set_read_timeout(limits.timeout)
                             .and_then(|_| sock.set_write_timeout(limits.timeout))
@@ -423,77 +460,116 @@ impl Server {
                             log::error!("Error limiting a new client: {}", e);
                             continue;
                         }
-                        let halves = match ssl {
-                            None => RefinedTcpStream::new(sock, limits.timeout, limits.min_rate),
-                            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-                            Some(ref ssl) => {
-                                // trying to apply SSL over the connection
-                                // if an error occurs, we just close the socket and resume listening
-                                let sock = match ssl.accept(sock) {
-                                    Ok(s) => s,
-                                    Err(_) => continue,
-                                };
-
-                                RefinedTcpStream::new(sock, limits.timeout, limits.min_rate)
-                            }
-                            #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
-                            Some(ref _ssl) => unreachable!(),
-                        };
-
-                        // rusk: a second handle on the socket takes a file
-                        // descriptor, and there may be none left: that is
-                        // as bad as a failed accept (it used to panic this
-                        // thread, and the server went on without taking
-                        // connections)
-                        halves.map(|(read_closable, write_closable)| {
-                            (
-                                ClientConnection::new(
-                                    write_closable,
-                                    read_closable,
-                                    limits.timeout,
-                                    limits.min_rate,
-                                ),
-                                slot,
-                            )
-                        })
-                    }
-                    Err(e) => Err(e),
-                };
-
-                match new_client {
-                    Ok((client, slot)) => {
                         let messages = inside_messages.clone();
-                        let mut client = Some(client);
+                        let ssl = ssl.clone();
+                        let limits = limits.clone();
+                        let mut sock = Some(sock);
                         // rusk: with a limit on the connections, a
                         // connection's requests are read one at a time
                         // (see `Limits::max_connections`)
                         let one_at_a_time = limits.max_connections.is_some();
                         let mut slot = Some(slot);
                         tasks_pool.spawn(Box::new(move || {
-                            if let Some(client) = client.take() {
-                                // rusk: the connection's place in the
-                                // count, given back when this task ends
-                                let _slot = slot.take();
-                                // Synchronization is needed for HTTPS requests to avoid a deadlock
-                                if client.secure() || one_at_a_time {
-                                    let (sender, receiver) = mpsc::channel();
-                                    for rq in client {
-                                        messages.push(rq.with_notify_sender(sender.clone()).into());
-                                        receiver.recv().unwrap();
+                            // rusk: the connection's place in the count,
+                            // given back when this task ends
+                            let _slot = slot.take();
+                            let sock = match sock.take() {
+                                Some(sock) => sock,
+                                None => return,
+                            };
+
+                            use util::RefinedTcpStream;
+                            let halves = match ssl.as_deref() {
+                                None => RefinedTcpStream::new(sock, limits.timeout, limits.min_rate),
+                                #[cfg(any(
+                                    feature = "ssl-openssl",
+                                    feature = "ssl-rustls",
+                                    feature = "ssl-native-tls"
+                                ))]
+                                Some(ssl) => {
+                                    // The handshake blocks until the peer speaks, so it must
+                                    // not run in the accept thread: a peer that connects and
+                                    // stays silent would stop the server from accepting anyone
+                                    // else. The timeout keeps such a peer from holding this
+                                    // thread forever.
+                                    let timeouts = match sock.try_clone() {
+                                        Ok(timeouts) => timeouts,
+                                        Err(_) => return,
+                                    };
+                                    // rusk: the shorter of the two timeouts
+                                    let handshake = limits
+                                        .timeout
+                                        .map_or(TLS_HANDSHAKE_TIMEOUT, |t| t.min(TLS_HANDSHAKE_TIMEOUT));
+                                    if timeouts.set_timeouts(Some(handshake)).is_err() {
+                                        return;
                                     }
-                                } else {
-                                    for rq in client {
-                                        messages.push(rq.into());
+
+                                    // if an error occurs, we just close the socket
+                                    let sock = match ssl.accept(sock) {
+                                        Ok(s) => s,
+                                        Err(_) => return,
+                                    };
+
+                                    // rusk: back to the connection's own
+                                    if timeouts.set_timeouts(limits.timeout).is_err() {
+                                        return;
                                     }
+
+                                    RefinedTcpStream::new(sock, limits.timeout, limits.min_rate)
+                                }
+                                #[cfg(not(any(
+                                    feature = "ssl-openssl",
+                                    feature = "ssl-rustls",
+                                    feature = "ssl-native-tls"
+                                )))]
+                                Some(_ssl) => unreachable!(),
+                            };
+
+                            // rusk: a second handle on the socket takes a
+                            // file descriptor, and there may be none left:
+                            // the server hears of it, as of a failed accept
+                            // (upstream unwraps it, and the thread panics)
+                            let (read_closable, write_closable) = match halves {
+                                Ok(halves) => halves,
+                                Err(e) => {
+                                    log::error!("Error splitting a new client: {}", e);
+                                    messages.push(e.into());
+                                    return;
+                                }
+                            };
+
+                            let client = ClientConnection::new(
+                                write_closable,
+                                read_closable,
+                                limits.timeout,
+                                limits.min_rate,
+                            );
+
+                            // Synchronization is needed for HTTPS requests to avoid a deadlock
+                            if client.secure() || one_at_a_time {
+                                let (sender, receiver) = mpsc::channel();
+                                for rq in client {
+                                    messages.push(rq.with_notify_sender(sender.clone()).into());
+                                    receiver.recv().unwrap();
+                                }
+                            } else {
+                                for rq in client {
+                                    messages.push(rq.into());
                                 }
                             }
                         }));
                     }
 
                     Err(e) => {
-                        log::error!("Error accepting new client: {}", e);
-                        inside_messages.push(e.into());
-                        break;
+                        if e.kind() == IoErrorKind::ConnectionAborted {
+                            // A non-fatal error.  Log it, and try to accept
+                            // a new connection.
+                            log::warn!("Error accepting new client: {}", e);
+                        } else {
+                            log::error!("Error accepting new client: {}", e);
+                            inside_messages.push(e.into());
+                            break;
+                        }
                     }
                 }
             }

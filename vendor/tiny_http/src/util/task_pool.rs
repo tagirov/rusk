@@ -69,14 +69,16 @@ impl TaskPool {
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        // rusk: a worker counts as waiting until it has taken its task, so
-        // `waiting_tasks` alone said "somebody is free" for every task
-        // queued in a burst before the woken workers ran, and `notify_one`
-        // with nobody left waiting woke nobody: the tasks past the first
-        // few stayed in the queue until a worker finished — for a
-        // connection that stays open (keep-alive), never. Of six
-        // connections a browser opens at once, two hung. A task is queued
-        // only for a waiting worker that no queued task has claimed.
+        self.dispatch(&mut queue, code);
+    }
+
+    fn dispatch(
+        &self,
+        queue: &mut VecDeque<Box<dyn FnMut() + Send>>,
+        code: Box<dyn FnMut() + Send>,
+    ) {
+        // Queued jobs already reserve idle workers, even before those workers
+        // wake and decrement waiting_tasks. Do not reserve them twice.
         if self.sharing.waiting_tasks.load(Ordering::Acquire) <= queue.len() {
             self.add_thread(Some(code));
         } else {
@@ -146,34 +148,54 @@ impl Drop for TaskPool {
 
 #[cfg(test)]
 mod tests {
-    use super::TaskPool;
-    use std::sync::mpsc::channel;
-    use std::time::Duration;
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
 
-    /// rusk: of a burst of tasks that do not end (connections that stay
-    /// open), those queued while the idle workers had been notified but
-    /// had not yet run stayed in the queue for good. Every task starts.
     #[test]
-    fn a_burst_of_tasks_all_start() {
+    fn a_burst_of_blocking_jobs_does_not_reserve_an_idle_worker_twice() {
         let pool = TaskPool::new();
-        let (started, starts) = channel();
-        let (release, held) = channel::<()>();
-        let held = std::sync::Arc::new(std::sync::Mutex::new(held));
-        for i in 0..12 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.sharing.waiting_tasks.load(Ordering::Acquire) != MIN_THREADS {
+            assert!(Instant::now() < deadline, "workers did not become idle");
+            thread::yield_now();
+        }
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started, received) = mpsc::channel();
+        // Keep the queue locked while dispatching a burst. This is a valid
+        // schedule of consecutive spawn calls before idle workers dequeue jobs.
+        let mut queue = pool.sharing.todo.lock().unwrap();
+        for _ in 0..MIN_THREADS + 2 {
             let started = started.clone();
-            let held = held.clone();
-            pool.spawn(Box::new(move || {
-                started.send(i).unwrap();
-                // Held until the test lets go, like a connection.
-                let _ = held.lock().unwrap().recv();
-            }));
+            let release = release.clone();
+            pool.dispatch(
+                &mut queue,
+                Box::new(move || {
+                    started.send(()).unwrap();
+                    let (lock, condition) = &*release;
+                    let mut released = lock.lock().unwrap();
+                    while !*released {
+                        released = condition.wait(released).unwrap();
+                    }
+                }),
+            );
         }
-        let mut seen = Vec::new();
-        for _ in 0..12 {
-            seen.push(starts.recv_timeout(Duration::from_secs(5)).expect("a task never started"));
+        drop(queue);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut count = 0;
+        while count < MIN_THREADS + 2 {
+            if received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_err()
+            {
+                break;
+            }
+            count += 1;
         }
-        seen.sort_unstable();
-        assert_eq!(seen, (0..12).collect::<Vec<_>>());
-        drop(release);
+        // Always unblock workers, including when the assertion below fails.
+        let (lock, condition) = &*release;
+        *lock.lock().unwrap() = true;
+        condition.notify_all();
+        assert_eq!(count, MIN_THREADS + 2, "queued connections were starved");
     }
 }

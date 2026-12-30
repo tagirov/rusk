@@ -17,10 +17,6 @@ where
     last_read_signal: Sender<IoResult<()>>,
 }
 
-/// The buffer the bytes left unread are thrown away through when the
-/// reader is dropped (rusk: see the `Drop` below).
-const DISCARD_BUFFER_BYTES: usize = 8 * 1024;
-
 impl<R> EqualReader<R>
 where
     R: Read,
@@ -67,29 +63,23 @@ impl<R> Drop for EqualReader<R>
 where
     R: Read,
 {
-    // rusk: the bytes the request left unread are thrown away through a
-    // small buffer, and no further than the sub-reader gives them. The
-    // buffer used to be as large as the rest of the announced body
-    // (`vec![0; remaining_to_read]`, allocated again on every read): a
-    // `Content-Length` of a petabyte, on a request answered without its
-    // body, took the whole process down with it — `memory allocation of
-    // 1000000000000000 bytes failed` — and one of `usize::MAX` panicked
-    // the thread with `capacity overflow`. The size is what the client
-    // says, not what it sends.
     fn drop(&mut self) {
-        let mut buf = [0u8; DISCARD_BUFFER_BYTES];
+        let mut remaining_to_read = self.size;
+        // `size` comes from the request's declared Content-Length, which the peer controls.
+        // Drain through a fixed-size buffer instead of allocating that many bytes.
+        let mut buf = [0u8; 8192];
 
-        while self.size > 0 {
-            let chunk = buf.len().min(self.size);
+        while remaining_to_read > 0 {
+            let want = remaining_to_read.min(buf.len());
 
-            match self.reader.read(&mut buf[..chunk]) {
+            match self.reader.read(&mut buf[..want]) {
                 Err(e) => {
                     self.last_read_signal.send(Err(e)).ok();
                     return;
                 }
                 Ok(0) => break,
                 Ok(read) => {
-                    self.size -= read;
+                    remaining_to_read -= read;
                 }
             }
         }

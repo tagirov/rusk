@@ -124,9 +124,10 @@ and answers and limits them per client (nginx does, see
 - An answer after which the server closes the connection says so
   (`Connection: close`). That is the `408`; a `400` to a request it cannot
   make sense of (a chunked body it read and found in the wrong format, a
-  `Content-Length` that is no number), since where the next request would
-  start is not known then; and the answer to a request that said it was the
-  last (`Connection: close`, HTTP/1.0 without keep-alive).
+  `Content-Length` that is no number, a `Transfer-Encoding` that does not end
+  in `chunked` or comes with a `Content-Length`), since where the next
+  request would start is not known then; and the answer to a request that
+  said it was the last (`Connection: close`, HTTP/1.0 without keep-alive).
 - An HTTP/1.0 client that asks to keep the connection is told that it is
   kept (`Connection: keep-alive`).
 - A request in an HTTP version the server does not speak is answered `505`
@@ -151,16 +152,9 @@ and answers and limits them per client (nginx does, see
 ### The vendored tiny_http
 
 `rusk serve` runs on [tiny_http](https://github.com/tiny-http/tiny-http)
-0.12, vendored under `vendor/` with six changes of rusk's (see
+0.12.2, vendored under `vendor/` with four changes of rusk's (see
 `vendor/README.md`):
 
-- A request answered without reading its body (a wrong token, a body too
-  big) takes the rest of that body from the connection before it goes:
-  through a small buffer, up to where the connection ends. The crate as
-  published took a buffer as large as the announced rest, and a
-  `Content-Length: 1000000000000000` aborted the server.
-- Every connection of a burst is read. As published, some of six opened at
-  once by a browser could hang until another closed.
 - The limits above. The crate as published has nothing of them: every open
   connection cost a thread for as long as the client liked, and a client
   could send requests down one connection faster than they were answered, a

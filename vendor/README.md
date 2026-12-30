@@ -4,55 +4,29 @@ Cargo takes the crates here in place of the ones on crates.io
 (`[patch.crates-io]` in `Cargo.toml`). Each holds a released version with a
 change rusk cannot do without and upstream does not have.
 
-## tiny_http 0.12.0
+## tiny_http 0.12.2
 
-`tiny_http/` is the published crate `tiny_http-0.12.0.crate` (sha256
-`389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82`, the
-checksum in `Cargo.lock` before the patch): `src/`, the licenses and the
-README, with the manifest stripped of its dev-dependencies. The examples,
+`tiny_http/` is the published crate `tiny_http-0.12.2.crate` (sha256
+`22826deb6e42ee87fd85d2a0a786edcfe5038beadc483f9ad4b5c51dba37e215`, the
+checksum crates.io gives): `src/`, the licenses and the README, with the manifest stripped of its dev-dependencies. The examples,
 benches and integration tests are left out. MIT OR Apache-2.0.
 
-Six changes, each marked `rusk:` in the code:
+Four changes, each marked `rusk:` in the code:
 
-1. [Unread bodies are thrown away through a small buffer](#1-unread-bodies-are-thrown-away-through-a-small-buffer)
-2. [A burst of connections is read](#2-a-burst-of-connections-is-read)
-3. [Limits: timeout, pace, connections](#3-limits-timeout-pace-connections)
-4. [Chunked bodies](#4-chunked-bodies)
-5. [An answer says what becomes of the connection](#5-an-answer-says-what-becomes-of-the-connection)
-6. [Upgrade requests](#6-upgrade-requests)
+1. [Limits: timeout, pace, connections](#1-limits-timeout-pace-connections)
+2. [Chunked bodies](#2-chunked-bodies)
+3. [An answer says what becomes of the connection](#3-an-answer-says-what-becomes-of-the-connection)
+4. [Upgrade requests](#4-upgrade-requests)
 
-### 1. Unread bodies are thrown away through a small buffer
+Until 0.12.0 there were two more, which upstream has had since 0.12.1:
+unread bodies are thrown away through a small buffer
+(`src/util/equal_reader.rs`; the two tests rusk had for it stay), and every
+connection of a burst is read (`src/util/task_pool.rs`). 0.12.2 closes
+RUSTSEC-2026-0729 (CR and LF in headers) and RUSTSEC-2026-0730 (a body
+without a certain end: any `Transfer-Encoding` was taken for `chunked`, and
+a `Content-Length` next to it was ignored).
 
-`src/util/equal_reader.rs`.
-
-- **Change.** `EqualReader::drop` throws the bytes a request left unread
-  away through an 8 KiB buffer, and stops where the connection ends.
-- **Upstream** (0.12.0 and its master as of 2026-09) allocates a buffer as
-  large as the *announced* rest: `vec![0; remaining_to_read]`, again on
-  every read. A request with `Content-Length: 1000000000000000` that
-  `rusk serve` answers without reading its body (413, 401, 404…) aborted
-  the whole process when the request was dropped
-  (`memory allocation of 1000000000000000 bytes failed`). One with
-  `Content-Length: 18446744073709551615` panicked its thread with
-  `capacity overflow`.
-- **Tests.** Two in the same file.
-
-### 2. A burst of connections is read
-
-`src/util/task_pool.rs`.
-
-- **Change.** `TaskPool::spawn` queues a task only for an idle worker that
-  no queued task has claimed yet.
-- **Upstream** queues one whenever `waiting_tasks` is not zero. But a woken
-  worker stays counted as waiting until it has run and taken its task, so a
-  burst of connections (a browser opens up to six at once) queued more
-  tasks than there were idle workers, and `notify_one` with nobody left
-  waiting woke nobody. The connections past the first few were not read
-  until another connection closed, which for a keep-alive connection is
-  never: of 6 opened at once, 2 hung (the pool starts with 4 idle workers).
-- **Tests.** One in the same file.
-
-### 3. Limits: timeout, pace, connections
+### 1. Limits: timeout, pace, connections
 
 `src/lib.rs`, with `client.rs`, `connection.rs`,
 `util/refined_tcp_stream.rs`, `util/sequential.rs` and the ssl wrappers.
@@ -83,9 +57,11 @@ Six changes, each marked `rusk:` in the code:
     in flight too.
   - `Server::num_connections`, `unimplemented!()` upstream, counts them.
   - A second handle on an accepted socket that cannot be had (no file
-    descriptors left) is an accept error. Upstream unwrapped it, and the
-    thread that accepts connections panicked, leaving the server up without
-    taking any.
+    descriptors left) is an error the server hears of (`Server::recv`), as
+    of a failed accept. Upstream unwraps it, and the connection's thread
+    panics.
+  - A TLS handshake has the shorter of upstream's 30 seconds and the
+    timeout, and the connection its own timeout again after it.
   - `Server::http` and friends keep the crate's behaviour
     (`Limits::default()`); rusk uses `Server::new`.
 - **Upstream** has none of it: a connection costs a thread for as long as a
@@ -94,7 +70,7 @@ Six changes, each marked `rusk:` in the code:
 - **Tests.** Eleven in `lib.rs`, one for `Pace` in
   `util/refined_tcp_stream.rs`.
 
-### 4. Chunked bodies
+### 2. Chunked bodies
 
 `src/util/chunked_body.rs`, with `request.rs` and `client.rs`.
 
@@ -138,7 +114,7 @@ Six changes, each marked `rusk:` in the code:
     that timed out meanwhile.
 - **Tests.** Six in `util/chunked_body.rs`, four in `lib.rs`.
 
-### 5. An answer says what becomes of the connection
+### 3. An answer says what becomes of the connection
 
 `src/response.rs`, with `request.rs` and `client.rs`.
 
@@ -176,7 +152,9 @@ Six changes, each marked `rusk:` in the code:
   - A minor version above the one spoken (`HTTP/1.2`) is served as HTTP/1.1
     (RFC 9112 §2.3).
   - Empty lines before a request line, which a client may send after a
-    body, are ignored (RFC 9112 §2.2).
+    body, are ignored (RFC 9112 §2.2), a lone LF among them. Upstream
+    answers a lone LF anywhere in the head with `400`, and so does rusk
+    once the request line has begun.
 - **Upstream** built the request of a version it does not speak, whose drop
   answered `500` first, and read on. It took an HTTP/0.9 request for
   nonsense (`400`), and served one that named the version
@@ -187,9 +165,6 @@ Six changes, each marked `rusk:` in the code:
   timeout long, the client waiting for the `100` meanwhile
   (RFC 9110 §10.1.1).
 - **Found on the way** (review of R35):
-  - a `Content-Length` that is no number, or two that differ, is a `400`
-    and the end of the connection (RFC 9112 §6.3), where upstream took it
-    for no body and read the body as the next request;
   - a head that makes no sense in a version the server does not speak is
     answered in one it does (`HTTP/1.1 400`, not `HTTP/2.0 400`);
   - an HTTP/1.0 client's `Expect` is ignored (RFC 9110 §10.1.1; upstream
@@ -198,7 +173,7 @@ Six changes, each marked `rusk:` in the code:
     `100 Continue` said `0`).
 - **Tests.** Nine in `lib.rs`; two there check the finds on the way.
 
-### 6. Upgrade requests
+### 4. Upgrade requests
 
 `src/request.rs`.
 
@@ -231,4 +206,4 @@ Unpack the new crate, apply the changes (`git diff` of the vendored tree
 against the crate shows exactly what they are), run its unit tests with
 `cargo test -p tiny_http --lib` (the doc-tests need dev-dependencies that
 are not vendored), then rusk's. Drop the directory and the `[patch]` entry
-once upstream has all six.
+once upstream has all four.

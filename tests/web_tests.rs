@@ -28,13 +28,22 @@ impl Drop for ServerGuard {
 }
 
 fn spawn_serve(sb: &common::Sandbox, rusk_config: &str, extra_args: &[&str]) -> ServerGuard {
+    spawn_serve_logging(sb, rusk_config, extra_args, Stdio::null())
+}
+
+fn spawn_serve_logging(
+    sb: &common::Sandbox,
+    rusk_config: &str,
+    extra_args: &[&str],
+    stderr: Stdio,
+) -> ServerGuard {
     let mut child = sb
         .cmd()
         .env("RUSK_CONFIG", rusk_config)
         .args(["serve", "--port", "0"])
         .args(extra_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .expect("failed to spawn rusk serve");
 
@@ -584,6 +593,123 @@ fn test_sync_http_roundtrip() {
     let out = sync(&["sync"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("Already in sync"));
+}
+
+/// Everything the server sends until it closes the connection.
+fn answers_until_close(port: u16, raw: &str) -> String {
+    let mut client = Client::connect(port);
+    client.stream.write_all(raw.as_bytes()).unwrap();
+    let mut answers = Vec::new();
+    client
+        .stream
+        .read_to_end(&mut answers)
+        .unwrap_or_else(|e| panic!("the connection stayed open for {raw:?}: {e}"));
+    String::from_utf8_lossy(&answers).into_owned()
+}
+
+/// RUSTSEC-2026-0730: the value of `Transfer-Encoding` was ignored, and a
+/// `Content-Length` next to it too. A proxy that goes by the length passed
+/// one request on, and the server saw two: the second one, hidden in the
+/// body of the first, was answered. A request whose body has no certain end
+/// is a 400, and the connection ends with it.
+#[test]
+fn test_serve_refuses_a_body_without_a_certain_end() {
+    let sb = common::Sandbox::new();
+    sb.write_db(ONE_TASK_DB);
+    let server = spawn_serve(&sb, "", &[]);
+    let task = r#"{"text":"smuggled"}"#;
+    let hidden = "DELETE /api/tasks/1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let chunked = format!("{:x}\r\n{task}\r\n0\r\n\r\n{hidden}", task.len());
+    let length = format!("Content-Length: {}", chunked.len());
+    for (version, framing) in [
+        ("1.1", "Transfer-Encoding: identity".to_string()),
+        ("1.1", "Transfer-Encoding: chunked, identity".to_string()),
+        ("1.1", "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip".to_string()),
+        ("1.1", "Transfer-Encoding: xchunked".to_string()),
+        ("1.1", format!("Transfer-Encoding: chunked, identity\r\n{length}")),
+        ("1.1", format!("Transfer-Encoding: chunked\r\n{length}")),
+        ("1.1", format!("{length}\r\nTransfer-Encoding: chunked")),
+        ("1.0", "Transfer-Encoding: chunked".to_string()),
+    ] {
+        let answers = answers_until_close(
+            server.port,
+            &format!(
+                "POST /api/tasks HTTP/{version}\r\nHost: localhost\r\n\
+                 Content-Type: application/json\r\n{framing}\r\n\r\n{chunked}"
+            ),
+        );
+        assert_eq!(status_of(&answers), 400, "{framing:?}: {answers}");
+        assert_eq!(answers.matches("HTTP/1.").count(), 1, "{framing:?}: {answers}");
+        assert!(
+            answers.to_ascii_lowercase().contains("connection: close"),
+            "{framing:?}: {answers}"
+        );
+    }
+    assert_eq!(sb.read_db(), ONE_TASK_DB);
+
+    // The one framing that says where the body ends is read as before.
+    let mut client = Client::connect(server.port);
+    let created = client.request(&format!(
+        "POST /api/tasks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Transfer-Encoding: Chunked\r\n\r\n{:x}\r\n{task}\r\n0\r\n\r\n",
+        task.len()
+    ));
+    assert_eq!(status_of(&created), 201, "{created}");
+    assert_eq!(status_of(&client.get("/api/tasks", "")), 200);
+}
+
+/// RUSTSEC-2026-0729: a CR or a LF on its own was kept in a header's value
+/// (and in the request line), for another server to take for the end of a
+/// line.
+#[test]
+fn test_serve_refuses_a_bare_cr_or_lf_in_the_head() {
+    let sb = common::Sandbox::new();
+    sb.write_db(ONE_TASK_DB);
+    let server = spawn_serve(&sb, "", &[]);
+    for head in [
+        "GET /api/tasks HTTP/1.1\r\nHost: localhost\r\nX-Note: a\nX-Injected: b",
+        "GET /api/tasks HTTP/1.1\r\nHost: localhost\r\nX-Note: a\rb",
+        "GET /api\n/tasks HTTP/1.1\r\nHost: localhost",
+        "GET /api/tasks HTTP/1.1\nHost: localhost",
+    ] {
+        let answers = answers_until_close(server.port, &format!("{head}\r\n\r\n"));
+        assert_eq!(status_of(&answers), 400, "{head:?}: {answers}");
+        assert_eq!(answers.matches("HTTP/1.").count(), 1, "{head:?}: {answers}");
+    }
+}
+
+/// A client that sent its request and reset the connection at once panicked
+/// the thread that read it (the address of the peer was gone by then).
+#[test]
+#[cfg(unix)]
+fn test_serve_takes_a_reset_connection_calmly() {
+    use std::os::fd::AsRawFd;
+    let sb = common::Sandbox::new();
+    sb.write_db(ONE_TASK_DB);
+    let log = sb.path().join("serve.log");
+    let server = spawn_serve_logging(&sb, "", &[], fs::File::create(&log).unwrap().into());
+    for _ in 0..200 {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        // Closing with a zero linger sends a RST, not a FIN.
+        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const linger).cast(),
+                size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+        // The server may have reset it already: nothing to send then.
+        let _ = stream.write_all(b"GET /api/tasks HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    }
+    let answer = Client::connect(server.port).get("/api/tasks", "");
+    assert_eq!(status_of(&answer), 200, "{answer}");
+    drop(server);
+    let log = fs::read_to_string(&log).unwrap();
+    assert!(!log.contains("panicked"), "{}", &log[..log.len().min(400)]);
 }
 
 #[test]

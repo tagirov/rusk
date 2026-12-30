@@ -35,6 +35,11 @@ const SHOWN_STDERR_BYTES: usize = 8 * 1024;
 /// curl's exit status for a response body over `--max-filesize`.
 const CURL_TOO_LARGE: i32 = 63;
 
+/// curl's exit statuses for an answer that did not come, or not whole: cut
+/// short, timed out (while connecting, too), empty, a failure to send, a
+/// failure to receive. The server may have done what it was asked to.
+const CURL_LEFT_UNANSWERED: [i32; 5] = [18, 28, 52, 55, 56];
+
 /// The tool's stderr for a message, trimmed, and cut down to its head and
 /// tail when it goes on for longer than anyone reads.
 fn stderr_of(output: &Output) -> String {
@@ -693,7 +698,14 @@ pub fn http_request(
         return Err(brought_back_too_much("curl", MAX_REPLY_BYTES, Answer::TaskList));
     }
     if !output.status.success() {
-        bail!("curl failed ({}): {}", output.status, stderr_of(&output));
+        let unanswered = output.status.code().is_some_and(|code| CURL_LEFT_UNANSWERED.contains(&code));
+        // As the page says it: taken for a failure, the change is made twice.
+        let but = if method.is_some() && unanswered {
+            "; the change may still have gone through — check the list before repeating it"
+        } else {
+            ""
+        };
+        bail!("curl failed ({}): {}{but}", output.status, stderr_of(&output));
     }
     parse_http_output(&output.stdout)
 }
@@ -1124,6 +1136,37 @@ mod tests {
         HeaderFile::sweep(dir.path());
         assert!(!old.exists());
         assert!(fresh.exists() && other.exists());
+    }
+
+    /// The request was sent and no answer came: a save may have been made,
+    /// and whoever takes it for failed makes it twice.
+    #[test]
+    fn a_change_that_got_no_answer_may_have_been_made() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipping: no curl");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/tasks", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+                // To the end of the head, or of the body.
+                while !request.ends_with(b"\r\n\r\n") && !request.ends_with(b"[]") {
+                    match client.read(&mut chunk) {
+                        Ok(n) if n > 0 => request.extend_from_slice(&chunk[..n]),
+                        _ => break,
+                    }
+                }
+            }
+        });
+        let error = |method, body| {
+            http_request(&url, method, &Auth::default(), body, None).unwrap_err().to_string()
+        };
+        let put = error(Some("PUT"), Some(&b"[]"[..]));
+        assert!(put.contains("curl failed") && put.contains("may still have gone through"), "{put}");
+        let get = error(None, None);
+        assert!(get.contains("curl failed") && !get.contains("gone through"), "{get}");
     }
 
     #[test]

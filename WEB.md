@@ -480,7 +480,8 @@ and sends them to the remote, unless the remote has changed too.
   own options come after it and win).
 - curl gives up on a connection that takes more than 30 s, on a transfer
   that moves nothing for 30 s, and on any transfer after 10 minutes. A slow
-  one that keeps moving runs to its end within that.
+  one that keeps moving runs to its end within that. A change that got no
+  answer may have been made all the same; the message says so.
 - An answer larger than 64 MiB is refused rather than read whole; no task
   list is that big. Before the transfer when the server announces the
   length, and as it comes otherwise. A file over ssh the same, whatever the

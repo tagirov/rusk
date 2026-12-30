@@ -352,7 +352,11 @@ obeyed.
   `Sec-Fetch-Site` is 403.
 - The work on the tasks is done one request at a time (`server::DATABASE`:
   an ssh database has no lock of its own), against the database and the
-  writer lock shared with CLI commands.
+  writer lock shared with CLI commands. A request waits for
+  `server::TURN_WITHIN` (20 s) in all: for the requests before it, then for
+  the writers of other processes (`lock::until`). After that it is answered
+  503 and has changed nothing. The page and curl give up after 30 s, and a
+  change made after that would be made twice.
 - Limits (`ServeOptions::timeout`, `web_timeout` in the config, a minute by
   default): a connection may wait the timeout, idle, for the rest of a
   request's head, or for a body or an answer to move. Past that a body or

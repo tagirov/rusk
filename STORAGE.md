@@ -371,7 +371,9 @@ copy.
   the others [connected to it](#remote-and-git-backed-databases) is the
   safer way to share a database.
 - A save waits for little more than a minute at the most. If the database
-  is never free for that long, the command says that nothing was saved.
+  is never free for that long, the command says that nothing was saved. A
+  request to `rusk serve` waits for 20 seconds only: its sender gives up
+  soon after that, and would repeat a change that was made after all.
 - A command that changes nothing writes nothing (no backup rotation
   either).
 - `rusk edit` in the editor saves each task as soon as you press Ctrl+S. If

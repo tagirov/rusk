@@ -620,7 +620,9 @@ impl std::fmt::Debug for Auth {
 /// How long curl waits for a connection, and for a transfer that moves no
 /// data, before it gives up. A slow transfer that keeps moving is not cut
 /// off: a database of 1 MiB takes long over a poor line (REVIEW section 4).
-const STALL_SECONDS: &str = "30";
+/// `rusk serve` answers sooner than that (see `TURN_WITHIN` in
+/// `web::server`).
+pub(crate) const STALL_SECONDS: &str = "30";
 
 /// The longest a transfer may take however it moves: a server that sends a
 /// byte a second, or never stops sending, does not hold rusk — or a

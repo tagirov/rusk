@@ -52,6 +52,7 @@
 
 use crate::atomic::{Claim, CutOff, Replaced, Rival, STALE_TEMP_AGE, followed};
 use crate::backend::warn_yellow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
@@ -91,8 +92,39 @@ pub(crate) struct WriterLock {
     /// `None` where there is no lock to be had, see the module docs.
     lock: Option<File>,
     patience: Duration,
+    /// See [`until`].
+    deadline: Option<Instant>,
+    /// Somebody else still had the lock at the deadline.
+    missed: bool,
     waited: Duration,
     called_off: u32,
+}
+
+thread_local! {
+    static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Does `work`. Where it would have to wait for another writer past
+/// `deadline`, it fails instead, with an error of the kind `TimedOut` (see
+/// [`WriterLock::claim`]).
+///
+/// For whoever answers a client that gives up some time: a change made
+/// after that would be made a second time when the user repeats it. No
+/// writer is overruled any sooner for it.
+#[cfg_attr(not(feature = "web"), allow(dead_code))]
+pub(crate) fn until<T>(deadline: Instant, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Instant>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEADLINE.set(self.0);
+        }
+    }
+    let _restore = Restore(DEADLINE.replace(Some(deadline)));
+    work()
+}
+
+fn is_past(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// Waits for the writer lock of the database at `db_path`. The directory
@@ -102,17 +134,27 @@ pub(crate) fn acquire(db_path: &Path) -> WriterLock {
 }
 
 fn acquire_within(db_path: &Path, patience: Duration) -> WriterLock {
+    let deadline = DEADLINE.get();
+    let lock = lock_within(db_path, patience, deadline);
     WriterLock {
         db_path: db_path.to_path_buf(),
         claim: None,
-        lock: lock_within(db_path, patience),
+        missed: lock.is_err(),
+        lock: lock.unwrap_or_default(),
         patience,
+        deadline,
         waited: Duration::ZERO,
         called_off: 0,
     }
 }
 
-fn lock_within(db_path: &Path, patience: Duration) -> Option<File> {
+/// `None` where there is no lock to be had. An error when somebody else
+/// still has it at the `deadline`.
+fn lock_within(
+    db_path: &Path,
+    patience: Duration,
+    deadline: Option<Instant>,
+) -> io::Result<Option<File>> {
     let path = lock_path(db_path);
     let file = match open(&path, db_path) {
         Ok(file) => file,
@@ -122,18 +164,21 @@ fn lock_within(db_path: &Path, patience: Duration) -> Option<File> {
                  saving without the writer lock",
                 path.display()
             ));
-            return None;
+            return Ok(None);
         }
         // A directory that takes no new file: the write itself reports it.
-        Err(_) => return None,
+        Err(_) => return Ok(None),
     };
 
     let started = Instant::now();
     let mut nap = Duration::from_millis(1);
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) if started.elapsed() < patience => {
+                if is_past(deadline) {
+                    return Err(no_more_time());
+                }
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(LONGEST_NAP);
             }
@@ -144,10 +189,10 @@ fn lock_within(db_path: &Path, patience: Duration) -> Option<File> {
                     path.display(),
                     patience.as_secs()
                 ));
-                return None;
+                return Ok(None);
             }
             // No lock support here (some network and FUSE filesystems).
-            Err(TryLockError::Error(_)) => return None,
+            Err(TryLockError::Error(_)) => return Ok(None),
         }
     }
 }
@@ -159,11 +204,13 @@ impl WriterLock {
     /// tells.
     ///
     /// An error of the kind `TimedOut` says that another save is in the way
-    /// and stays there; the database may be half written then. Any other
-    /// one says why this writer cannot make a claim.
+    /// and stays there, or that there is no time to wait for it (see
+    /// [`until`]); the database may be half written then. Any other one says
+    /// why this writer cannot make a claim.
     pub(crate) fn claim(&mut self) -> io::Result<&mut Claim> {
         let claim = match self.claim.take() {
             Some(claim) => claim,
+            None if self.missed => return Err(no_more_time()),
             None => {
                 let started = Instant::now();
                 let claim = Claim::make(&self.db_path, self.lock.is_none())?;
@@ -238,6 +285,9 @@ impl WriterLock {
                             waited.as_secs()
                         ),
                     ));
+                }
+                if is_past(self.deadline) {
+                    return Err(no_more_time());
                 }
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(LONGEST_NAP);
@@ -373,6 +423,14 @@ impl WriterLock {
         }
         Ok(replaced)
     }
+}
+
+fn no_more_time() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        "other processes are saving it, and there was no more time to wait for them; \
+         nothing was saved — try again",
+    )
 }
 
 fn still_rewriting(claim: &Claim, rival: &Rival) -> io::Error {
@@ -980,6 +1038,56 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("nothing was saved"), "{error}");
         assert_eq!(names_in(dir.path()), ["tasks.json.00000000000000bb.unlocked.tmp"]);
+    }
+
+    /// Somebody has to answer by then: whether it is the lock another writer
+    /// has or its claim, it is not waited for any longer, nothing is saved,
+    /// and the other writer goes on undisturbed.
+    #[test]
+    fn at_the_deadline_the_waiting_ends_without_a_save() {
+        for with_lock in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = if with_lock {
+                dir.path().join("tasks.json")
+            } else {
+                without_locks(dir.path())
+            };
+            let mut other = acquire(&db);
+            other.claim().unwrap().write(b"theirs").unwrap();
+            let theirs = names_in(dir.path());
+
+            let started = Instant::now();
+            let error = until(started + SHORT, || {
+                let mut writer = acquire(&db);
+                assert_eq!(writer.missed, with_lock);
+                save(&mut writer, b"ours").map(|_| ())
+            })
+            .unwrap_err();
+            assert!(started.elapsed() >= SHORT, "{:?}", started.elapsed());
+            assert!(started.elapsed() < PATIENCE / 2, "{:?}", started.elapsed());
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(error.to_string().contains("nothing was saved"), "{error}");
+            assert_eq!(names_in(dir.path()), theirs);
+            assert!(other.put_in_place().unwrap().is_some());
+            assert_eq!(fs::read_to_string(&db).unwrap(), "theirs");
+        }
+    }
+
+    /// It is about the waiting: where there is nobody to wait for, a save
+    /// that comes late goes through. And it holds for the work it was set
+    /// for, no longer.
+    #[test]
+    fn a_deadline_that_has_passed_stops_nobody_who_need_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.json");
+        let passed = Instant::now();
+        until(passed, || {
+            assert!(save(&mut acquire(&db), b"new").unwrap().is_some());
+            until(passed + HOUR, || assert_eq!(acquire(&db).deadline, Some(passed + HOUR)));
+            assert_eq!(acquire(&db).deadline, Some(passed));
+        });
+        assert_eq!(fs::read_to_string(&db).unwrap(), "new");
+        assert_eq!(acquire(&db).deadline, None);
     }
 
     /// Two that cannot keep up with each other's patience do not go on for

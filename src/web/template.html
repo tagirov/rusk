@@ -458,9 +458,9 @@ function taskTag(t) {
   return h.toString(16).padStart(16, "0");
 }
 
-// How long the server gets to answer: longer than it may itself wait for
-// the database (10 s for the writer lock); the CLI gives curl the same.
-// (`RUSK.timeoutMs` is for tests.)
+// How long the server gets to answer: longer than a request may itself wait
+// for its turn at the database (20 s, `TURN_WITHIN` in server.rs); the CLI
+// gives curl the same. (`RUSK.timeoutMs` is for tests.)
 const timeoutMs = () => RUSK.timeoutMs || 30000;
 const TIMED_OUT = "The server did not answer in time. If you were changing something, it may still "
   + "have gone through - check the list before repeating it.";

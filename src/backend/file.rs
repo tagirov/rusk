@@ -220,7 +220,7 @@ impl FileBackend {
         let mut lock = lock::acquire(&self.path);
         match lock.claim() {
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                Err(anyhow::Error::new(NotBegun(format!("{}: {e}", self.failed_to(action)))))
+                Err(NotBegun::because(&e, format!("{}: {e}", self.failed_to(action))))
             }
             // Any other reason why there is no turn to be had is for the
             // save to report: there may be nothing to save.
@@ -462,9 +462,9 @@ impl FileBackend {
         task_count: usize,
         change: Change,
     ) -> Result<()> {
-        let report = |e: std::io::Error| format!("{}: {e}", self.failed_to("write"));
-        let not_begun = |e| anyhow::Error::new(NotBegun(report(e)));
-        let failed = |e| anyhow::anyhow!(report(e));
+        let report = |e: &std::io::Error| format!("{}: {e}", self.failed_to("write"));
+        let not_begun = |e| NotBegun::because(&e, report(&e));
+        let failed = |e| anyhow::anyhow!(report(&e));
         let still_expected = || match self.holds(expected)? {
             true => Ok(()),
             false => Err(StaleDatabase::at(self.path.display())),

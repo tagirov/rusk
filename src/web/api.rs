@@ -122,12 +122,22 @@ fn finish<T>(result: anyhow::Result<T>, ok: impl FnOnce(T) -> ApiResponse) -> Ap
         Ok(value) => ok(value),
         Err(e) => match e.downcast_ref::<Refusal>() {
             Some(refusal) => ApiResponse::error(refusal.status, &refusal.message),
-            None if e.is::<crate::StaleDatabase>() => ApiResponse::error(409, &format!("{e:#}")),
-            // The whole chain: "Failed to write the database file" alone
-            // tells the client nothing, the cause under it does.
-            None => ApiResponse::error(500, &format!("{e:#}")),
+            None => failure(&e),
         },
     }
+}
+
+/// The answer to a request the database got in the way of. The whole chain:
+/// "Failed to write the database file" alone tells the client nothing, the
+/// cause under it does.
+pub fn failure(error: &anyhow::Error) -> ApiResponse {
+    let status = match error.downcast_ref::<crate::backend::NotBegun>() {
+        _ if error.is::<crate::StaleDatabase>() => 409,
+        // Other processes are at it, and nothing was changed.
+        Some(not_begun) if not_begun.busy => 503,
+        _ => 500,
+    };
+    ApiResponse::error(status, &format!("{error:#}"))
 }
 
 /// A request body as `T`. JSON that does not parse is "invalid JSON";

@@ -21,8 +21,8 @@ use crate::{TaskId, TaskManager};
 use anyhow::{Result, anyhow, bail};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tiny_http::{ConfigListenAddr, Header, Limits, Method, Request, Response, Server, ServerConfig};
 
 pub struct ServeOptions {
@@ -121,7 +121,47 @@ const AUTH_BODY_BYTES: u64 = 4 * 1024;
 /// their own (REVIEW №51), and a backend without a lock of its own — a file
 /// over ssh — would lose one of two changes made at the same moment
 /// (review of R20); a local file or SQLite would wait on theirs anyway.
-static DATABASE: Mutex<()> = Mutex::new(());
+static DATABASE: OneAtATime = OneAtATime {
+    taken: Mutex::new(false),
+    free: Condvar::new(),
+};
+
+/// How long a request waits before it gets to work on the tasks: for the
+/// requests before it, and then for other processes that are saving the
+/// database (see [`crate::lock::until`]). After that it fails, and has
+/// changed nothing.
+///
+/// The page and the CLI give up when nothing has come for 30 s. A change
+/// made after that is made twice: whoever is told that there was no answer
+/// makes it again. The time in between is for the work itself.
+const TURN_WITHIN: Duration = Duration::from_secs(20);
+
+/// A lock that is waited for until a given moment, which a `Mutex` cannot.
+struct OneAtATime {
+    taken: Mutex<bool>,
+    free: Condvar,
+}
+
+impl OneAtATime {
+    /// `None` when it is still taken at the `deadline`.
+    fn take(&self, deadline: Instant) -> Option<Taken<'_>> {
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
+        let left = deadline.saturating_duration_since(Instant::now());
+        let waited = self.free.wait_timeout_while(taken, left, |taken| *taken);
+        let (mut taken, _) = waited.unwrap_or_else(|e| e.into_inner());
+        // (Not `then_some`: that would make a `Taken` to drop it again.)
+        (!std::mem::replace(&mut *taken, true)).then(|| Taken(self))
+    }
+}
+
+struct Taken<'a>(&'a OneAtATime);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.free.notify_one();
+    }
+}
 
 /// The body tiny_http reads along with the headers; a longer one comes
 /// from the connection as the request reads it.
@@ -737,11 +777,20 @@ fn route(request: &mut Request, opts: &ServeOptions) -> Reply {
 /// Works on the tasks, read afresh, as the one request doing so (see
 /// [`DATABASE`]).
 fn with_tasks(work: impl FnOnce(&mut TaskManager) -> Reply) -> Reply {
-    let _alone = DATABASE.lock().unwrap_or_else(|e| e.into_inner());
-    match open_tm() {
+    with_tasks_by(Instant::now() + TURN_WITHIN, work)
+}
+
+fn with_tasks_by(deadline: Instant, work: impl FnOnce(&mut TaskManager) -> Reply) -> Reply {
+    let Some(_alone) = DATABASE.take(deadline) else {
+        return Reply::json_error(
+            503,
+            "the requests before this one took too long; nothing was changed — try again",
+        );
+    };
+    crate::lock::until(deadline, || match open_tm() {
         Ok(mut tm) => work(&mut tm),
-        Err(e) => Reply::json_error(500, &format!("{e:#}")),
-    }
+        Err(e) => Reply::from_api(api::failure(&e)),
+    })
 }
 
 /// The body is read before the tasks are taken: a client that sends it
@@ -1237,6 +1286,12 @@ mod tests {
         assert!(!sends_json(&request));
     }
 
+    /// For the tests about [`DATABASE`]: one of them would hold up another.
+    fn with_turns_to_itself() -> std::sync::MutexGuard<'static, ()> {
+        static ONE_TEST: Mutex<()> = Mutex::new(());
+        ONE_TEST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Review of R20: two requests changed the tasks at the same moment, and
     /// a backend without a lock of its own (a file over ssh) kept one of
     /// the two changes.
@@ -1245,6 +1300,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static INSIDE: AtomicUsize = AtomicUsize::new(0);
         static MOST: AtomicUsize = AtomicUsize::new(0);
+        let _turns = with_turns_to_itself();
         let threads: Vec<_> = (0..8)
             .map(|_| {
                 std::thread::spawn(|| {
@@ -1262,6 +1318,81 @@ mod tests {
             assert_eq!(thread.join().unwrap().status, 200);
         }
         assert_eq!(MOST.load(Ordering::SeqCst), 1);
+    }
+
+    /// A request that waits longer than its client does would make a change
+    /// after the user was told that there was no answer, and has made it
+    /// again. So it does not get to work at all when its turn comes late.
+    #[test]
+    fn a_request_whose_turn_comes_too_late_changes_nothing() {
+        use std::sync::mpsc::channel;
+        let _turns = with_turns_to_itself();
+        let (tell, told) = channel();
+        let (finish, finished) = channel::<()>();
+        let slow = std::thread::spawn(move || {
+            with_tasks(|_| {
+                tell.send(()).unwrap();
+                finished.recv().unwrap();
+                Reply::html(200, "")
+            })
+        });
+        told.recv().unwrap();
+
+        let started = Instant::now();
+        let wait = Duration::from_millis(100);
+        let reply = with_tasks_by(started + wait, |_| panic!("it is another one's turn"));
+        assert!(started.elapsed() >= wait, "{:?}", started.elapsed());
+        assert!(started.elapsed() < TURN_WITHIN / 4, "{:?}", started.elapsed());
+        assert_eq!(reply.status, 503);
+        assert!(reply.body.contains("nothing was changed"), "{}", reply.body);
+
+        // One that still has time gets its turn.
+        let next = std::thread::spawn(|| with_tasks(|_| Reply::html(200, "")));
+        finish.send(()).unwrap();
+        assert_eq!(slow.join().unwrap().status, 200);
+        assert_eq!(next.join().unwrap().status, 200);
+    }
+
+    /// The same moment is the last one for what it has to wait for at the
+    /// database: another process that is saving.
+    #[test]
+    fn a_request_does_not_wait_longer_for_other_processes() {
+        let _turns = with_turns_to_itself();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let mut tm = TaskManager::new_empty_with_path(path.clone());
+        let mut create = |deadline| {
+            with_tasks_by(deadline, |_| {
+                Reply::from_api(api::create_task(&mut tm, r#"{"text":"buy milk"}"#, None))
+            })
+        };
+        let other_process = crate::lock::acquire(&path);
+
+        let started = Instant::now();
+        let reply = create(started + Duration::from_millis(100));
+        assert!(started.elapsed() < TURN_WITHIN / 4, "{:?}", started.elapsed());
+        assert_eq!(reply.status, 503, "{}", reply.body);
+        assert!(reply.body.contains("nothing was saved"), "{}", reply.body);
+        assert!(!path.exists());
+
+        drop(other_process);
+        assert_eq!(create(Instant::now() + TURN_WITHIN).status, 201);
+    }
+
+    /// Both kinds of clients wait for longer than a request waits for its
+    /// turn, by enough for the work itself.
+    #[test]
+    fn a_request_gives_up_before_its_client_does() {
+        let page = include_str!("template.html");
+        let (_, after) = page.split_once("RUSK.timeoutMs || ").unwrap();
+        let of_the_page = after.split(';').next().unwrap().parse().unwrap();
+        let enough = TURN_WITHIN + Duration::from_secs(10);
+        assert!(enough <= Duration::from_millis(of_the_page));
+        #[cfg(any(feature = "backend-http", feature = "backend-ssh"))]
+        {
+            let of_curl = crate::transport::STALL_SECONDS.parse().unwrap();
+            assert!(enough <= Duration::from_secs(of_curl));
+        }
     }
 
     /// REVIEW №54: a body over the limit is 413, not cut and misread.

@@ -445,6 +445,10 @@ and sends them to the remote, unless the remote has changed too.
   `<path>.backup` and `mv`s the new one into place. A transfer that ends
   early leaves the remote file exactly as it was and takes its temp file
   with it.
+- The new file has the mode of the one it replaces (a `0600` list stays
+  private, on its way there too). In its owner's directory it keeps the
+  owner and the group as well, as far as the login may give a file away:
+  root can save a user's list without taking it from them.
 - A remote symlink is followed, not replaced. A directory in place of the
   database is named instead of being filled.
 - A `.csv` remote path is written in CSV, and a path ending in `/` means

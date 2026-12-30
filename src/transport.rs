@@ -425,7 +425,14 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   the one rusk on the remote gives to a save without the lock (see
 ///   `lock`): it waits for this one to end, or takes the file away if
 ///   that takes too long, and the status says so ([`OVERTAKEN`]);
+/// - the temp file takes the mode of the database it replaces, and is
+///   nobody else's to read until then; it takes the owner and the group in
+///   the directory of that very owner (see `atomic::apply_template`): a
+///   root login must not take the database away from its user. `ls` tells
+///   what they are, `stat` being different everywhere. Best effort, and
+///   what fails leaves the file too strict;
 /// - the `.backup` copy is best effort: it is not worth losing a save.
+///   (`-f` for the one of a read-only database, which is read-only too.)
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
     // inside quotes, and the login shell on the other side is whatever the
@@ -443,7 +450,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
         "tmp=$dst.$4; ",
-        "cat > \"$tmp\" || { ",
+        "(if test -e \"$dst\"; then umask 077; fi; cat > \"$tmp\") || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "test -e \"$tmp\" || exit 24; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
@@ -451,8 +458,18 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "rm -f -- \"$tmp\"; ",
         "echo \"rusk: only $got of $3 bytes reached $dst; it was left as it was\" >&2; ",
         "exit 22; fi; ",
+        "look() { mode=$1; uid=$3; gid=$4; }; ",
+        "bits() { printf %s \"$mode\" | cut -c \"$1\" | tr st xx | tr -dc rwx; }; ",
+        "case $dst in */*) dir=${dst%/*}/ ;; *) dir=. ;; esac; ",
+        "look $(ls -ldnL -- \"$dir\" 2>/dev/null); own=$uid; ",
+        "look $(ls -ldnL -- \"$dst\" 2>/dev/null); ",
+        "if test -n \"$mode\"; then ",
+        "if test \"$uid\" = \"$own\"; then ",
+        "chown -- \"$uid:$gid\" \"$tmp\" 2>/dev/null || ",
+        "chgrp -- \"$gid\" \"$tmp\" 2>/dev/null; fi; ",
+        "chmod -- \"u=$(bits 2-4),g=$(bits 5-7),o=$(bits 8-10)\" \"$tmp\" 2>/dev/null; fi; ",
         "if test -n \"$5\" && test -f \"$1\"; then ",
-        "cp -p -- \"$1\" \"$1.backup\" 2>/dev/null || ",
+        "cp -pf -- \"$1\" \"$1.backup\" 2>/dev/null || ",
         "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
         "mv -- \"$tmp\" \"$dst\" || { test -e \"$tmp\" || exit 24; ",
         "echo \"rusk: cannot put $tmp in place of $dst\" >&2; rm -f -- \"$tmp\"; exit 23; }",
@@ -787,6 +804,17 @@ mod tests {
         shell_command(shell, script).output()
     }
 
+    /// The POSIX shells there are here.
+    #[cfg(unix)]
+    fn shells() -> Vec<&'static str> {
+        let shells: Vec<&str> = ["sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "busybox sh"]
+            .into_iter()
+            .filter(|shell| run_in(shell, "exit 0").is_ok_and(|o| o.status.success()))
+            .collect();
+        assert!(!shells.is_empty(), "no POSIX shell to test with");
+        shells
+    }
+
     #[cfg(unix)]
     fn spawn_in(shell: &str, script: &str) -> std::io::Result<std::process::Child> {
         shell_command(shell, script)
@@ -896,12 +924,6 @@ mod tests {
     fn the_write_script_replaces_only_what_it_wrote_whole() {
         use std::os::unix::fs::PermissionsExt;
 
-        let shells: Vec<&str> = ["sh", "bash", "dash", "zsh", "ksh", "ash", "busybox sh"]
-            .into_iter()
-            .filter(|shell| run_in(shell, "exit 0").is_ok_and(|o| o.status.success()))
-            .collect();
-        assert!(!shells.is_empty(), "no POSIX shell to test with");
-
         // REVIEW №25: a remote path that starts with a dash is a name, not
         // an option — `mv`/`rm`/`cp` used to refuse it and leave a temp
         // file behind on every single save.
@@ -933,7 +955,7 @@ mod tests {
             .unwrap();
         assert_eq!(between_fences(&read.stdout, &fence).unwrap(), b"[1]");
 
-        for shell in shells {
+        for shell in shells() {
             let dir = tempfile::tempdir().unwrap();
             let at = |name: &str| dir.path().join(name).display().to_string();
             let write = |path: &str, data: &str, backup: bool| {
@@ -997,19 +1019,7 @@ mod tests {
             let slow = at("slow.json");
             std::fs::write(&slow, "[1]").unwrap();
             let mut child = spawn_in(shell, &ssh_write_command(&slow, 3, false)).unwrap();
-            let started = std::time::Instant::now();
-            let temp = loop {
-                let temp = std::fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .find(|path| path.extension().is_some_and(|ext| ext == "tmp"));
-                if let Some(temp) = temp {
-                    break temp;
-                }
-                assert!(started.elapsed().as_secs() < 20, "{shell} makes no temp file");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            };
-            std::fs::remove_file(temp).unwrap();
+            std::fs::remove_file(temp_file_in(dir.path())).unwrap();
             child.stdin.take().unwrap().write_all(b"[9]").unwrap();
             let out = child.wait_with_output().unwrap();
             assert_eq!(out.status.code(), Some(OVERTAKEN), "{shell}: {}", stderr_of(&out));
@@ -1044,6 +1054,78 @@ mod tests {
             if !out.status.success() {
                 assert!(!stderr_of(&out).is_empty(), "{shell}");
             }
+        }
+    }
+
+    /// The temp file in `dir`, once there is one.
+    #[cfg(unix)]
+    fn temp_file_in(dir: &Path) -> std::path::PathBuf {
+        let started = std::time::Instant::now();
+        loop {
+            let temp = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|path| path.extension().is_some_and(|ext| ext == "tmp"));
+            if let Some(temp) = temp {
+                return temp;
+            }
+            assert!(started.elapsed().as_secs() < 20, "no temp file was made");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// The database stays as private as it was, as it does in a local save,
+    /// and so does what is on its way there. (A new file has the mode that
+    /// the umask gives it: a save turned 0600 into 0644.)
+    #[test]
+    #[cfg(unix)]
+    fn the_write_script_keeps_the_mode_of_the_database() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for shell in shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            let write = |path: &Path| {
+                let command = ssh_write_command(&path.display().to_string(), 3, true);
+                let mut child = spawn_in(shell, &command).unwrap();
+                let on_its_way = mode_of(&temp_file_in(path.parent().unwrap()));
+                child.stdin.take().unwrap().write_all(b"[2]").unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{shell}: {}", stderr_of(&out));
+                // Nothing went wrong that is not worth losing a save.
+                assert_eq!(stderr_of(&out), "", "{shell}");
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "[2]");
+                on_its_way
+            };
+
+            // A new database gets what any new file gets.
+            let any = dir.path().join("any");
+            std::fs::write(&any, "").unwrap();
+            write(&db);
+            assert_eq!(mode_of(&db), mode_of(&any), "{shell}");
+
+            // The last one for what `ls` makes of the bits above those a
+            // data file has. (Not every system lets everybody set them.)
+            for mode in [0o600, 0o640, 0o666, 0o444, 0o7674] {
+                let set = std::fs::set_permissions(&db, std::fs::Permissions::from_mode(mode));
+                assert!(set.is_ok() || mode > 0o777, "{mode:o}: {set:?}");
+                let before = mode_of(&db) & 0o777;
+                let on_its_way = write(&db);
+                assert_eq!(mode_of(&db), before, "{shell}: {mode:o} became {:o}", mode_of(&db));
+                assert_eq!(on_its_way & 0o077, 0, "{shell}: {on_its_way:o}");
+                let backup = mode_of(&dir.path().join("tasks.json.backup"));
+                assert_eq!(backup & 0o777, before, "{shell}: {backup:o}");
+            }
+
+            // The mode of a link says nothing (0777), whether it is the one
+            // that is followed or the next.
+            let (first, second) = (dir.path().join("first.json"), dir.path().join("second.json"));
+            std::os::unix::fs::symlink("second.json", &first).unwrap();
+            std::os::unix::fs::symlink("tasks.json", &second).unwrap();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+            write(&first);
+            assert_eq!(mode_of(&first), 0o600, "{shell}");
+            assert!(std::fs::symlink_metadata(&first).unwrap().is_symlink(), "{shell}");
         }
     }
 

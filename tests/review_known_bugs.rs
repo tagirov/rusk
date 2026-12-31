@@ -8732,10 +8732,12 @@ fn r34_a_chunked_body_that_stops_is_408() {
 
     // A chunk's size line kept in memory until its end (review of R34: a
     // megabyte of hex digits was a megabyte of memory, and gigabytes
-    // gigabytes): the wrong format past 4 KiB, before the rest is read.
+    // gigabytes): the wrong format past 4 KiB, before the rest is read. (Nor
+    // is it all sent by then where a socket holds less than a megabyte, as
+    // on macOS: the write fails when the server closes the connection.)
     let mut http = Http::to(server.port);
-    write!(http.0, "{head}{}", "f".repeat(1 << 20)).unwrap();
     let started = Instant::now();
+    let _ = write!(http.0, "{head}{}", "f".repeat(1 << 20));
     let raw = rest_of(&mut http.0);
     assert!(started.elapsed() < second, "took {:?}", started.elapsed());
     assert_eq!(status(&raw), 400, "{raw}");

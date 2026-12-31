@@ -217,7 +217,7 @@ theme_keys! {
     emphasis => ColorValue::Default,          // bold only: ids in prompts, like the list
     accent => ColorValue::Rgb(255, 165, 0),   // prompts, counters
     list_header => ColorValue::Named(4),      // blue
-    done_marker => ColorValue::Named(2),      // green ✔
+    done_marker => ColorValue::Dim,           // a done task's ✔, id, date and dependencies: faint, like its text
     priority_marker => ColorValue::Rgb(255, 165, 0),
     task_id => ColorValue::Default,           // bold only
     search_match => ColorValue::Named(3),     // yellow `rusk search` highlight
@@ -682,7 +682,7 @@ const DEFAULT_CONFIG: &str = "\
 # --- theme ---
 # A color value is an ANSI name, a hex #rrggbb, a variable, or another theme key.
 accent = #ffa500
-priority_marker = accent
+priority_marker = accent     # the `p` of a priority task, and its id
 # error = red
 # success = green
 # warning = yellow
@@ -690,11 +690,11 @@ priority_marker = accent
 # info = cyan
 # emphasis = default
 # list_header = blue
-# done_marker = green
+# done_marker = dim          # a done task's ✔, id, date and dependencies
 # task_id = default
 # search_match = yellow
 # keyword = yellow
-# date_overdue = red
+# date_overdue = red         # overdue dates, and the ids of overdue tasks
 # date_upcoming = cyan
 # date_today = cyan
 # editor_date = green
@@ -705,7 +705,8 @@ priority_marker = accent
 # editor_help = default      # the editor help's title and key names (always bold)
 # editor_selection = default # the editor's selection: reverse video, or a background color
 # task_text = default        # task text in the list, the delete dialog and the reports
-# task_done_text = dim       # text of done tasks: faint, as the web page fades it; default = task_text
+# task_done_text = dim       # text of done tasks: faint, as the web page fades it;
+#                            # `task_done_text = task_text` gives it the color of open ones
 # editor_text = default      # the text in the editor
 
 # --- theme: web page (rusk serve / rusk gen) ---
@@ -942,7 +943,7 @@ mod tests {
         assert_eq!(t.emphasis, ColorValue::Default);
         assert_eq!(t.accent, ColorValue::Rgb(255, 165, 0));
         assert_eq!(t.list_header, ColorValue::Named(4));
-        assert_eq!(t.done_marker, ColorValue::Named(2));
+        assert_eq!(t.done_marker, ColorValue::Dim);
         assert_eq!(t.priority_marker, ColorValue::Rgb(255, 165, 0));
         assert_eq!(t.task_id, ColorValue::Default);
         assert_eq!(t.date_overdue, ColorValue::Named(1));

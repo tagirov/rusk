@@ -13,7 +13,6 @@
 :root {
   --rusk-accent: #ffa500;
   --rusk-list-header: #5c5cff;
-  --rusk-done-marker: #00cd00;
   --rusk-priority-marker: #ffa500;
   --rusk-date-overdue: #ff4444;
   --rusk-date-upcoming: #00cdcd;
@@ -103,13 +102,14 @@ main { max-width: 640px; margin: 0 auto; padding: 4px 8px 0; }
 }
 .status:active, .editbtn:active { background: var(--card); }
 .status:disabled { cursor: default; }
-.st-done { color: var(--rusk-done-marker); }
+.st-done { color: var(--rusk-done-marker, var(--muted)); }
 .st-prio { color: var(--rusk-priority-marker); font-weight: 700; }
 .body { flex: 1; min-width: 0; padding: 11px 0; }
 .text { color: var(--rusk-task-text, inherit); white-space: pre-wrap; overflow-wrap: anywhere; }
 .date { display: inline-block; margin-top: 4px; font-size: 12.5px; color: var(--rusk-date-upcoming); }
 .date.today { color: var(--rusk-date-today); }
 .date.overdue { color: var(--rusk-date-overdue); }
+.task.done .date { color: var(--rusk-done-marker, var(--muted)); }
 .editbtn { font-size: 15px; }
 #empty { text-align: center; color: var(--muted); padding: 56px 16px; }
 #empty p { margin: 4px 0; }
@@ -322,8 +322,8 @@ function cmpDate(a, b) {
 }
 
 function dateClass(t) {
-  // Mirrors the CLI rule: overdue only when not done; done tasks keep the
-  // regular date color.
+  // Mirrors the CLI rule: overdue only when not done; the date of a done
+  // task is gray (.task.done .date).
   if (!t.date || t.done) return "";
   const c = cmpDate(t.date, todayIso());
   return c < 0 ? "overdue" : (c === 0 ? "today" : "");

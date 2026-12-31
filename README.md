@@ -177,6 +177,10 @@ rusk 3                   # task 3 alone; `rusk 1,2` for several
 
 `rusk <ids>` says which ids no task has: `Tasks not found IDs: 9`.
 
+In the list a done task is gray throughout. The id of an overdue task is red,
+the id of a priority task orange; of a task that is both, red, with the `p`
+still in front. The colors are theme keys (see [CONFIG.md](CONFIG.md#theme)).
+
 The compact view trims trailing punctuation and never wraps. A new task that
 takes the id of a deleted one is listed in that place. In a hand-edited file
 with an order of its own it goes at the end.
@@ -224,8 +228,9 @@ done no earlier than the tasks it depends on. `rusk mark` is never blocked by
 it.
 
 A task text that starts with `TEMP`, `INFO`, `FIXME` or `WIP` gets that word
-highlighted in the list. The set is configurable (`keywords` in the config;
-an empty value disables it), and so is the color (the `keyword` theme key).
+highlighted in the list until it is done. The set is configurable (`keywords`
+in the config; an empty value disables it), and so is the color (the `keyword`
+theme key).
 
 ```bash
 rusk add TEMP debug flag until the release

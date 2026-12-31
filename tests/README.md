@@ -36,6 +36,7 @@ tests/
 ├── id_list_tests.rs                # Task id lists on the command line (parse_id_list, split_leading_ids, parse_id_args, parse_edit_args)
 ├── persistence_tests.rs            # Data persistence and save/load tests
 ├── restore_tests.rs                # Backup restore functionality tests
+├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
 ├── review_urgent_tests.rs          # Regression tests for the urgent REVIEW.md fixes (№1, №6, №7, №154, №161)
 ├── review_known_bugs.rs            # REVIEW.md repros by refactor cluster: #[ignore]d while open, regressions once closed (R1–R30)
@@ -119,6 +120,9 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   task id boundaries.
 - **`unchanged_detection_tests.rs`**: detecting that a text or a date has
   not changed, so that no unnecessary file write happens.
+- **`output_tests.rs`**: what the commands print, word for word, and in
+  which colors (forced with `CLICOLOR_FORCE=1`, compared as escape codes):
+  the rows of the list for open, done, overdue and priority tasks.
 - **`mark_success_tests.rs`**: mark command success/failure reporting:
   marking done, unmarking, already-marked tasks, not-found tasks, return
   values.

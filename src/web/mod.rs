@@ -178,6 +178,21 @@ mod tests {
         assert!(!css.contains("--rusk-task-id"), "Default colors are skipped");
     }
 
+    /// A done task is gray on the page too: `dim` is no CSS color, so the
+    /// page falls back to its own gray, unless it defines the variable
+    /// itself (it did: green).
+    #[test]
+    fn a_done_task_is_gray_until_done_marker_has_a_color() {
+        let plain = render_template(Mode::Static, &Theme::default(), &[], "", false).unwrap();
+        assert!(!plain.contains("--rusk-done-marker:"), "the default page sets a color of its own");
+        assert!(plain.contains(".st-done { color: var(--rusk-done-marker, var(--muted)); }"));
+        assert!(plain.contains(".task.done .date { color: var(--rusk-done-marker, var(--muted)); }"));
+
+        let theme = Theme { done_marker: ColorValue::Named(2), ..Theme::default() };
+        let green = render_template(Mode::Static, &theme, &[], "", false).unwrap();
+        assert!(green.contains("--rusk-done-marker: #00cd00;"));
+    }
+
     /// The page's own surfaces follow the `web_*` keys: a set one reaches
     /// the page as a CSS variable the stylesheet falls back from, and the
     /// browser chrome takes the background.

@@ -768,6 +768,11 @@ looking at a snapshot:
   `search::Query::find_all`) is painted wherever its words land: across a
   row break, in both pieces of a cut word, over the one space printed for a
   run of whitespace.
+- A row's colors say what the task still asks for. An open task's id is in
+  `date_overdue` when it is overdue, else in `priority_marker` when it has
+  the priority, else in `task_id`. A done task asks for nothing: marker, id,
+  date and dependencies are in `done_marker`, the text in `task_done_text`,
+  its keyword is not painted and nothing is bold but a search match.
 - `search` folds case per character on both sides (ς and σ, ß and ss),
   matches any run of whitespace with any other, and begins and ends a match
   between grapheme clusters only. Accents are not folded.

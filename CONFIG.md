@@ -167,14 +167,14 @@ elements in the terminal's own foreground color until set; their style
 | `emphasis` | terminal default | IDs and counts inside prompts (always bold, like the ids of the list) |
 | `accent` | `#ffa500` | Confirmation prompts, delete dialogs |
 | `list_header` | `blue` | The `id / date / task` header of `rusk list` |
-| `done_marker` | `green` | The `✔` in the list |
-| `priority_marker` | `#ffa500` | The `p` in the list |
-| `task_id` | terminal default | Task IDs in the list (always bold) |
+| `done_marker` | `dim` | A done task in the list: its `✔`, id, date and dependencies (never bold); the date and the dependencies in a report on one. On the web page the `✔` and the date, in the page's own gray (`web_muted`) by default |
+| `priority_marker` | `#ffa500` | The `p` in the list, and the id of an open priority task that is not overdue (always bold) |
+| `task_id` | terminal default | The other ids of open tasks in the list (always bold) |
 | `search_match` | `yellow` | Matched text in `rusk search` output (always bold) |
-| `keyword` | `yellow` | `TEMP` / `INFO` keyword tokens in task text |
-| `date_overdue` | `red` | Overdue dates on not-done tasks |
+| `keyword` | `yellow` | `TEMP` / `INFO` keyword tokens in the text of open tasks |
+| `date_overdue` | `red` | The dates and, in the list, the ids of open tasks that are overdue |
 | `date_today` | `cyan` | Dates due today (same as upcoming by default) |
-| `date_upcoming` | `cyan` | All other dates |
+| `date_upcoming` | `cyan` | The later dates of open tasks |
 | `editor_date` | `green` | Valid date token on the editor's first line |
 | `editor_footer` | `#808080` | Editor footer and scroll arrows |
 | `editor_dirty` | `#b9b9be` | Editor unsaved-changes dot `●` |
@@ -183,7 +183,7 @@ elements in the terminal's own foreground color until set; their style
 | `editor_help` | terminal default | The editor help's title and key names (always bold) |
 | `editor_selection` | terminal default | The editor's selection: reverse video by default; a set color is its background |
 | `task_text` | terminal default | Task text in the list, the delete dialog and the reports of `add`, `edit` and `mark` (bold where it was); the text of the web page's tasks |
-| `task_done_text` | `dim` | The text of done tasks: faint in the terminal, as the web page fades it; `default` gives it the `task_text` color |
+| `task_done_text` | `dim` | The text of done tasks: faint in the terminal, as the web page fades it; `task_done_text = task_text` gives it the color of the open ones |
 | `editor_text` | terminal default | The text in the editor |
 | `web_bg`, `web_card`, `web_text`, `web_muted`, `web_border` | the page's own | The web page's surfaces: background, cards and inputs, text, secondary text, borders. Unset, the page keeps its own dark and light colors; set, a key colors both schemes. See [Web mapping](#web-mapping) |
 | `web_bg_light`, `web_card_light`, `web_text_light`, `web_muted_light`, `web_border_light` | the page's own | The same for the light scheme alone, over the key without `_light` |

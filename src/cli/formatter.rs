@@ -79,14 +79,14 @@ impl HandlerCLI {
         )
     }
 
-    /// Short list-style date: `D-mon-yy` (e.g. `7-jul-26`). Overdue dates on
-    /// not-done tasks use `date_overdue`, today's use `date_today`, the rest
-    /// (and all done tasks) use `date_upcoming`. Defaults reproduce the old
-    /// red/cyan behavior (`date_today` == `date_upcoming`).
+    /// Short list-style date: `D-mon-yy` (e.g. `7-jul-26`). An overdue date
+    /// is in `date_overdue`, today's in `date_today`, a later one in
+    /// `date_upcoming`; that of a done task is in `done_marker`, whenever it
+    /// was due.
     pub(crate) fn colored_short_date(date: chrono::NaiveDate, done: bool) -> ColoredString {
         let today = chrono::Local::now().date_naive();
         let color = if done {
-            theme().date_upcoming
+            theme().done_marker
         } else if date < today {
             theme().date_overdue
         } else if date == today {
@@ -95,6 +95,26 @@ impl HandlerCLI {
             theme().date_upcoming
         };
         color.paint(&Self::short_date(date))
+    }
+
+    /// The id of a task as the list shows it: an open one bold, red when it
+    /// is overdue and else in the priority's color when it has one (the `p`
+    /// before it still tells the priority of an overdue one); that of a done
+    /// task gray like the rest of its row.
+    fn colored_list_id(task: &Task) -> ColoredString {
+        let theme = theme();
+        let id = task.id.to_string();
+        if task.done {
+            return theme.done_marker.paint(&id);
+        }
+        let color = if task.date.is_some_and(|date| date < chrono::Local::now().date_naive()) {
+            theme.date_overdue
+        } else if task.priority {
+            theme.priority_marker
+        } else {
+            theme.task_id
+        };
+        color.paint(&id).bold()
     }
 
     /// The theme color of a task's text: `task_done_text` for a done task
@@ -403,25 +423,27 @@ impl HandlerCLI {
     /// [`wrap_text_by_words`]: Self::wrap_text_by_words
     #[doc(hidden)]
     pub fn paint_rows(text: &str, width: usize, query: Option<&Query>) -> Vec<String> {
-        Self::paint_rows_in(text, width, query, ColorValue::Default)
+        Self::paint_rows_in(text, width, query, ColorValue::Default, true)
     }
 
     /// [`paint_rows`](Self::paint_rows) with the rest of the text in
-    /// `color` (nothing added for the terminal default) and a keyword at
-    /// the head of the text in the `keyword` color — unless a match reaches
-    /// into it: the match wins where they meet.
+    /// `color` (nothing added for the terminal default) and, with
+    /// `keywords`, a keyword at the head of the text in the `keyword` color
+    /// — unless a match reaches into it: the match wins where they meet.
     pub(crate) fn paint_rows_in(
         text: &str,
         width: usize,
         query: Option<&Query>,
         color: ColorValue,
+        keywords: bool,
     ) -> Vec<String> {
         let rows = Self::wrap_rows(text, width);
         let matches = query.map_or_else(Vec::new, |query| query.find_all(text));
         // In order and disjoint: the keyword is the first word, and it is
         // left out when a match (they are in order, too) begins inside it.
         let mut spans: Vec<(Range<usize>, Highlight)> = Vec::new();
-        if let Some(first) = rows.first().and_then(|row| row.first())
+        if keywords
+            && let Some(first) = rows.first().and_then(|row| row.first())
             && Self::is_keyword(&text[first.clone()])
             && matches.first().is_none_or(|m| m.start >= first.end)
         {
@@ -606,23 +628,22 @@ impl HandlerCLI {
             } else {
                 available_width
             };
-            // The text in its theme color (a done task may have its own),
-            // a keyword at its head in the keyword color; the compact row
-            // gets its `…` after.
+            // The text in its theme color, a keyword at its head in the
+            // keyword color; the compact row gets its `…` after. A done
+            // task's keyword asks for nothing any more: it is painted as the
+            // rest of its text.
             let color = Self::task_text_color(task.done);
             let rows = if compact {
                 let (row, shortened) = Self::compact_row_parts(&shown, wrap_width);
                 let mark = if shortened { color.paint(SHORTENED).to_string() } else { String::new() };
-                vec![format!("{}{mark}", Self::highlight_keywords_in(&row, color))]
+                let row = if task.done {
+                    color.paint(&row).to_string()
+                } else {
+                    Self::highlight_keywords_in(&row, color).into_owned()
+                };
+                vec![format!("{row}{mark}")]
             } else {
-                Self::paint_rows_in(&shown, wrap_width, query, color)
-            };
-
-            // Done tasks get the id in the marker color too, matching the ✔.
-            let id_theme = if task.done {
-                theme().done_marker
-            } else {
-                theme().task_id
+                Self::paint_rows_in(&shown, wrap_width, query, color, !task.done)
             };
 
             // A note that does not fit after the text gets a line of its own.
@@ -637,8 +658,8 @@ impl HandlerCLI {
 
             // Columns are padded by hand: a styled cell carries invisible
             // escape bytes, which `{:>width$}` would count as characters.
-            let id_txt = task.id.to_string();
-            let id_lead = " ".repeat(id_width - id_txt.len());
+            let id = Self::colored_list_id(task);
+            let id_lead = " ".repeat(id_width - id.chars().count());
             let date_txt = date_colored.to_string();
             let date_lead = " ".repeat(date_width.saturating_sub(Self::display_width(&date_txt)));
 
@@ -646,7 +667,7 @@ impl HandlerCLI {
                 "  {} {}{}  {}{}  {}{}\n",
                 status,
                 id_lead,
-                id_theme.paint(&id_txt).bold(),
+                id,
                 date_lead,
                 date_txt,
                 rows[0],
@@ -660,6 +681,7 @@ impl HandlerCLI {
                 && !note_fits
             {
                 for line in Self::wrap_suffix_alone(note, available_width) {
+                    let line = if task.done { theme().done_marker.paint(&line) } else { line.normal() };
                     out.push_str(&format!("{indent}{line}\n"));
                 }
             }
@@ -829,15 +851,15 @@ mod tests {
         let plain = |s: &str| color.paint(s).to_string();
         let keyword = |s: &str| theme().keyword.paint(s).to_string();
         let lit = |s: &str| theme().search_match.paint(s).bold().to_string();
-        assert_eq!(HandlerCLI::paint_rows_in("foo bar", 80, None, color), [plain("foo bar")]);
-        let painted = HandlerCLI::paint_rows_in("foo bar baz", 80, Some(&Query::new("bar")), color);
+        assert_eq!(HandlerCLI::paint_rows_in("foo bar", 80, None, color, true), [plain("foo bar")]);
+        let painted = HandlerCLI::paint_rows_in("foo bar baz", 80, Some(&Query::new("bar")), color, true);
         assert_eq!(painted, [format!("{}{}{}", plain("foo "), lit("bar"), plain(" baz"))]);
         // A leading keyword keeps its own color; a match reaching into it wins.
-        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, None, color);
+        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, None, color, true);
         assert_eq!(painted, [format!("{}{}", keyword("TEMP"), plain(" fix"))]);
-        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, Some(&Query::new("TE")), color);
+        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, Some(&Query::new("TE")), color, true);
         assert_eq!(painted, [format!("{}{}", lit("TE"), plain("MP fix"))]);
-        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, Some(&Query::new("fix")), color);
+        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, Some(&Query::new("fix")), color, true);
         assert_eq!(painted, [format!("{}{}{}", keyword("TEMP"), plain(" "), lit("fix"))]);
         // The terminal default adds nothing around the text.
         assert_eq!(HandlerCLI::paint_rows("TEMP fix", 80, None), [format!("{} fix", keyword("TEMP"))]);

@@ -35,7 +35,8 @@ struct EditorSession<'a> {
 
 impl HandlerCLI {
     /// `(19,22)` suffix for a task with dependencies; appended after the
-    /// task text everywhere the task is shown. Ids are bold, parens are not.
+    /// task text everywhere the task is shown. Ids are bold, parens are not;
+    /// that of a done task is gray like its marker, nothing bold.
     pub(crate) fn after_suffix(task: &Task) -> Option<String> {
         if task.after.is_empty() {
             return None;
@@ -46,7 +47,11 @@ impl HandlerCLI {
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        Some(format!("({})", ids.bold()))
+        Some(if task.done {
+            theme().done_marker.paint(&format!("({ids})")).to_string()
+        } else {
+            format!("({})", ids.bold())
+        })
     }
 
     /// `<what>: <id>:` — the line every report on a task starts with, the

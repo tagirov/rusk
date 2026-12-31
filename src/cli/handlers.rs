@@ -752,6 +752,21 @@ impl HandlerCLI {
         Self::render_task_list(&all, compact, None)
     }
 
+    /// `rusk list` with the tasks in the order its flags gave them (see
+    /// [`crate::plugins::order`]); with `only` they are the picked ones,
+    /// which may be none.
+    pub fn handle_ordered_tasks(tasks: &[&Task], compact: bool, only: bool) -> Result<()> {
+        if only && tasks.is_empty() {
+            return outln!("{}", theme().warning.paint("No matching tasks"));
+        }
+        Self::render_task_list(tasks, compact, None)
+    }
+
+    /// The tasks as JSON lines: `rusk list --json` and `rusk <IDS> --json`.
+    pub fn handle_tasks_as_json(tasks: &[&Task]) -> Result<()> {
+        out!("{}", crate::codec::ndjson::encode(tasks.iter().copied())?)
+    }
+
     /// Case-insensitive phrase search (see [`crate::search`]): prints
     /// matching tasks in the usual list format (always full text, never
     /// compact) with matches highlighted. With `only_ids`, prints bare task
@@ -791,8 +806,7 @@ impl HandlerCLI {
             .collect();
 
         if json {
-            let shown: Vec<Task> = shown.into_iter().cloned().collect();
-            out!("{}", crate::codec::ndjson::encode(&shown)?)?;
+            Self::handle_tasks_as_json(&shown)?;
             if !not_found.is_empty() {
                 crate::errln!("{}", report::line(What::NotFound, &not_found, None));
             }
@@ -825,6 +839,17 @@ impl HandlerCLI {
     /// read: one line per task, see [`completion_line`].
     pub fn handle_list_tasks_for_completion(tasks: &[Task]) -> Result<()> {
         let listing: String = tasks.iter().map(completion_line).collect();
+        out!("{listing}")
+    }
+
+    /// `rusk list --for-completion-flags`: the flags the plugins add to
+    /// `rusk list`, one per line, and `--only` when there is one it can go
+    /// with.
+    pub fn handle_list_flags_for_completion(flags: &crate::plugins::ListFlags) -> Result<()> {
+        let mut listing: String = flags.names().map(|name| format!("--{name}\n")).collect();
+        if !listing.is_empty() {
+            listing.push_str("--only\n-o\n");
+        }
         out!("{listing}")
     }
 

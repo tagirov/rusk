@@ -10,6 +10,7 @@ use rusk::{
     error::AppError,
     is_cli_date_help_value, output, parse_edit_args, parse_id_args, parse_id_list,
     parser::date::is_cli_date_clear_value,
+    plugins::{self, ListFlags},
     validate_cli_date_edit_arg, windows_console,
 };
 #[cfg(feature = "completions")]
@@ -17,15 +18,16 @@ use rusk::{args::CompletionAction, completions::Shell};
 
 /// The command line as clap reads it, painting its help and errors the way
 /// the rest of the output is painted (see `output::Colors`), in the
-/// theme's colors.
-fn cli_command() -> clap::Command {
-    Cli::command()
+/// theme's colors; with the flags the plugins add to `rusk list`.
+fn cli_command() -> (clap::Command, ListFlags) {
+    let cmd = Cli::command()
         .color(output::colors().clap())
-        .styles(config::theme().clap_styles())
+        .styles(config::theme().clap_styles());
+    plugins::extend(cmd)
 }
 
 fn print_subcommand_help(name: &str) -> anyhow::Result<()> {
-    let mut cmd = cli_command();
+    let (mut cmd, _) = cli_command();
     // Built, so the usage line names the subcommand as `rusk add`.
     cmd.build();
     let sub = cmd
@@ -97,6 +99,18 @@ fn after_ids_or_exit(raw: &str, clear_allowed: bool) -> Vec<TaskId> {
             "`--after` expects comma-separated task ids (e.g. 19,22){clear}: {err}"
         ))
     })
+}
+
+/// What `rusk list --only` without a flag that picks tasks is told, with a
+/// flag there is as the example.
+fn only_needs_a_flag(flags: &ListFlags) -> String {
+    let example = flags.names().find(|name| *name == "todo").or_else(|| flags.names().next());
+    match example {
+        Some(name) => format!("`--only` goes with a flag that picks tasks: `rusk list --{name} --only`"),
+        // There may be one all the same: a program on PATH, which is not
+        // searched for this.
+        None => "`--only` goes with a flag that picks tasks; `rusk list --help` shows those there are".to_string(),
+    }
 }
 
 /// The word in place of the COMMAND when it is neither a command nor
@@ -194,9 +208,17 @@ fn run() -> Result<()> {
         );
     }
 
-    let cmd = cli_command();
+    let (cmd, list_flags) = cli_command();
     exit_if_unknown_command(&cmd);
-    let cli = Cli::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit());
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+
+    // What the completion scripts ask at a Tab after `rusk list`: the
+    // database, which may be a remote one, is not opened for it.
+    #[cfg(feature = "keywords")]
+    if let Some(Command::List { for_completion_flags: true, .. }) = &cli.command {
+        return HandlerCLI::handle_list_flags_for_completion(&list_flags);
+    }
 
     // `sync` loads the database itself (and must not create sample tasks),
     // so intercept it before any TaskManager is created.
@@ -426,16 +448,32 @@ fn run() -> Result<()> {
             for_completion_lines,
             compact,
             no_compact,
+            json,
+            #[cfg(feature = "keywords")]
+            only,
+            ..
         }) => {
+            // `matches` has the plugins' flags, which `Cli` cannot know.
+            let given = matches.subcommand_matches("list").map_or_else(Vec::new, |list| list_flags.given(list));
+            #[cfg(not(feature = "keywords"))]
+            let only = false;
+            if only && given.is_empty() {
+                exit_with_error(only_needs_a_flag(&list_flags));
+            }
             let tm = TaskManager::new()?;
             if for_completion_lines {
                 HandlerCLI::handle_list_tasks_for_completion(tm.tasks())?;
             } else if for_completion {
                 HandlerCLI::handle_list_tasks_for_old_completion(tm.tasks())?;
             } else {
+                let picks = plugins::pick(&given, tm.tasks())?;
+                let tasks = plugins::order(tm.tasks(), &picks, only);
+                if json {
+                    return HandlerCLI::handle_tasks_as_json(&tasks);
+                }
                 // clap keeps only the last of `-c` and `--no-compact`.
                 let compact = compact || (!no_compact && config::config().compact);
-                HandlerCLI::handle_list_tasks(tm.tasks(), compact)?;
+                HandlerCLI::handle_ordered_tasks(&tasks, compact, only)?;
             }
         }
         Some(Command::Search { query, id }) => {
@@ -446,6 +484,10 @@ fn run() -> Result<()> {
             let ids = ids_or_exit(parse_id_args(&cli.ids), "`rusk 3`, `rusk 1,2,3`");
             let tm = TaskManager::new()?;
             HandlerCLI::handle_show_tasks(tm.tasks(), &ids, cli.json)?;
+        }
+        None if cli.json => {
+            let tm = TaskManager::new()?;
+            HandlerCLI::handle_tasks_as_json(&tm.tasks().iter().collect::<Vec<_>>())?;
         }
         None => {
             let tm = TaskManager::new()?;

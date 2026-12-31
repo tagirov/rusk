@@ -5223,6 +5223,7 @@ fn r19_help_offers_only_what_this_build_has() {
     let root = help(&[]);
     let all = format!("{root}{}{}", help(&["add"]), help(&["edit"]));
     let del = help(&["rm"]);
+    let list = help(&["list"]);
     for (built, text, words) in [
         (cfg!(feature = "interactive"), &all, &["editor", "TUI", "EDITOR.md"][..]),
         (cfg!(feature = "interactive"), &del, &["confirmed on the terminal"]),
@@ -5237,6 +5238,7 @@ fn r19_help_offers_only_what_this_build_has() {
         (cfg!(feature = "fmt-ndjson"), &root, &[" .ndjson"]),
         (cfg!(feature = "fmt-ics"), &root, &[" .ics"]),
         (cfg!(feature = "completions"), &root, &["rusk completions install"]),
+        (cfg!(feature = "keywords"), &list, &["--todo", "--fixme", "--only"]),
     ] {
         for word in words {
             assert_eq!(text.contains(word), built, "{word:?} in the help of this build:\n{text}");

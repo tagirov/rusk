@@ -111,9 +111,11 @@ fn a_wrong_id_list_is_an_error_before_the_database() {
 }
 
 #[test]
-fn json_needs_ids_and_add_json_takes_nothing_else() {
+fn json_without_ids_is_every_task_and_add_json_takes_nothing_else() {
     let sb = source();
-    assert_eq!(run(&sb, &["--json"]).status.code(), Some(2));
+    let all = run(&sb, &["--json"]);
+    assert!(all.status.success(), "{}", stderr_of(&all));
+    assert_eq!(stdout_of(&all), stdout_of(&run(&sb, &["list", "--json"])));
     for args in [&["add", "--json", "text"][..], &["add", "--json", "-d", "2w"], &["add", "--json", "-a", "1"]] {
         let out = run(&sb, args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

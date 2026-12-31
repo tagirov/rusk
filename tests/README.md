@@ -39,6 +39,7 @@ tests/
 ├── find_tests.rs                   # Search in the interactive editor (Ctrl+F, F3), in a pty
 ├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
+├── plugin_tests.rs                 # The plugins: the flags of `rusk list` for the keywords, --only, --json
 ├── review_urgent_tests.rs          # Regression tests for the urgent REVIEW.md fixes (№1, №6, №7, №154, №161)
 ├── review_known_bugs.rs            # REVIEW.md repros by refactor cluster: #[ignore]d while open, regressions once closed (R1–R30)
 ├── unchanged_detection_tests.rs    # Unchanged task detection tests
@@ -138,6 +139,13 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   (`frames` reads the drawn frames back into rows, colors and the cursor).
   The rules are unit-tested in `src/cli/editor/find.rs` and `view.rs`. Most
   other tests of the editor are in `review_known_bugs.rs` (R24, R30).
+
+### Plugins
+
+- **`plugin_tests.rs`**: `rusk list --todo` and the other flags of the
+  keywords, their order, `--only`, `--json`, names a keyword must not take.
+  What a keyword is and which flag it has is unit-tested in
+  `src/plugins/keywords.rs`, the order of the list in `src/plugins/mod.rs`.
 
 ### Review regressions and the web
 

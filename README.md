@@ -192,6 +192,10 @@ rusk                     # or `rusk list`
 rusk list --compact      # one line per task; `…` marks a task that goes on
 rusk list --no-compact   # full view for one run, even with `compact = true` in the config
 
+rusk list --todo         # the tasks that start with TODO first, then the others
+rusk list --todo -o      # only those (--only)
+rusk list --fixme --todo # FIXME, then TODO, then the others
+
 rusk search omega        # matches highlighted
 rusk s buy milk          # the words are one phrase
 rusk s --id omega        # only the ids, one per line (script-friendly)
@@ -204,6 +208,9 @@ rusk 3                   # task 3 alone; `rusk 1,2` for several
 In the list a done task is gray throughout. The id of an overdue task is red,
 the id of a priority task orange; of a task that is both, red, with the `p`
 still in front. The colors are theme keys (see [CONFIG.md](CONFIG.md#theme)).
+
+Every [keyword](#dependencies-and-keywords) is such a flag, in lower case:
+`TODO` is `--todo`. `rusk list --help` shows those there are.
 
 The compact view trims trailing punctuation and never wraps. A new task that
 takes the id of a deleted one is listed in that place. In a hand-edited file
@@ -270,7 +277,8 @@ A task text that starts with a keyword gets that word highlighted in the
 list: `TEMP`, `INFO`, `FIXME`, `WIP`, `PLAN` or `TODO`, with punctuation after
 it or without (`TODO: buy milk`). The set is configurable (`keywords` in the
 config; an empty value disables it), and so is the color (the `keyword` theme
-key). A done task's keyword is not highlighted.
+key). A done task's keyword is not highlighted. A keyword is also a flag that
+puts its tasks first: [`rusk list --todo`](#listing-and-search).
 
 ```bash
 rusk add TEMP debug flag until the release
@@ -373,6 +381,8 @@ rusk edit 1,2,3     # several tasks in one session
 | `--date` | `-d` | `add`, `edit` |
 | `--after` | `-a` | `add`, `edit` |
 | `--compact` | `-c` | `list` (`--no-compact` has no short form) |
+| `--only` | `-o` | `list`, with the flag of a keyword (`--todo`) |
+| `--json` | — | `list`, `add`, and `rusk [IDS]` |
 | `--priority` | `-p` | `mark` |
 | `--yes` | `-y` | `rm` |
 | `--older`, `--newer` | — | `rm done`, `rm all` |
@@ -596,9 +606,11 @@ export RUSK_NO_COLOR=1
   `rusk rm` without one refuses and asks for `--yes`. The editors (`rusk add`,
   `rusk edit <id>`) need a terminal too.
 - `rusk search --id` prints the matching ids only, one per line, no colors.
-- `rusk <ids> --json` prints the tasks as JSON lines, one task per line, and
-  `rusk add --json` adds such lines from standard input as new tasks. Together
-  they copy tasks into another database:
+- `rusk <ids> --json` prints the tasks as JSON lines, one task per line;
+  `rusk list --json`, or `rusk --json`, prints all of them, and nothing when
+  there are none.
+- `rusk add --json` adds such lines from standard input as new tasks.
+  Together they copy tasks into another database:
 
   ```bash
   rusk 3,5 --json | RUSK_DB=~/work.json rusk add --json

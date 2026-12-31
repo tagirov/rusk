@@ -159,6 +159,18 @@ A task whose text starts with a keyword has that word painted in the
   leaves out `FIXME`. Words of any script do.
 - A done task's keyword is not painted.
 
+Each keyword is a flag of `rusk list` as well, in lower case: `rusk list
+--todo` puts the tasks that start with `TODO` first, `rusk list --todo --only`
+shows no others.
+
+- Keywords that differ only in case (`BUG bug`) share a flag.
+- Punctuation at the end of a keyword is no part of its flag: `TODO:` is
+  `--todo`.
+- A flag starts with a letter or a digit and holds nothing but letters, digits,
+  `-` and `_`. A keyword that does not fit has none (`A/B`, `_LATER`; a
+  combining mark, as in the lower case of `İ`, is no letter), nor has one whose
+  flag `rusk list` has itself (`HELP`, `COMPACT`). It is painted all the same.
+
 The keywords are a built-in plugin, see [PLUGINS.md](PLUGINS.md). A build
 without its feature (`keywords`) warns about a list in the config.
 

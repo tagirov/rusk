@@ -8,7 +8,7 @@
 use crate::model::Task;
 use anyhow::{Context, Result};
 
-pub fn encode(tasks: &[Task]) -> Result<String> {
+pub fn encode<'a>(tasks: impl IntoIterator<Item = &'a Task>) -> Result<String> {
     let mut out = String::new();
     for task in tasks {
         out.push_str(&serde_json::to_string(task).context("Failed to serialize tasks")?);

@@ -46,7 +46,7 @@ src/
 │   ├── csv.rs           # RFC 4180, spreadsheet interop
 │   ├── markdown.rs      # GitHub task list        [feature = "fmt-markdown"]
 │   ├── todotxt.rs       # todo.txt                [feature = "fmt-todotxt"]
-│   ├── ndjson.rs        # one JSON task per line (the db format with fmt-ndjson; rusk <IDS> --json / add --json always)
+│   ├── ndjson.rs        # one JSON task per line (the db format with fmt-ndjson; the --json of list, <IDS> and add always)
 │   └── ics.rs           # iCalendar VTODO         [feature = "fmt-ics"]
 ├── backend/             # Storage backends, chosen by the shape of rusk_db
 │   ├── mod.rs           # Backend enum: resolve/parse, load/save/update, StaleDatabase, backup/restore
@@ -65,7 +65,7 @@ src/
 │   ├── date.rs          # Date parsing: absolute (DD-MM-YYYY), relative (2d, 3w, 1q)
 │   └── ids.rs           # Task id lists (mark/rm/edit, --after): one comma-separated list, glued back across shell-split commas; edit: ids, then text
 ├── plugins/             # What rusk can do beside its own commands (PLUGINS.md)
-│   ├── mod.rs           # The Plugin trait, the plugins of this build, what they paint (head)
+│   ├── mod.rs           # The Plugin trait; what the plugins paint (head), their flags of `rusk list` (ListFlags), the picked tasks first (order)
 │   └── keywords.rs      # The words of `keywords` at the start of a text [feature = "keywords"]
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
@@ -101,6 +101,7 @@ main.rs
   ├── args        (Cli, Command)
   ├── cli         (HandlerCLI)
   ├── config      (load, init, theme)
+  ├── plugins     (extend, ListFlags, order)
   ├── parser      (parse_id_args, parse_edit_args, parse_id_list, is_cli_date_help_value)
   ├── storage     (TaskManager)
   ├── atomic      (rusk gen -o)     [feature = "web"]
@@ -174,7 +175,7 @@ Nearly every module also reads `config::theme()` for output colors.
 | `completions`    | yes     | `completions` module, `Completions` CLI command              |
 | `interactive`    | yes     | `crossterm` dep, editor, dialogs                             |
 | `clipboard`      | yes     | `arboard` dep, the system clipboard in the editor; implies `interactive` |
-| `keywords`       | yes     | `plugins::keywords`: the first word of a task painted when it is one of `keywords` |
+| `keywords`       | yes     | `plugins::keywords`: the words of `keywords` painted at the start of a task, and as flags of `rusk list` |
 | `web`            | yes     | `tiny_http` dep, `web` module, `gen` + `serve` CLI commands  |
 | `sync`           | yes     | `sync` module + CLI command; implies `backend-ssh` + `backend-http` |
 | `fmt-markdown`   | yes     | `.md` database format (GitHub task list)                     |
@@ -198,8 +199,9 @@ Builds without a feature:
   copy in the editor goes to the terminal (OSC 52) and to the editor's own
   clipboard, `Ctrl+V` pastes the editor's own. The terminal's own paste
   brings in the system clipboard as before.
-- Without `keywords`: no word of a task is painted, and a `keywords = …` in
-  the config warns that nothing will look for it. The setting itself, its
+- Without `keywords`: no word of a task is painted, `rusk list` has neither
+  the flags of the keywords nor `--only`, and a `keywords = …` in the config
+  warns that nothing will look for it. The setting itself, its
   parsing and the `keyword` color are the config's in every build.
 - The help names only what the build has (`args::root_after_long_help`, the
   add/edit texts): no editor, SQLite, ssh or sync variables where they are
@@ -364,6 +366,11 @@ User input → clap (args.rs) → main.rs (config::load → init) dispatch
 
 rusk serve: browser ←→ tiny_http (web/server.rs) → auth → api.rs handlers
     → fresh TaskManager per request, one request at a time ←→ database
+
+rusk list --todo --only: main::cli_command → plugins::extend (the flags of
+    the plugins added to clap's `list`) → ListFlags::given (which, in the
+    order of the command line) → plugins::pick (the ids each puts first)
+    → plugins::order → the list, or its JSON lines
 
 rusk <IDS> --json | RUSK_DB=… rusk add --json: the tasks as NDJSON lines
     (codec/ndjson.rs) → TaskManager::add_copies: new ids, dependencies

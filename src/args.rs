@@ -106,7 +106,8 @@ fn root_after_long_help() -> String {
          With task IDS instead of a COMMAND, rusk shows those tasks (`rusk 3`, `rusk 1,2`), and \
          says which ids no task has. With --json it prints them as JSON lines, one task per \
          line, which `rusk add --json` reads: that copies tasks into another database, e.g. \
-         `rusk 3 --json | RUSK_DB=~/work.json rusk add --json`.\n\n",
+         `rusk 3 --json | RUSK_DB=~/work.json rusk add --json`. `rusk --json` prints all of them, \
+         as `rusk list --json` does.\n\n",
     );
     help.push_str(if cfg!(feature = "interactive") {
         "Due dates: `rusk add -d ...` for new tasks, `rusk add` with no text for the TUI, or the \
@@ -294,12 +295,31 @@ const EDIT_TEXT_HELP: &str = if cfg!(feature = "interactive") {
     "New text (the words after the IDS). Words after `--` are text as they are"
 };
 
+const LIST_LONG_ABOUT: &str = if cfg!(feature = "keywords") {
+    "List all tasks with status, ID, date, and text. Running `rusk` without a subcommand does the \
+same. Use -c for a compact single-line view.\n\n\
+A keyword that tasks start with (TODO, FIXME: `keywords` in the config) is a flag as well: it puts \
+those tasks first. Of several flags the first given comes first.\n\n\
+Examples, with the default keywords:\n  \
+rusk list -c\n  \
+rusk list --todo                  # the tasks that start with TODO first, then the others\n  \
+rusk list --todo -o               # only those\n  \
+rusk list --fixme --todo          # FIXME, then TODO, then the others\n  \
+rusk list --json                  # JSON lines, for scripts"
+} else {
+    "List all tasks with status, ID, date, and text. Running `rusk` without a subcommand does the \
+same. Use -c for a compact single-line view.\n\n\
+Examples:\n  \
+rusk list -c\n  \
+rusk list --json                  # JSON lines, for scripts"
+};
+
 #[derive(Parser)]
 #[command(
     version,
     about,
     args_conflicts_with_subcommands = true,
-    override_usage = "rusk [COMMAND]\n       rusk [--json] <IDS>",
+    override_usage = "rusk [COMMAND]\n       rusk [--json] [IDS]",
     after_help = "Without COMMAND, lists all tasks (same as `rusk list`). Use `rusk list -c` for a compact single-line view. With task IDS instead, shows those tasks: `rusk 3`, `rusk 1,2`.\n\nFor details on flags, dates, and environment variables run `rusk --help` or `rusk <COMMAND> --help`.",
     after_long_help = root_after_long_help()
 )]
@@ -311,8 +331,7 @@ pub struct Cli {
     pub ids: Vec<String>,
     #[arg(
         long,
-        requires = "ids",
-        help = "Print the tasks as JSON lines, for `rusk add --json` to read (a copy into another database)"
+        help = "Print the tasks (without IDS all of them) as JSON lines, for `rusk add --json` to read (a copy into another database)"
     )]
     pub json: bool,
     #[command(subcommand)]
@@ -441,8 +460,7 @@ rusk mark 1 -p"
     #[command(
         visible_alias = "l",
         about = "List all tasks (same as running `rusk` without a command)",
-        long_about = "List all tasks with status, ID, date, and text. Running `rusk` without a \
-subcommand does the same. Use -c for a compact single-line view."
+        long_about = LIST_LONG_ABOUT
     )]
     List {
         /// The listing the completion scripts of rusk 0.7.3 and before read
@@ -468,6 +486,28 @@ subcommand does the same. Use -c for a compact single-line view."
             help = "Full view for this run, even with `compact = true` in the config"
         )]
         no_compact: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["compact", "no_compact"],
+            help = "Print the tasks as JSON lines, one task per line, as `rusk <IDS> --json` does"
+        )]
+        json: bool,
+        /// The flags the plugins add are not here: they are known at run
+        /// time only (see `plugins::extend`).
+        #[cfg(feature = "keywords")]
+        #[arg(
+            short = 'o',
+            long,
+            help_heading = crate::plugins::HELP_HEADING,
+            display_order = 1000,
+            help = "Only the tasks these flags pick, without the others"
+        )]
+        only: bool,
+        /// What the completion scripts read: the flags of the plugins, one
+        /// per line.
+        #[cfg(feature = "keywords")]
+        #[arg(long, hide = true)]
+        for_completion_flags: bool,
     },
     #[command(
         visible_alias = "s",

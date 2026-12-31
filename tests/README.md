@@ -323,8 +323,10 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
   kitty, when asked), waits for a marker on the screen, the alternate screen
   or a prompt, and types the keys. The tests are skipped without python3 or
   without a pty to be had. The driver runs without `DISPLAY` and
-  `WAYLAND_DISPLAY`, so the editor never reaches the desktop's clipboard. A
-  draft is put in place as the file the editor writes
+  `WAYLAND_DISPLAY`, so the editor never reaches the desktop's clipboard;
+  on macOS nothing keeps it away, and the tests that copy take turns
+  (`CLIPBOARD` in `find_tests.rs`). A draft is put in place as the file the
+  editor writes
   (`editor-new-task.draft` beside the sandbox database). Pure parts:
   `src/cli/editor/` (`text_ops`, `state`, `input`) and
   `src/cli/handlers.rs`.

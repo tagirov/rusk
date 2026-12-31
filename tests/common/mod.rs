@@ -533,7 +533,8 @@ impl Sandbox {
             };
         }
         // The editor's clipboard would reach the desktop's own: a test that
-        // copies must not overwrite what the developer copied.
+        // copies must not overwrite what the developer copied. (On macOS it
+        // does: there is no variable to take away.)
         python.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
         // The terminal is the driver's, whatever the developer's is (a
         // `TERM=dumb` of Emacs' `M-x compile` keeps the editor from

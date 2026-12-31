@@ -14,6 +14,7 @@ pub mod location;
 pub mod model;
 pub mod output;
 pub mod parser;
+pub mod plugins;
 pub mod printable;
 pub mod revision;
 mod scratch;

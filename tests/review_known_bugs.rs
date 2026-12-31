@@ -7091,6 +7091,7 @@ fn r23_icalendar_keeps_identities_and_reads_what_clients_write() {
 
 /// REVIEW №147: nothing read `keywords` from a config file.
 #[test]
+#[cfg(feature = "keywords")]
 fn r26_keywords_come_from_the_config() {
     let sb = Sandbox::with_db(
         r#"[{"id":1,"text":"HOT deal"},{"id":2,"text":"FIXME later"},{"id":3,"text":"hot or not"}]"#,

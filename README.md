@@ -266,14 +266,15 @@ A dependency is an ordering hint for agents and tooling: the task should be
 done no earlier than the tasks it depends on. `rusk mark` is never blocked by
 it.
 
-A task text that starts with `TEMP`, `INFO`, `FIXME` or `WIP` gets that word
-highlighted in the list until it is done. The set is configurable (`keywords`
-in the config; an empty value disables it), and so is the color (the `keyword`
-theme key).
+A task text that starts with a keyword gets that word highlighted in the
+list: `TEMP`, `INFO`, `FIXME`, `WIP`, `PLAN` or `TODO`, with punctuation after
+it or without (`TODO: buy milk`). The set is configurable (`keywords` in the
+config; an empty value disables it), and so is the color (the `keyword` theme
+key). A done task's keyword is not highlighted.
 
 ```bash
 rusk add TEMP debug flag until the release
-rusk add INFO deploy notes live on the wiki
+rusk add PLAN the trip to the sea
 ```
 
 ### Deleting
@@ -622,6 +623,7 @@ export RUSK_NO_COLOR=1
 | [CONFIG.md](CONFIG.md) | the configuration file: settings, theme, variables |
 | [EDITOR.md](EDITOR.md) | the interactive editor: keys, drafts, the date header |
 | [WEB.md](WEB.md) | the web UI, `rusk serve`, deployment, the API, `rusk sync` |
+| [PLUGINS.md](PLUGINS.md) | the keywords |
 | [STORAGE.md](STORAGE.md) | database location, formats, remote backends, backups, concurrent writers |
 | [completions/README.md](completions/README.md) | shell completion, per shell |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the code is laid out |

@@ -272,7 +272,8 @@ pub struct Config {
     pub web_timeout: u64,
     pub sync_remote: Option<String>,
     pub sync_token: Option<String>,
-    /// Task-text keyword tokens highlighted in the list (`keyword` theme color).
+    /// The words the `keywords` plugin looks for at the start of a task's
+    /// text (see `crate::plugins::keywords`).
     pub keywords: Vec<String>,
     pub theme: Theme,
 }
@@ -292,7 +293,7 @@ impl Default for Config {
             web_timeout: 60,
             sync_remote: None,
             sync_token: None,
-            keywords: ["TEMP", "INFO", "FIXME", "WIP"]
+            keywords: ["TEMP", "INFO", "FIXME", "WIP", "PLAN", "TODO"]
                 .map(String::from)
                 .to_vec(),
             theme: Theme::default(),
@@ -505,8 +506,9 @@ pub fn parse_bytes(bytes: &[u8]) -> LoadOutcome {
     let mut config = Config::default();
     let mut warnings: Vec<(usize, String)> = Vec::new();
     let mut vars: Vec<Var> = Vec::new();
-    // The line that last set `git_backend`.
+    // The lines that last set `git_backend` and a list of `keywords`.
     let mut git_backend_line = None;
+    let mut keywords_line = None;
 
     for (i, raw_line) in bytes.split(|&b| b == b'\n').enumerate() {
         let line_no = i + 1;
@@ -575,12 +577,18 @@ pub fn parse_bytes(bytes: &[u8]) -> LoadOutcome {
             // template can document every setting without changing behavior.
             if !quoted && resolved == "default" {
                 reset_setting(&mut config, key);
+                if key == "keywords" {
+                    keywords_line = None;
+                }
                 continue;
             }
             let mut messages = Vec::new();
             apply_setting(&mut config, key, &resolved, line_no, &mut messages);
             if key == "git_backend" && messages.is_empty() {
                 git_backend_line = Some(line_no);
+            }
+            if key == "keywords" {
+                keywords_line = (!config.keywords.is_empty()).then_some(line_no);
             }
             warnings.extend(messages.into_iter().map(|m| (line_no, m)));
         } else if let Some(var) = vars.iter_mut().find(|v| v.name == key) {
@@ -609,6 +617,14 @@ pub fn parse_bytes(bytes: &[u8]) -> LoadOutcome {
                 "cfg:{line}: git_backend = true needs the 'backend-git' feature, which this \
                  build lacks; saves are not committed"
             ),
+        ));
+    }
+    if cfg!(not(feature = "keywords"))
+        && let Some(line) = keywords_line
+    {
+        warnings.push((
+            line,
+            format!("cfg:{line}: keywords needs the 'keywords' feature, which this build lacks"),
         ));
     }
     for var in &vars {
@@ -659,7 +675,7 @@ const DEFAULT_CONFIG: &str = "\
 # no_color = false           # disable ANSI colors in terminal output
 # compact = false            # compact `rusk list` view by default
 # backup = true              # keep a .backup copy next to the database on every save
-# keywords = TEMP INFO FIXME WIP
+# keywords = TEMP INFO FIXME WIP PLAN TODO
 #                            # keywords highlighted when a task text starts with one
 #                            # (space- or comma-separated, case-sensitive;
 #                            # `keywords =` with no value disables)
@@ -850,6 +866,9 @@ mod tests {
         assert_eq!(parsed.config, Config::default());
         let (empty, other): (Vec<_>, Vec<_>) = parsed.warnings.iter().partition(|w| w.contains("empty value"));
         assert_eq!(empty.len(), 4, "{:?}", parsed.warnings);
+        // A build without keywords says so of the list.
+        let (keywords, other): (Vec<_>, Vec<_>) = other.into_iter().partition(|w| w.contains("'keywords' feature"));
+        assert_eq!(keywords.len(), usize::from(cfg!(not(feature = "keywords"))), "{keywords:?}");
         assert!(matches!(other.as_slice(), [w] if w.contains("unused variable 'my_accent'")), "{other:?}");
     }
 
@@ -919,6 +938,18 @@ mod tests {
         assert!(warnings("git_backend = true\ngit_backend = false\n").is_empty());
         let w = warnings("git_backend = true\ngit_backend = maybe\n");
         assert!(w.len() == 2 && w[0].starts_with("cfg:1: git_backend = true needs"), "{w:?}");
+    }
+
+    /// A list of keywords that nothing will look for is said, of the last
+    /// line that sets one.
+    #[test]
+    #[cfg(not(feature = "keywords"))]
+    fn keywords_without_the_feature_are_said() {
+        let w = warnings("keywords = TODO\nkeywords = BUG HACK\n");
+        assert_eq!(w, ["cfg:2: keywords needs the 'keywords' feature, which this build lacks"]);
+        assert!(warnings("keywords =\n").is_empty());
+        assert!(warnings("keywords = TODO\nkeywords =\n").is_empty());
+        assert!(warnings("keywords = TODO\nkeywords = default\n").is_empty());
     }
 
     /// REVIEW №130: warnings came out of line order.
@@ -1136,7 +1167,7 @@ mod tests {
     fn keywords_default_and_custom_lists() {
         assert_eq!(
             Config::default().keywords,
-            vec!["TEMP", "INFO", "FIXME", "WIP"]
+            vec!["TEMP", "INFO", "FIXME", "WIP", "PLAN", "TODO"]
         );
         // Space- and comma-separated forms are equivalent.
         assert_eq!(cfg("keywords = BUG HACK\n").keywords, vec!["BUG", "HACK"]);

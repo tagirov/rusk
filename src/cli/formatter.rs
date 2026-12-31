@@ -30,8 +30,8 @@ type Row = Vec<Range<usize>>;
 /// What a span of a task's text is painted as, apart from the text color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Highlight {
-    /// A keyword at the head of the text (`keyword`).
-    Keyword,
+    /// The first word, in the color a plugin gives it (a keyword).
+    Head(ColorValue),
     /// What the search found (`search_match`, bold).
     Match,
 }
@@ -415,8 +415,9 @@ impl HandlerCLI {
 
     /// [`paint_rows`](Self::paint_rows) with the rest of the text in
     /// `color` (nothing added for the terminal default) and, with
-    /// `keywords`, a keyword at the head of the text in the `keyword` color
-    /// — unless a match reaches into it: the match wins where they meet.
+    /// `keywords`, the first word in the color a plugin gives it (see
+    /// [`crate::plugins`]) — unless a match reaches into it: the match wins
+    /// where they meet.
     pub(crate) fn paint_rows_in(
         text: &str,
         width: usize,
@@ -430,11 +431,10 @@ impl HandlerCLI {
         // left out when a match (they are in order, too) begins inside it.
         let mut spans: Vec<(Range<usize>, Highlight)> = Vec::new();
         if keywords
-            && let Some(first) = rows.first().and_then(|row| row.first())
-            && Self::is_keyword(&text[first.clone()])
-            && matches.first().is_none_or(|m| m.start >= first.end)
+            && let Some((head, color)) = crate::plugins::head(text)
+            && matches.first().is_none_or(|m| m.start >= head.end)
         {
-            spans.push((first.clone(), Highlight::Keyword));
+            spans.push((head, Highlight::Head(color)));
         }
         spans.extend(matches.into_iter().map(|m| (m, Highlight::Match)));
         rows.iter()
@@ -494,7 +494,7 @@ impl HandlerCLI {
         runs.into_iter()
             .map(|(run, lit)| match lit {
                 Some(Highlight::Match) => theme().search_match.paint(&run).bold().to_string(),
-                Some(Highlight::Keyword) => theme().keyword.paint(&run).to_string(),
+                Some(Highlight::Head(color)) => color.paint(&run).to_string(),
                 None => color.paint(&run).to_string(),
             })
             .collect()
@@ -623,12 +623,11 @@ impl HandlerCLI {
             let rows = if compact {
                 let (row, shortened) = Self::compact_row_parts(&shown, wrap_width);
                 let mark = if shortened { color.paint(SHORTENED).to_string() } else { String::new() };
-                let row = if task.done {
-                    color.paint(&row).to_string()
-                } else {
-                    Self::highlight_keywords_in(&row, color).into_owned()
-                };
-                vec![format!("{row}{mark}")]
+                // Asked of the whole text: the row begins with its first
+                // word, or with as much of a long one as fits.
+                let head = if task.done { None } else { crate::plugins::head(&shown) };
+                let head = head.map(|(at, color)| (0..at.len().min(row.len()), color));
+                vec![format!("{}{mark}", Self::paint_head(&row, head, color))]
             } else {
                 Self::paint_rows_in(&shown, wrap_width, query, color, !task.done)
             };
@@ -677,37 +676,33 @@ impl HandlerCLI {
         out
     }
 
-    /// Colors the leading keyword of a task with the `keyword` theme color.
-    /// Only the first whitespace-delimited word is considered, and only an
-    /// exact match against the config `keywords` list (default
-    /// `TEMP INFO FIXME WIP`) counts — "TEMPO" stays untouched.
+    /// Colors the keyword `line` starts with (see [`crate::plugins`]) with
+    /// the `keyword` theme color.
     #[doc(hidden)]
     pub fn highlight_keywords(line: &str) -> std::borrow::Cow<'_, str> {
-        Self::highlight_keywords_in(line, ColorValue::Default)
+        Self::paint_head(line, crate::plugins::head(line), ColorValue::Default)
     }
 
-    /// [`highlight_keywords`](Self::highlight_keywords) with the rest of
-    /// the line in `color` (nothing added for the terminal default).
-    pub(crate) fn highlight_keywords_in(line: &str, color: ColorValue) -> std::borrow::Cow<'_, str> {
-        let end = line
-            .find(char::is_whitespace)
-            .unwrap_or(line.len());
-        let token = &line[..end];
-        if !Self::is_keyword(token) {
+    /// `line` in `color` (nothing added for the terminal default), but for
+    /// the range `head` gives a color of its own.
+    fn paint_head(
+        line: &str,
+        head: Option<(Range<usize>, ColorValue)>,
+        color: ColorValue,
+    ) -> std::borrow::Cow<'_, str> {
+        let Some((head, head_color)) = head else {
             return if color == ColorValue::Default || line.is_empty() {
                 std::borrow::Cow::Borrowed(line)
             } else {
                 std::borrow::Cow::Owned(color.paint(line).to_string())
             };
-        }
-        let rest = &line[end..];
-        let rest = if rest.is_empty() { String::new() } else { color.paint(rest).to_string() };
-        std::borrow::Cow::Owned(format!("{}{rest}", theme().keyword.paint(token)))
-    }
-
-    /// Whether `token` is one of the config `keywords`.
-    fn is_keyword(token: &str) -> bool {
-        !token.is_empty() && crate::config::config().keywords.iter().any(|keyword| keyword == token)
+        };
+        let pieces = [(&line[..head.start], color), (&line[head.clone()], head_color), (&line[head.end..], color)];
+        pieces
+            .into_iter()
+            .filter(|(piece, _)| !piece.is_empty())
+            .map(|(piece, color)| color.paint(piece).to_string())
+            .collect()
     }
 }
 
@@ -819,6 +814,7 @@ mod tests {
     /// The task text takes its theme color around what is painted on its
     /// own: a search match and a leading keyword.
     #[test]
+    #[cfg(feature = "keywords")]
     fn the_text_color_frames_matches_and_keywords() {
         let _colors = crate::cli::tests::force_colors();
         let color = ColorValue::Rgb(1, 2, 3);
@@ -838,11 +834,15 @@ mod tests {
         // The terminal default adds nothing around the text.
         assert_eq!(HandlerCLI::paint_rows("TEMP fix", 80, None), [format!("{} fix", keyword("TEMP"))]);
         assert_eq!(HandlerCLI::paint_rows("TEMP", 80, None), [keyword("TEMP")]);
+        // Asked not to, it paints none (the text of a done task).
+        let painted = HandlerCLI::paint_rows_in("TEMP fix", 80, None, color, false);
+        assert_eq!(painted, [plain("TEMP fix")]);
         // The compact row goes the same way.
-        assert_eq!(HandlerCLI::highlight_keywords_in("TEMP fix", color), format!("{}{}", keyword("TEMP"), plain(" fix")));
-        assert_eq!(HandlerCLI::highlight_keywords_in("TEMP", color), keyword("TEMP"));
-        assert_eq!(HandlerCLI::highlight_keywords_in("fix", color), plain("fix"));
-        assert_eq!(HandlerCLI::highlight_keywords_in("fix", ColorValue::Default), "fix");
+        let compact = |line| HandlerCLI::paint_head(line, crate::plugins::head(line), color);
+        assert_eq!(compact("TEMP fix"), format!("{}{}", keyword("TEMP"), plain(" fix")));
+        assert_eq!(compact("TEMP"), keyword("TEMP"));
+        assert_eq!(compact("fix"), plain("fix"));
+        assert_eq!(HandlerCLI::highlight_keywords("fix"), "fix");
     }
 
     /// REVIEW section 4: every piece of a row looked through all the
@@ -927,6 +927,7 @@ mod tests {
     /// Review of R19: `FIXME…` is no keyword, so the `…` of a shortened
     /// compact row took the keyword's color away.
     #[test]
+    #[cfg(feature = "keywords")]
     fn a_shortened_compact_row_keeps_its_keyword_color() {
         let _colors = crate::cli::tests::force_colors();
         let tasks = [task(1, "FIXME\ncheck the logs")];
@@ -934,6 +935,40 @@ mod tests {
         let listing = HandlerCLI::format_task_list(&refs, true, None, 80);
         let keyword = theme().keyword.paint("FIXME").to_string();
         assert!(listing.contains(&format!("{keyword}…")), "{listing:?}");
+    }
+
+    /// The compact view painted the keyword of `WIP.`, the full one did not:
+    /// each had a rule of its own for what a keyword is.
+    #[test]
+    #[cfg(feature = "keywords")]
+    fn both_views_paint_the_same_keywords() {
+        let _colors = crate::cli::tests::force_colors();
+        let keyword = |word: &str| theme().keyword.paint(word).to_string();
+        // (the text, its keyword, the width of the terminal)
+        let cases = [
+            ("WIP.", Some("WIP"), 80),
+            ("TODO: buy milk.", Some("TODO"), 80),
+            ("PLAN the trip", Some("PLAN"), 80),
+            ("TEMPO", None, 80),
+            ("buy milk TODO", None, 80),
+            // Cut to the width of the column, the word is still no keyword.
+            ("TEMPORARY", None, 28),
+            ("  INFO indented by hand", Some("INFO"), 80),
+        ];
+        // No other cell of these rows has the color.
+        let yellow = keyword("|").split('|').next().unwrap().to_string();
+        for (text, word, width) in cases {
+            for compact in [false, true] {
+                let mut one = task(1, text);
+                let listing = HandlerCLI::format_task_list(&[&one], compact, None, width);
+                let painted = listing.matches(&yellow).count();
+                assert_eq!(painted, usize::from(word.is_some()), "{text:?}, compact: {compact}\n{listing:?}");
+                assert!(word.is_none_or(|word| listing.contains(&keyword(word))), "{text:?}\n{listing:?}");
+                one.done = true;
+                let listing = HandlerCLI::format_task_list(&[&one], compact, None, width);
+                assert!(!listing.contains(&yellow), "done, {text:?}, compact: {compact}\n{listing:?}");
+            }
+        }
     }
 
     #[test]

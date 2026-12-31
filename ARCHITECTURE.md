@@ -64,6 +64,9 @@ src/
 │   ├── mod.rs           # Re-exports
 │   ├── date.rs          # Date parsing: absolute (DD-MM-YYYY), relative (2d, 3w, 1q)
 │   └── ids.rs           # Task id lists (mark/rm/edit, --after): one comma-separated list, glued back across shell-split commas; edit: ids, then text
+├── plugins/             # What rusk can do beside its own commands (PLUGINS.md)
+│   ├── mod.rs           # The Plugin trait, the plugins of this build, what they paint (head)
+│   └── keywords.rs      # The words of `keywords` at the start of a text [feature = "keywords"]
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
 │   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, restore
@@ -119,6 +122,7 @@ cli/report
   └── cli/formatter                (the text below a report)
 
 cli/formatter
+  ├── plugins     (head: the first word of a text, painted)
   └── crossterm::terminal::size    [feature = "interactive", fallback to 80]
 
 cli/editor
@@ -170,6 +174,7 @@ Nearly every module also reads `config::theme()` for output colors.
 | `completions`    | yes     | `completions` module, `Completions` CLI command              |
 | `interactive`    | yes     | `crossterm` dep, editor, dialogs                             |
 | `clipboard`      | yes     | `arboard` dep, the system clipboard in the editor; implies `interactive` |
+| `keywords`       | yes     | `plugins::keywords`: the first word of a task painted when it is one of `keywords` |
 | `web`            | yes     | `tiny_http` dep, `web` module, `gen` + `serve` CLI commands  |
 | `sync`           | yes     | `sync` module + CLI command; implies `backend-ssh` + `backend-http` |
 | `fmt-markdown`   | yes     | `.md` database format (GitHub task list)                     |
@@ -193,6 +198,9 @@ Builds without a feature:
   copy in the editor goes to the terminal (OSC 52) and to the editor's own
   clipboard, `Ctrl+V` pastes the editor's own. The terminal's own paste
   brings in the system clipboard as before.
+- Without `keywords`: no word of a task is painted, and a `keywords = …` in
+  the config warns that nothing will look for it. The setting itself, its
+  parsing and the `keyword` color are the config's in every build.
 - The help names only what the build has (`args::root_after_long_help`, the
   add/edit texts): no editor, SQLite, ssh or sync variables where they are
   compiled out.
@@ -803,6 +811,10 @@ looking at a snapshot:
 - `search` folds case per character on both sides (ς and σ, ß and ss),
   matches any run of whitespace with any other, and begins and ends a match
   between grapheme clusters only. Accents are not folded.
+- What a keyword is, is one function (`plugins::keywords::find`, on the text
+  as it is shown): the first word of the first line, punctuation after it
+  aside. The formatter asks `plugins::head` for the range to paint and does
+  not know who answers; for a done task it does not ask.
 - The compact row (`compact_row`) is the first row of the first line with
   sentence punctuation cut (not quotes: a closing one belongs to an opening
   one), and ends in `…` when the task goes on.
@@ -864,9 +876,9 @@ looking at a snapshot:
 - The bare `default` resets a setting to its built-in value
   (`reset_setting`), whatever an earlier line set. A variable named
   `default` shadows it like any variable.
-- Warnings carry their line number and are sorted by it. The one about
-  `git_backend = true` in a build without git is made after the last line,
-  of the value the file ends with.
+- Warnings carry their line number and are sorted by it. The ones about
+  `git_backend = true` in a build without git and `keywords` in a build
+  without them are made after the last line, of the value the file ends with.
 
 ### Dates
 

@@ -30,6 +30,7 @@ come in the order of the lines.
   - [Database location (`rusk_db`)](#database-location-rusk_db)
   - [`git_backend`](#git_backend)
   - [`web_timeout`](#web_timeout)
+  - [`keywords`](#keywords)
 - [Theme](#theme)
   - [Web mapping](#web-mapping)
 - [Example](#example)
@@ -98,7 +99,7 @@ not take away a `db_token`). `RUSK_CONFIG=` is the exception, see above.
 | `web_timeout` | u64 | `60` | — | Seconds a connection of `rusk serve` may wait; `0` turns the limits off. See [`web_timeout`](#web_timeout) |
 | `sync_remote` | string | — | `RUSK_SYNC_REMOTE` | Remote for `rusk sync`: `[user@]host:/path/tasks.json` (ssh) or `https://host` (the API of a `rusk serve`), read exactly like a remote `rusk_db` |
 | `sync_token` | string | — | `RUSK_SYNC_TOKEN` | Bearer token for http(s) sync remotes |
-| `keywords` | list | `TEMP INFO FIXME WIP` | — | Keywords highlighted when a task text starts with one. Only the first word is matched; space- or comma-separated; case-sensitive. `keywords =` with no value disables. The color comes from the `keyword` theme key |
+| `keywords` | list | `TEMP INFO FIXME WIP PLAN TODO` | — | Keywords highlighted when a task text starts with one. Space- or comma-separated; case-sensitive. `keywords =` with no value disables. See [`keywords`](#keywords) |
 
 ### Database location (`rusk_db`)
 
@@ -144,6 +145,23 @@ waits longer is closed, with `408` when part of a request had come. At most
 256 connections are open at once. `0` turns all of these limits off. Details
 in [WEB.md](WEB.md#rusk-serve).
 
+### `keywords`
+
+A task whose text starts with a keyword has that word painted in the
+`keyword` color, in the full and in the compact list.
+
+- The keyword is the first word of the first line. Elsewhere in the text it is
+  a word like any other.
+- Case counts: with `TODO` in the list, `todo` and `TODOS` are no keywords.
+- Punctuation after the word does not count and is not painted: `TODO: buy
+  milk` and `WIP.` start with a keyword.
+- The list of the config replaces the built-in one: `keywords = TODO URGENT`
+  leaves out `FIXME`. Words of any script do.
+- A done task's keyword is not painted.
+
+The keywords are a built-in plugin, see [PLUGINS.md](PLUGINS.md). A build
+without its feature (`keywords`) warns about a list in the config.
+
 ## Theme
 
 Each key colors one semantic group of elements. Values are either one of the
@@ -171,7 +189,7 @@ elements in the terminal's own foreground color until set; their style
 | `priority_marker` | `#ffa500` | The `p` in the list, and the id of an open priority task that is not overdue (always bold) |
 | `task_id` | terminal default | The other ids of open tasks in the list (always bold) |
 | `search_match` | `yellow` | Matched text in `rusk search` output and in the editor's search (always bold) |
-| `keyword` | `yellow` | `TEMP` / `INFO` keyword tokens in the text of open tasks |
+| `keyword` | `yellow` | A keyword (`TODO`, `FIXME`) at the start of an open task's text, see [`keywords`](#keywords) |
 | `date_overdue` | `red` | The dates and, in the list, the ids of open tasks that are overdue |
 | `date_today` | `cyan` | Dates due today (same as upcoming by default) |
 | `date_upcoming` | `cyan` | The later dates of open tasks |

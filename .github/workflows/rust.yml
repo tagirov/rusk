@@ -42,6 +42,7 @@ jobs:
         cargo check --no-default-features
         cargo check --no-default-features --features completions
         cargo check --no-default-features --features interactive
+        cargo check --no-default-features --features keywords
         cargo check --features backend-sqlite
     - name: Check the build for Android
       run: |

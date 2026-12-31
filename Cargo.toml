@@ -24,6 +24,7 @@ default = [
     "completions",
     "interactive",
     "clipboard",
+    "keywords",
     "web",
     "sync",
     "fmt-markdown",
@@ -39,6 +40,9 @@ interactive = ["dep:crossterm"]
 # The system clipboard in the editor. Without it a copy still goes to the
 # terminal (OSC 52), and a paste of the terminal's own still comes in.
 clipboard = ["interactive", "dep:arboard"]
+# Plugins (see PLUGINS.md). Built in: the words a task may start with
+# (TODO, FIXME), painted in the list.
+keywords = []
 web = ["dep:tiny_http"]
 # `rusk sync` shares the ssh/http transports with the remote database backends.
 sync = ["backend-ssh", "backend-http"]

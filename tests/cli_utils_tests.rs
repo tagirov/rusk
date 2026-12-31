@@ -616,6 +616,7 @@ fn test_highlight_no_match_returns_line_unchanged() {
 }
 
 #[test]
+#[cfg(feature = "keywords")]
 fn test_highlight_keywords_colors_the_leading_word_only() {
     let _guard = COLOR_OVERRIDE_MUTEX.lock().unwrap();
     colored::control::set_override(true);
@@ -627,7 +628,7 @@ fn test_highlight_keywords_colors_the_leading_word_only() {
     assert_eq!(HandlerCLI::strip_ansi_codes(&out), "TEMP buy milk INFO note");
 
     // All default keywords are recognized at the head of the text.
-    for kw in ["TEMP", "INFO", "FIXME", "WIP"] {
+    for kw in ["TEMP", "INFO", "FIXME", "WIP", "PLAN", "TODO"] {
         let text = format!("{kw} something");
         colored::control::set_override(true);
         let out = HandlerCLI::highlight_keywords(&text);

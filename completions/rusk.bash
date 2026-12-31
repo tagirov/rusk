@@ -48,9 +48,11 @@ _rusk_quote_text() {
         return
     fi
 
-    # Replace each ' with '\'' (close quote, escaped quote, reopen quote)
-    local escaped="${text//\'/\'\\\'\'}"
-    echo "'$escaped'"
+    # Replace each ' with '\'' (close quote, escaped quote, reopen quote).
+    # From variables: what a backslash means inside `${//}` differs between
+    # versions, and bash 3.2 (the one macOS has) would keep them all.
+    local quote="'" escaped_quote="'\\''"
+    echo "'${text//$quote/$escaped_quote}'"
 }
 
 # The text of task $1 from `rusk list --for-completion-lines`, quoted for the command

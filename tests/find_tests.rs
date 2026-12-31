@@ -15,6 +15,10 @@ const ESC: &[u8] = b"\x1b";
 const UP: &[u8] = b"\x1b[A";
 const F3: &[u8] = b"\x1bOR";
 
+/// For the tests that copy and paste. On macOS there is one clipboard for
+/// all of them, and nothing in the environment takes it away.
+static CLIPBOARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn text_of(sb: &Sandbox, id: u64) -> String {
     let db: serde_json::Value = serde_json::from_str(&sb.read_db()).expect("the database");
     let task = db.as_array().unwrap().iter().find(|t| t["id"] == id).expect("the task");
@@ -325,6 +329,7 @@ fn a_paste_and_a_click_reach_the_find_line_first() {
 /// Here and not in a unit test, which would paste the developer's clipboard.
 #[test]
 fn ctrl_v_and_the_middle_button_paste_into_the_query() {
+    let _alone = CLIPBOARD.lock();
     let sb = with_text("buy oat milk");
     let before = sb.read_db();
     // Copied in the text; the `x` replaces the query that is offered.
@@ -369,6 +374,7 @@ fn shift_goes_back_where_the_terminal_reports_it() {
 
 #[test]
 fn ctrl_c_closes_the_line_and_then_copies_the_match() {
+    let _alone = CLIPBOARD.lock();
     let sb = with_text("buy milk");
     let keys: &[&[u8]] = &[CTRL_F, b"milk", CTRL_C, CTRL_C, b"\x1b[H", b"\x16", CTRL_S];
     let Some(run) = in_editor(&sb, &["edit", "1"], keys, false) else {

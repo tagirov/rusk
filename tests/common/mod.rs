@@ -276,6 +276,10 @@ impl Sandbox {
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
+            // Turned on, they are the theme's own; of a terminal that does
+            // not say it has them (CI has none at all) they are the nearest
+            // of the sixteen.
+            .env("COLORTERM", "truecolor")
             .env_remove("RUSK_SYNC_REMOTE")
             .env_remove("RUSK_SYNC_TOKEN")
             .env_remove("RUSK_DB_TOKEN")

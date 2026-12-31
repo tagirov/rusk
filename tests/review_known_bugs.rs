@@ -3104,6 +3104,30 @@ fn a_restore_does_not_wait_for_its_own_lock() {
     assert!(!stderr_of(&out).contains("has been holding"), "{}", stderr_of(&out));
 }
 
+/// The window closed, the connection dropped: an editor without a terminal
+/// ran on for ever, a processor to itself, and what had been typed last was
+/// in no draft. With the help up it waits for a key in a loop of its own.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
+    use common::PtyStep::{HangUp, Keys, Signal};
+    for (what, keys) in [("the text", &b""[..]), ("the help", b"\x07"), ("the find line", b"\x06")] {
+        for (how, last, code) in [
+            ("the terminal is gone", HangUp(300), 128 + 1),
+            ("SIGTERM", Signal(300, "SIGTERM"), 128 + 15),
+        ] {
+            let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+            let steps = [Keys(150, b"typed at "), Keys(150, keys), last];
+            let Some(run) = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false) else {
+                return;
+            };
+            assert_eq!(run.code, Some(code), "{how}, in {what}");
+            let draft = fs::read_to_string(sb.db_dir().join("editor-task-1.draft")).unwrap();
+            assert!(draft.contains("typed at one"), "{how}, in {what}: {draft}");
+        }
+    }
+}
+
 /// A save that gets stuck for longer than the others wait for it (ten
 /// seconds) used to overwrite what they had saved meanwhile, and both sides
 /// said "Added task". The process is stopped in the middle of its save,

@@ -361,14 +361,18 @@ impl Sandbox {
 }
 
 /// One step of a pty run (see [`Sandbox::in_pty_steps`]): after a pause in
-/// milliseconds, keys typed, the terminal resized to rows × columns, or
-/// `rusk <args>` run to its end by a second process with the same database.
+/// milliseconds, keys typed, the terminal resized to rows × columns,
+/// `rusk <args>` run to its end by a second process with the same database,
+/// a signal sent (`"SIGTERM"`), or the terminal gone, as when its window is
+/// closed (the last step).
 #[cfg(unix)]
 #[allow(dead_code)]
 pub enum PtyStep<'a> {
     Keys(u64, &'a [u8]),
     Resize(u64, u16, u16),
     Run(u64, &'a [&'a str]),
+    Signal(u64, &'a str),
+    HangUp(u64),
 }
 
 /// What `rusk` did in a pseudo-terminal (see [`Sandbox::in_pty`]).
@@ -508,6 +512,8 @@ impl Sandbox {
                         argv.extend(args.iter().map(|arg| arg.to_string()));
                         serde_json::json!([ms, "", argv])
                     }
+                    PtyStep::Signal(ms, name) => serde_json::json!([ms, "", name]),
+                    PtyStep::HangUp(ms) => serde_json::json!([ms, "", "hang up"]),
                 })
                 .collect::<Vec<_>>(),
             "wait_for": hex(wait_for),

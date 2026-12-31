@@ -91,6 +91,8 @@ impl TerminalGuard {
     /// Leave the alternate screen and restore normal terminal state. The
     /// guard has nothing left to do afterwards.
     pub(super) fn finish(&mut self, stdout: &mut io::Stdout) {
+        #[cfg(unix)]
+        self.signals.give_stdin_back();
         restore(stdout);
         #[cfg(unix)]
         self.signals.undo();
@@ -171,24 +173,69 @@ pub(super) fn exit_after_signal(signum: i32, note: Option<&str>) -> ! {
 
 /// SIGTERM, SIGHUP and SIGQUIT, caught only while the editor is running.
 ///
-/// The handler does one relaxed store and nothing else — everything that
-/// matters (putting the terminal back, writing the draft) needs allocation
-/// and locks, which no signal handler may take. The editor's loop wakes up
-/// at least twice a second, so it notices within half a second.
+/// The handler says which one it was and puts a pipe with nothing in it in
+/// the place of stdin. Everything that matters (putting the terminal back,
+/// writing the draft) needs allocation and locks, which no signal handler may
+/// take: that is for the editor's loop, which wakes up at least twice a
+/// second.
+///
+/// The pipe is there so that it does wake up. A read of a terminal that is
+/// gone (its window closed, the connection dropped) gives no bytes, each time
+/// and at once, and crossterm reads on until it has an event or is told that
+/// there is nothing to read for now. The editor ran on without a terminal, a
+/// processor to itself, deaf to a SIGTERM too, and what had been typed last
+/// was in no draft.
 #[cfg(unix)]
 mod signals {
+    use std::io::{PipeReader, PipeWriter};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static CAUGHT: AtomicI32 = AtomicI32::new(0);
+    /// The descriptor of [`Stdin::silence`]; -1 when there is none.
+    static SILENCE: AtomicI32 = AtomicI32::new(-1);
 
     const WATCHED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
     extern "C" fn catch(signum: libc::c_int) {
         CAUGHT.store(signum, Ordering::Relaxed);
+        let silence = SILENCE.load(Ordering::Relaxed);
+        if silence >= 0 {
+            // SAFETY: a signal handler may call `dup2`, and the pipe is open
+            // for as long as `SILENCE` names it.
+            unsafe { libc::dup2(silence, libc::STDIN_FILENO) };
+        }
+    }
+
+    /// Stdin as the editor found it, and what a signal puts in its place.
+    struct Stdin {
+        own: OwnedFd,
+        /// A pipe nobody writes to, read without waiting.
+        silence: PipeReader,
+        /// Closed, it would be the end of the pipe that is read.
+        _open: PipeWriter,
+    }
+
+    impl Stdin {
+        fn new() -> std::io::Result<Self> {
+            use std::os::fd::AsFd;
+            let own = std::io::stdin().as_fd().try_clone_to_owned()?;
+            let (silence, _open) = std::io::pipe()?;
+            // SAFETY: a flag of a descriptor that lives here.
+            if unsafe { libc::fcntl(silence.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(Self { own, silence, _open })
+        }
     }
 
     /// What was in place before the editor took over.
-    pub(super) struct Restore([libc::sighandler_t; WATCHED.len()]);
+    pub(super) struct Restore {
+        handlers: [libc::sighandler_t; WATCHED.len()],
+        /// `None` when there are no descriptors to be had. The signals are
+        /// heard then for as long as there is a terminal.
+        stdin: Option<Stdin>,
+    }
 
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -197,24 +244,40 @@ mod signals {
     }
 
     impl Restore {
+        /// Stdin is the terminal again, for whoever has to put that one
+        /// back in order.
+        pub(super) fn give_stdin_back(&self) {
+            if let Some(stdin) = &self.stdin {
+                // SAFETY: both descriptors are open.
+                unsafe { libc::dup2(stdin.own.as_raw_fd(), libc::STDIN_FILENO) };
+            }
+        }
+
         pub(super) fn undo(&mut self) {
-            for (signum, previous) in WATCHED.iter().zip(self.0) {
+            for (signum, previous) in WATCHED.iter().zip(self.handlers) {
                 // SAFETY: putting back exactly what `signal` handed out.
                 unsafe { libc::signal(*signum, previous) };
             }
+            // Again: a second signal may have taken it since, and now there
+            // is no handler left to do that.
+            self.give_stdin_back();
+            SILENCE.store(-1, Ordering::Relaxed);
+            self.stdin = None;
             CAUGHT.store(0, Ordering::Relaxed);
         }
     }
 
     pub(super) fn watch() -> Restore {
         CAUGHT.store(0, Ordering::Relaxed);
+        let stdin = Stdin::new().ok();
+        SILENCE.store(stdin.as_ref().map_or(-1, |stdin| stdin.silence.as_raw_fd()), Ordering::Relaxed);
         let handler = catch as extern "C" fn(libc::c_int) as libc::sighandler_t;
         let mut previous = [libc::SIG_DFL; WATCHED.len()];
         for (slot, signum) in previous.iter_mut().zip(WATCHED) {
-            // SAFETY: the handler only stores into a static atomic.
+            // SAFETY: the handler does only what a signal handler may.
             *slot = unsafe { libc::signal(signum, handler) };
         }
-        Restore(previous)
+        Restore { handlers: previous, stdin }
     }
 
     pub(super) fn taken() -> Option<i32> {

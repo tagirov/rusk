@@ -1,13 +1,16 @@
 # Drives one program in a pseudo-terminal for the tests (see
 # `Sandbox::in_pty` in mod.rs). Bytes travel as hex both ways.
-import json, os, pty, select, struct, subprocess, sys, time, fcntl, termios
+import json, os, pty, select, signal, struct, subprocess, sys, time, fcntl, termios
 
 # argv[1]: {"argv": [...], "steps": [[pause_ms, hex bytes], ...],
 #          "wait_for": hex marker, "kitty": bool, "timeout_ms": int}
 # A step [pause_ms, hex bytes, rows, cols] also resizes the terminal after
 # typing its bytes (the program gets SIGWINCH). A step
 # [pause_ms, hex bytes, [program, arg, ...]] runs another program to its end,
-# away from the terminal, while the first one waits for the next step.
+# away from the terminal, while the first one waits for the next step. A step
+# [pause_ms, hex bytes, "SIGTERM"] sends the program that signal, and the step
+# [pause_ms, hex bytes, "hang up"] closes the terminal, as somebody closes its
+# window; that one is the last.
 spec = json.loads(sys.argv[1])
 argv = spec["argv"]
 steps = [(s[0] / 1000.0, bytes.fromhex(s[1]), s[2:]) for s in spec.get("steps", [])]
@@ -40,6 +43,13 @@ def reply(data):
 
 
 while time.time() < deadline:
+    if fd is None:
+        done, st = os.waitpid(pid, os.WNOHANG)
+        if done:
+            status = st
+            break
+        time.sleep(0.02)
+        continue
     # Answer the terminal queries the way a terminal would: primary device
     # attributes, and the kitty keyboard flags when asked to act as kitty.
     while True:
@@ -59,6 +69,12 @@ while time.time() < deadline:
         reply(data)
         if len(more) == 2:
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", more[0], more[1], 0, 0))
+        elif more == ["hang up"]:
+            os.close(fd)
+            fd = None
+            continue
+        elif more and isinstance(more[0], str):
+            os.kill(pid, getattr(signal, more[0]))
         elif more:
             subprocess.run(more[0], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=10)
         next_at = time.time() + steps[0][0] if steps else None

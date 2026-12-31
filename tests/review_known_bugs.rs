@@ -6422,7 +6422,7 @@ fn r21_a_first_sync_the_wrong_way_says_what_happens() {
 /// Review of R21: a lossy remote synced by an older rusk, whose state has
 /// one hash for both sides, bounced back once after the upgrade.
 #[test]
-#[cfg(all(unix, feature = "sync"))]
+#[cfg(all(unix, feature = "sync", feature = "fmt-markdown"))]
 fn r21_an_older_state_with_a_lossy_remote_does_not_bounce() {
     let sb = Sandbox::with_db(
         r#"[{"id":1,"text":"first\n- [ ] nested item"},{"id":3,"text":"! bang"}]"#,

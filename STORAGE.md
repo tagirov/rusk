@@ -367,11 +367,12 @@ copy.
   The stuck one notices when it moves again and applies its change to what
   has been saved in the meantime.
 - Saves take turns without the lock as well, where the filesystem has none
-  or keeps it to one machine (network disks): the temp file of a save,
-  `tasks.json.<hex>.tmp`, tells the others that somebody is at it. Between
-  machines that is as good as the disk is at showing one of them what the
-  other has just written. Where there is a choice, one `rusk serve` with
-  the others [connected to it](#remote-and-git-backed-databases) is the
+  or keeps it to one machine (network disks), and on Android when rusk was
+  built with a Rust older than 1.98, which locks no files there: the temp
+  file of a save, `tasks.json.<hex>.tmp`, tells the others that somebody is
+  at it. Between machines that is as good as the disk is at showing one of
+  them what the other has just written. Where there is a choice, one
+  `rusk serve` with the others [connected to it](#remote-and-git-backed-databases) is the
   safer way to share a database.
 - A save waits for little more than a minute at the most. If the database
   is never free for that long, the command says that nothing was saved. A

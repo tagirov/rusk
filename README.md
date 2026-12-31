@@ -102,6 +102,29 @@ nix run github:tagirov/rusk             # try it without installing
 nix profile install github:tagirov/rusk # bash, zsh and fish completions come with it
 ```
 
+### Termux (Android)
+
+There is no ready-made build for Android. Build it with the Rust of
+[Termux](https://termux.dev), which brings its own linker:
+
+```bash
+pkg install rust
+cargo install --git https://github.com/tagirov/rusk
+echo 'export PATH="$HOME/.cargo/bin:$PATH"' >> ~/.bashrc
+```
+
+- `pkg install openssh` for a database or `rusk sync` over ssh,
+  `pkg install git` for `git_backend`. `curl`, which https needs, comes with
+  Termux.
+- What you copy in the [editor](#interactive-editor) goes to Android's
+  clipboard through the terminal. `Ctrl+V` pastes what was copied in the
+  editor; for Android's clipboard use the terminal's own paste.
+- The row above the touch keyboard has `ESC`, `CTRL` and the arrows. Volume
+  Down is `Ctrl` too (with `S` it saves), Volume Up with `E` is `Esc`, with a
+  digit the function key: `F1` is the editor's help, `F3` its search.
+- Every change to rusk is checked to compile for 64-bit ARM
+  (`aarch64-linux-android`). It has not been tried on a device yet.
+
 ### From source
 
 ```bash
@@ -535,9 +558,15 @@ rusk completions show zsh         # print the script for a manual install
 
 Tab completes the commands and their aliases, the flags (`--date`,
 `--after`, `--older`, …) and, after `rusk edit <id>`, the task's own text,
-quoted so that running the line stores exactly that text. Manual installation
-per shell, what exactly is completed and the Windows notes are in
-[completions/README.md](completions/README.md).
+quoted so that running the line stores exactly that text.
+
+In Termux `rusk completions install` works as on Linux, with the files below
+`$HOME`. For bash, put the `source` line it prints into `~/.bashrc`; for zsh,
+put both lines it prints into `~/.zshrc`, because Termux's own zsh files do
+not run `compinit`.
+
+Manual installation per shell, what exactly is completed and the notes on
+Windows and Termux are in [completions/README.md](completions/README.md).
 
 ### Colors
 

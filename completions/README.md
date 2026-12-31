@@ -5,6 +5,7 @@
 - [Quick install](#quick-install-recommended)
 - [What is completed](#what-is-completed)
 - [Windows](#windows)
+- [Termux (Android)](#termux-android)
 - [Manual installation](#manual-installation)
   - [Bash](#bash)
   - [Zsh](#zsh)
@@ -61,6 +62,22 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
   without text) or in `rusk edit <id> -d <date>`. Interactive editing
   requires Windows 10+ and may have limited functionality. Tab completion
   is not supported. Colors work on Windows 10+ (build 1511 and later).
+
+## Termux (Android)
+
+`rusk completions install <shell>` works with the files below `$HOME`, as on
+Linux. bash, zsh, fish, nu (`pkg install nushell`) and PowerShell
+(`pkg install powershell`, 64-bit devices only) are packages of Termux.
+
+- **Bash**: put the `source` line into `~/.bashrc`. Termux reads it in login
+  shells as well.
+- **Zsh**: Termux's own zsh files do not run `compinit`, so `~/.zshrc` needs
+  both lines that the command prints.
+- The system-wide installation below (`sudo`, `/etc`) is not for Termux,
+  which keeps its files below `$PREFIX`.
+
+This is how Termux's packages are set up; the scripts themselves have not
+been tried on a device yet.
 
 ## Manual installation
 

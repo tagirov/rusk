@@ -160,3 +160,267 @@ fn the_theme_keys_reach_the_row() {
     assert!(row_of(&out, "1").contains(&sgr("1;35", "1")), "{out:?}");
     assert!(row_of(&out, "2").contains(&sgr("1;36", "2")), "{out:?}");
 }
+
+// ---------------------------------------------------------------------------
+// The reports
+// ---------------------------------------------------------------------------
+
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+
+fn bold(text: &str) -> String {
+    sgr("1", text)
+}
+
+/// The id is the one thing in bold; the text below is painted as in the
+/// list, a done task's as a done one.
+#[test]
+fn add_reports_the_id_the_date_and_the_text() {
+    let sb = Sandbox::new();
+    let added = |id: &str| format!("{} {}", sgr(GREEN, "Added:"), bold(id));
+    assert_eq!(colored_out(&sb, &["add", "buy milk"]), format!("{}\n    buy milk\n", added("1")));
+    assert_eq!(
+        colored_out(&sb, &["add", "TEMP call", "-d", "1-1-2099", "-a", "1"]),
+        format!("{} ({})\n    {} call ({})\n", added("2"), sgr(CYAN, "1-jan-99"), sgr(YELLOW, "TEMP"), bold("1"))
+    );
+    assert_eq!(
+        colored_out(&sb, &["add", "late", "-d", "1-1-2020"]),
+        format!("{} ({})\n    late\n", added("3"), sgr(RED, "1-jan-20"))
+    );
+    // Without colors, the same words.
+    let out = sb.cmd().args(["add", "x", "-d", "1-1-2099", "-a", "2,1"]).output().unwrap();
+    assert_eq!(stdout_of(&out), "Added: 4 (1-jan-99)\n    x (2,1)\n");
+}
+
+/// Turned off either way, neither the line nor the text below it is painted.
+#[test]
+fn without_colors_a_report_has_no_escape_codes() {
+    for (name, value) in [("NO_COLOR", "1"), ("CLICOLOR_FORCE", "0")] {
+        let sb = Sandbox::with_db(COLORS_DB);
+        let mark = sb.cmd().env_remove("RUSK_NO_COLOR").env(name, value).args(["mark", "6,1,9"]).output().unwrap();
+        assert_eq!(
+            stdout_of(&mark),
+            "Marked undone: 6\n    TEMP call mom (4,5)\nMarked done: 1\n    late\nNot found: 9\n",
+            "{name}"
+        );
+    }
+}
+
+/// Copies are reported one by one like `rusk add`'s; one that is done is
+/// gray below its line, and a dependency that stayed behind is named.
+#[test]
+fn a_done_copy_is_reported_in_gray() {
+    use std::io::Write;
+    let sb = Sandbox::new();
+    let mut child = colored(&sb, &["add", "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let copies = r#"{"id":7,"text":"open"}
+{"id":8,"text":"TEMP over","date":"2020-01-01","done":true,"after":[7,9,10]}
+"#;
+    child.stdin.take().unwrap().write_all(copies.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let added = |id: &str| format!("{} {}", sgr(GREEN, "Added:"), bold(id));
+    let lost = format!(
+        "{}{}{}{}, {}{}",
+        dim("Task "),
+        bold("2"),
+        dim(" no longer depends on "),
+        bold("9"),
+        bold("10"),
+        dim(": not among the copied tasks")
+    );
+    assert_eq!(
+        stdout_of(&out),
+        format!("{}\n    open\n{} ({})\n    {} {}\n{lost}\n", added("1"), added("2"), dim("1-jan-20"), dim("TEMP over"), dim("(1)"))
+    );
+}
+
+#[test]
+fn mark_reports_a_line_and_the_text_for_every_task() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"one"},{"id":2,"text":"two","done":true}]"#);
+    assert_eq!(
+        colored_out(&sb, &["mark", "2,9,1,10"]),
+        format!(
+            "{} {}\n    two\n{} {}\n    {}\n{} {}, {}\n",
+            sgr(GREEN, "Marked undone:"),
+            bold("2"),
+            sgr(GREEN, "Marked done:"),
+            bold("1"),
+            dim("one"),
+            sgr(YELLOW, "Not found:"),
+            bold("9"),
+            bold("10")
+        )
+    );
+    let out = sb.cmd().args(["mark", "-p", "1,2"]).output().unwrap();
+    assert_eq!(stdout_of(&out), "Priority set: 1\n    one\nPriority set: 2\n    two\n");
+    let out = sb.cmd().args(["mark", "-p", "2"]).output().unwrap();
+    assert_eq!(stdout_of(&out), "Priority removed: 2\n    two\n");
+}
+
+#[test]
+fn rm_reports_how_many_then_who_lost_a_dependency_then_what_was_not_there() {
+    let sb = Sandbox::with_db(
+        r#"[{"id":1,"text":"a"},{"id":2,"text":"b"},{"id":3,"text":"c","after":[1,2]},{"id":4,"text":"d","done":true}]"#,
+    );
+    assert_eq!(
+        colored_out(&sb, &["rm", "9,1,2,10", "-y"]),
+        format!(
+            "{}{}{}\n{}{}{}{}, {}\n{} {}, {}\n",
+            sgr(ORANGE, "Removed "),
+            bold("2"),
+            sgr(ORANGE, " task(s)"),
+            dim("Task "),
+            bold("3"),
+            dim(" no longer depends on "),
+            bold("1"),
+            bold("2"),
+            sgr(YELLOW, "Not found:"),
+            bold("9"),
+            bold("10")
+        )
+    );
+    let out = sb.cmd().args(["rm", "done", "--older", "7d", "-y"]).output().unwrap();
+    let kept = "Kept 1 done task(s) with no day on record (done before rusk recorded it, or ticked off in a file by \
+                hand); `rusk rm done` without --older/--newer removes them too\n";
+    assert_eq!(stdout_of(&out), format!("No done tasks older than 7d to remove\n{kept}"));
+    let out = sb.cmd().args(["rm", "done", "-y"]).output().unwrap();
+    assert_eq!(stdout_of(&out), "Removed 1 done task(s)\n");
+}
+
+/// The ids no task has are the same line everywhere, on standard error when
+/// standard output is the data.
+#[test]
+fn the_ids_no_task_has_are_named_one_way() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"a"}]"#);
+    let said = format!("{} {}, {}\n", sgr(YELLOW, "Not found:"), bold("9"), bold("10"));
+    for args in [&["9,10"][..], &["mark", "9,10"], &["rm", "9,10"], &["edit", "9,10", "x"]] {
+        assert_eq!(colored_out(&sb, args), said, "{args:?}");
+    }
+    let out = colored(&sb, &["9,1,10", "--json"]).output().unwrap();
+    assert_eq!(stderr_of(&out), said);
+    assert!(stdout_of(&out).starts_with(r#"{"id":1,"#), "{}", stdout_of(&out));
+}
+
+// ---------------------------------------------------------------------------
+// The questions, in a pseudo-terminal
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "interactive"))]
+const THREE_DB: &str = r#"[{"id":1,"text":"alpha"},{"id":2,"text":"beta"},{"id":3,"text":"gamma","after":[2]}]"#;
+
+/// The screen of `rusk <args>` in a pty, the keys typed one per question,
+/// with the exit code; `None` without a pty.
+#[cfg(all(unix, feature = "interactive"))]
+fn answered(sb: &Sandbox, args: &[&str], keys: &[&[u8]]) -> Option<(String, i32)> {
+    let steps: Vec<(u64, &[u8])> = keys.iter().map(|key| (400, *key)).collect();
+    let run = sb.in_pty(args, b"y/N", &steps, false)?;
+    let screen = String::from_utf8_lossy(&run.screen).replace("\r\n", "\n");
+    let code = run.code.unwrap_or_else(|| panic!("{args:?} did not exit: {screen}"));
+    Some((screen, code))
+}
+
+/// Every question first, then one line for the tasks that stay, then what
+/// was removed. A no is echoed as a yes is.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn rm_says_after_the_last_question_what_was_not_deleted() {
+    let sb = Sandbox::with_db(THREE_DB);
+    let Some((screen, code)) = answered(&sb, &["rm", "1,9,2,3"], &[b"n", b"y", b"\r"]) else {
+        return;
+    };
+    assert_eq!(code, 0);
+    assert_eq!(
+        screen,
+        "Delete: 1\n    alpha [y/N]: n\n\
+         Delete: 2 (task 3 depends on it)\n    beta [y/N]: y\n\
+         Delete: 3\n    gamma [y/N]: n\n\
+         Canceled deletion: 1, 3\n\
+         Removed 1 task(s)\n\
+         Task 3 no longer depends on 2\n\
+         Not found: 9\n"
+    );
+}
+
+/// Where the answer has no room after the text, it is read at the right edge
+/// of a line of its own.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_answer_to_a_long_question_has_a_line_of_its_own() {
+    // The text has 72 of the 80 columns, the answer needs 8 of them.
+    for (len, tail) in [(64, " [y/N]: n".to_string()), (65, format!("\n{} [y/N]: n", " ".repeat(68)))] {
+        let text = "x".repeat(len);
+        let db = format!(r#"[{{"id":1,"text":"{text}"}}]"#);
+        let sb = Sandbox::with_db(&db);
+        let Some((screen, code)) = answered(&sb, &["rm", "1"], &[b"n"]) else {
+            return;
+        };
+        assert_eq!(screen, format!("Delete: 1\n    {text}{tail}\nCanceled deletion: 1\n"));
+        assert_eq!((code, sb.read_db()), (0, db));
+    }
+}
+
+/// Left at the second question, the first one's yes is not carried out
+/// either: the line names every task that was to be deleted.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn leaving_a_delete_question_deletes_nothing_and_says_so() {
+    for (key, exit) in [(b"\x04", 0), (b"\x03", 130)] {
+        let sb = Sandbox::with_db(THREE_DB);
+        let Some((screen, code)) = answered(&sb, &["rm", "1,9,2,3"], &[b"y", key]) else {
+            return;
+        };
+        assert_eq!(code, exit, "{screen}");
+        assert!(
+            screen.ends_with("    beta [y/N]: \nCanceled deletion: 1, 2, 3\nNot found: 9\n"),
+            "{screen:?}"
+        );
+        assert_eq!(sb.read_db(), THREE_DB);
+    }
+}
+
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_question_of_rm_all_is_canceled_without_ids() {
+    let sb = Sandbox::with_db(THREE_DB);
+    for (key, echo, exit) in [(b"n", "n", 0), (b"\x04", "", 0), (b"\x03", "", 130)] {
+        let Some((screen, code)) = answered(&sb, &["rm", "all"], &[key]) else {
+            return;
+        };
+        assert_eq!(code, exit, "{screen}");
+        assert_eq!(screen, format!("Delete all tasks (3)? [y/N]: {echo}\nCanceled deletion\n"));
+    }
+    assert_eq!(sb.read_db(), THREE_DB);
+}
+
+/// The question is asked in the theme's colors, the id and the ids of the
+/// tasks that depend on it bold, the text painted as in the list.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_delete_question_is_painted_like_a_report() {
+    use common::PtyStep;
+    let sb = Sandbox::with_db(
+        r#"[{"id":1,"text":"over","done":true},{"id":2,"text":"b","after":[1]},{"id":3,"text":"c","after":[1]}]"#,
+    );
+    let steps = [PtyStep::Keys(400, b"n")];
+    let Some(run) = sb.in_pty_steps(&["rm", "1"], &[("RUSK_NO_COLOR", "")], b"y/N", &steps, false) else {
+        return;
+    };
+    let note = format!("({}{}, {}{})", sgr(YELLOW, "tasks "), bold("2"), bold("3"), sgr(YELLOW, " depend on it"));
+    assert_eq!(
+        String::from_utf8_lossy(&run.screen).replace("\r\n", "\n"),
+        format!(
+            "{} {} {note}\n    {} {} n\n{} {}\n",
+            sgr(ORANGE, "Delete:"),
+            bold("1"),
+            dim("over"),
+            dim("[y/N]:"),
+            dim("Canceled deletion:"),
+            bold("1")
+        )
+    );
+}

@@ -56,8 +56,8 @@ fn rm_deletes_every_done_task_dated_or_not() {
     let out = sb.cmd().args(["rm", "done", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 3 done task(s)."), "{said}");
-    assert!(said.contains("Task 5 no longer depends on 2."), "{said}");
+    assert!(said.contains("Removed 3 done task(s)\n"), "{said}");
+    assert!(said.contains("Task 5 no longer depends on 2\n"), "{said}");
     assert!(!said.contains("Kept"), "{said}");
     let tasks = db_tasks(&sb);
     assert_eq!(ids_of(&tasks), [1, 5]);
@@ -70,16 +70,16 @@ fn rm_older_deletes_the_old_dated_ones_and_names_the_undated() {
     let out = sb.cmd().args(["rm", "done", "--older", "7d", "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 1 done task(s)."), "{said}");
-    assert!(said.contains("Task 5 no longer depends on 2."), "{said}");
-    assert!(said.contains("Kept: 1 done task has no day on record"), "{said}");
+    assert!(said.contains("Removed 1 done task(s)\n"), "{said}");
+    assert!(said.contains("Task 5 no longer depends on 2\n"), "{said}");
+    assert!(said.contains("Kept 1 done task(s) with no day on record"), "{said}");
     assert!(said.contains("`rusk rm done` without --older"), "{said}");
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 3, 4, 5]);
 
     // The boundary is inclusive: done exactly that long ago counts.
     let out = sb.cmd().args(["rm", "done", "--older", "3d", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 done task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 done task(s)\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 4, 5]);
 }
 
@@ -91,30 +91,30 @@ fn rm_bounds_take_dates_and_make_ranges() {
     // Older than a date: the one done ten days ago (the undated is kept).
     let out = sb.cmd().args(["rm", "done", "--older", &dmy(5), "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 done task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 done task(s)\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 3, 4, 5]);
     // Newer than a week: the one done three days ago.
     let out = sb.cmd().args(["rm", "done", "--newer", "1w", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 1 done task(s).") && said.contains("Kept: 1 done task"), "{said}");
+    assert!(said.contains("Removed 1 done task(s)\n") && said.contains("Kept 1 done task(s)"), "{said}");
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 4, 5]);
 
     // A range, as ages and as dates, around the task done ten days ago.
     let sb = aged_db();
     let out = sb.cmd().args(["rm", "done", "--newer", "2w", "--older", "5d", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 done task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 done task(s)\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 3, 4, 5]);
     let out = sb.cmd().args(["rm", "done", "--newer", &dmy(3), "--older", &dmy(3), "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 done task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 done task(s)\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 4, 5]);
     // A range with nothing in it says what it looked for.
     let out = sb.cmd().args(["rm", "done", "--newer", "3d", "--older", "today", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     assert!(
-        stdout_of(&out).contains("No done tasks older than today and newer than 3d to delete."),
+        stdout_of(&out).contains("No done tasks older than today and newer than 3d to remove\n"),
         "{}",
         stdout_of(&out)
     );
@@ -145,8 +145,8 @@ fn rm_older_with_nothing_old_enough_says_so_and_changes_nothing() {
     let out = sb.cmd().args(["rm", "done", "--older", "1m", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("No done tasks older than 1m to delete."), "{said}");
-    assert!(said.contains("Kept: 1 done task has no day on record"), "{said}");
+    assert!(said.contains("No done tasks older than 1m to remove\n"), "{said}");
+    assert!(said.contains("Kept 1 done task(s) with no day on record"), "{said}");
     assert_eq!(sb.read_db(), before, "nothing to delete, nothing to write");
 }
 
@@ -155,7 +155,7 @@ fn rm_with_nothing_done_says_so() {
     let sb = Sandbox::with_db(r#"[{"id":1,"text":"open"}]"#);
     let out = sb.cmd().args(["rm", "done", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("No done tasks to delete."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("No done tasks to remove\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1]);
 }
 
@@ -191,14 +191,14 @@ fn rm_deletes_by_id_and_the_completed_alike() {
     let sb = aged_db();
     let out = sb.cmd().args(["rm", "1", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 task(s)\n"), "{}", stdout_of(&out));
     let out = sb.cmd().args(["rm", "3,4", "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 2 task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 2 task(s)\n"), "{}", stdout_of(&out));
     let out = sb.cmd().args(["rm", "done", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 1 done task(s).") && said.contains("Task 5 no longer depends on 2."), "{said}");
+    assert!(said.contains("Removed 1 done task(s)\n") && said.contains("Task 5 no longer depends on 2\n"), "{said}");
     assert_eq!(ids_of(&db_tasks(&sb)), [5]);
 }
 
@@ -256,13 +256,13 @@ fn rm_all_deletes_every_task() {
     let out = sb.cmd().args(["rm", "all", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 5 task(s)."), "{said}");
+    assert!(said.contains("Removed 5 task(s)\n"), "{said}");
     assert!(!said.contains("Kept") && !said.contains("no longer depends"), "{said}");
     assert!(db_tasks(&sb).is_empty());
 
     let out = sb.cmd().args(["rm", "all", "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("No tasks to delete."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("No tasks to remove\n"), "{}", stdout_of(&out));
 }
 
 /// The bounds of `all` go by the due date, the one day an open task has:
@@ -274,9 +274,9 @@ fn rm_all_bounds_go_by_the_due_date() {
     let out = sb.cmd().args(["rm", "all", "--older", "7d", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 1 task(s)."), "{said}");
-    assert!(said.contains("Task 5 no longer depends on 1."), "{said}");
-    assert!(said.contains("Kept: 2 tasks have no due date"), "{said}");
+    assert!(said.contains("Removed 1 task(s)\n"), "{said}");
+    assert!(said.contains("Task 5 no longer depends on 1\n"), "{said}");
+    assert!(said.contains("Kept 2 task(s) with no due date"), "{said}");
     assert!(said.contains("`rusk rm all` without --older"), "{said}");
     assert!(!said.contains("done task"), "{said}");
     let tasks = db_tasks(&sb);
@@ -287,7 +287,7 @@ fn rm_all_bounds_go_by_the_due_date() {
     let out = sb.cmd().args(["rm", "all", "--newer", "1w", "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Deleted 2 task(s).") && said.contains("Kept: 2 tasks"), "{said}");
+    assert!(said.contains("Removed 2 task(s)\n") && said.contains("Kept 2 task(s)"), "{said}");
     assert_eq!(ids_of(&db_tasks(&sb)), [2, 4]);
 
     // Nothing dated is left: the bounds find nothing and say what they kept.
@@ -295,15 +295,15 @@ fn rm_all_bounds_go_by_the_due_date() {
     let out = sb.cmd().args(["rm", "all", "--older", &dmy(1), "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains(&format!("No tasks older than {} to delete.", dmy(1))), "{said}");
-    assert!(said.contains("Kept: 2 tasks have no due date"), "{said}");
+    assert!(said.contains(&format!("No tasks older than {} to remove\n", dmy(1))), "{said}");
+    assert!(said.contains("Kept 2 task(s) with no due date"), "{said}");
     assert_eq!(sb.read_db(), before, "nothing to delete, nothing to write");
 
     // A range of one day, inclusive, as dates.
     let sb = dated_db();
     let out = sb.cmd().args(["rm", "all", "--newer", &dmy(3), "--older", &dmy(3), "-y"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 task(s)."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 task(s)\n"), "{}", stdout_of(&out));
     assert_eq!(ids_of(&db_tasks(&sb)), [1, 2, 4, 5]);
 }
 

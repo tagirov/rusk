@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use anyhow::Result;
 use colored::*;
 
 use super::HandlerCLI;
@@ -20,6 +19,9 @@ const LIST_RULE_WIDTH: usize = 46;
 const DATE_COLUMN_WIDTH: usize = 9;
 /// Marks a task the compact view shows only the beginning of.
 const SHORTENED: &str = "…";
+/// Cells left free on either side of a task's text below a report or a
+/// question.
+pub(super) const TEXT_BLOCK_MARGIN: usize = 4;
 
 /// A row of wrapped text: the byte ranges of the words (or of the pieces of
 /// a word too long for a row) it shows, printed with one space between them.
@@ -128,54 +130,45 @@ impl HandlerCLI {
         }
     }
 
-    pub(crate) fn print_task_text_with_wrapping(prefix: &str, text: &str, done: bool) -> Result<()> {
-        Self::print_task_text_with_wrapping_suffixed(prefix, text, None, done)
+    /// Cells for a task's text below a report or a question, on a terminal
+    /// `max_line_width` cells wide.
+    pub(crate) fn text_block_width(max_line_width: usize) -> usize {
+        max_line_width.saturating_sub(2 * TEXT_BLOCK_MARGIN)
     }
 
-    /// Prints a task's `text` in bold, in the task text color (`done` picks
-    /// it), under `prefix`, wrapped to the terminal, and appends `suffix`
-    /// verbatim after the last line. `text` is the task's own, unstyled: its
-    /// control characters are escaped here, so a task cannot drive the
-    /// terminal, and each wrapped line is styled on its own. The suffix
-    /// keeps its ANSI styling; one that would push the last line past the
-    /// terminal width gets a line of its own instead.
-    pub(crate) fn print_task_text_with_wrapping_suffixed(
-        prefix: &str,
-        text: &str,
-        suffix: Option<&str>,
-        done: bool,
-    ) -> Result<()> {
-        let max_line_width = Self::get_max_line_width();
-        const LEFT_MARGIN: usize = 4;
-        const RIGHT_MARGIN: usize = 4;
+    /// The rows of a task's `text` below a report or a question, not
+    /// indented yet, painted as the full view of the list paints them.
+    /// `text` is the task's own: its control characters are escaped here, so
+    /// a task cannot drive the terminal.
+    pub(crate) fn text_block_rows(text: &str, done: bool, width: usize) -> Vec<String> {
+        Self::paint_rows_in(&crate::printable::escape(text), width, None, Self::task_text_color(done), !done)
+    }
 
-        let available_width = max_line_width
-            .saturating_sub(LEFT_MARGIN)
-            .saturating_sub(RIGHT_MARGIN);
-        let wrapped_lines = Self::wrap_text_by_words(&crate::printable::escape(text), available_width);
-
-        let mut out = format!("{prefix}\n");
-        let left_indent = " ".repeat(LEFT_MARGIN);
-        let color = Self::task_text_color(done);
-        let last = wrapped_lines.len().saturating_sub(1);
-        let last_line_width = wrapped_lines.last().map_or(0, |l| crate::width::width(l));
-        let suffix_fits =
-            last_line_width + suffix.map_or(0, Self::display_width) <= available_width;
-        for (i, line) in wrapped_lines.iter().enumerate() {
-            let tail = match suffix {
-                Some(s) if i == last && suffix_fits => s,
-                _ => "",
-            };
-            out.push_str(&format!("{}{}{}\n", left_indent, color.paint(line).bold(), tail));
-        }
-        if let Some(s) = suffix
-            && !suffix_fits
-        {
-            for line in Self::wrap_suffix_alone(s, available_width) {
-                out.push_str(&format!("{left_indent}{line}\n"));
+    /// The lines of a task's `text` below a report, wrapped to a terminal
+    /// `max_line_width` cells wide, with `suffix` (styled by the caller)
+    /// after the last one; a suffix that would push that line past the width
+    /// gets lines of its own instead.
+    pub(crate) fn text_block(text: &str, suffix: Option<&str>, done: bool, max_line_width: usize) -> String {
+        let width = Self::text_block_width(max_line_width);
+        let indent = " ".repeat(TEXT_BLOCK_MARGIN);
+        let mut rows = Self::text_block_rows(text, done, width);
+        if let Some(suffix) = suffix {
+            let last = rows.last_mut().filter(|row| Self::display_width(row) + Self::display_width(suffix) <= width);
+            match last {
+                Some(row) => row.push_str(suffix),
+                None => rows.extend(Self::note_alone(suffix, width, done)),
             }
         }
-        crate::out!("{out}")
+        rows.iter().map(|row| format!("{indent}{row}\n")).collect()
+    }
+
+    /// The dependency note on lines of its own ([`wrap_suffix_alone`]), gray
+    /// still when the task is done.
+    ///
+    /// [`wrap_suffix_alone`]: Self::wrap_suffix_alone
+    fn note_alone(note: &str, width: usize, done: bool) -> Vec<String> {
+        let color = if done { theme().done_marker } else { ColorValue::Default };
+        Self::wrap_suffix_alone(note, width).iter().map(|line| color.paint(line).to_string()).collect()
     }
 
     /// Width of styled text in terminal cells: ANSI codes take no cells.
@@ -680,8 +673,7 @@ impl HandlerCLI {
             if let Some(note) = &after_note
                 && !note_fits
             {
-                for line in Self::wrap_suffix_alone(note, available_width) {
-                    let line = if task.done { theme().done_marker.paint(&line) } else { line.normal() };
+                for line in Self::note_alone(note, available_width, task.done) {
                     out.push_str(&format!("{indent}{line}\n"));
                 }
             }
@@ -722,18 +714,6 @@ impl HandlerCLI {
     /// Whether `token` is one of the config `keywords`.
     fn is_keyword(token: &str) -> bool {
         !token.is_empty() && crate::config::config().keywords.iter().any(|keyword| keyword == token)
-    }
-
-    pub(crate) fn print_not_found_ids(not_found: &[crate::model::TaskId]) -> Result<()> {
-        if not_found.is_empty() {
-            return Ok(());
-        }
-        let list = not_found
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        crate::outln!("{} {}", theme().warning.paint("Tasks not found IDs:"), list)
     }
 }
 
@@ -885,6 +865,32 @@ mod tests {
         // The matches tile the word: each row is one painted run.
         let styled = theme().search_match.paint(&"h".repeat(80)).bold().to_string();
         assert!(painted.iter().all(|row| *row == styled));
+    }
+
+    /// The text below a report reads as in the list: in the task's color,
+    /// never bold, an open task's keyword painted, control characters
+    /// escaped.
+    #[test]
+    fn a_text_block_is_painted_as_the_list_paints_it() {
+        let _colors = crate::cli::tests::force_colors();
+        let keyword = theme().keyword.paint("TEMP").to_string();
+        assert_eq!(HandlerCLI::text_block("TEMP a\x1bb", Some(" (2)"), false, 80), format!("    {keyword} a\\x1bb (2)\n"));
+        assert_eq!(HandlerCLI::text_block("TEMP a\nb", None, true, 80), "    \x1b[2mTEMP a\x1b[0m\n    \x1b[2mb\x1b[0m\n");
+    }
+
+    /// Wrapped to the terminal with the margin on either side, however
+    /// narrow it is; a note without room after the text goes below it.
+    #[test]
+    fn a_text_block_fits_the_terminal() {
+        let block = |text: &str, note, width| {
+            HandlerCLI::strip_ansi_codes(&HandlerCLI::text_block(text, note, false, width))
+        };
+        assert_eq!(block("one two three", Some(" (1,2)"), 21), "    one two three\n    (1,2)\n");
+        assert_eq!(block("one two three", Some(" (1,2)"), 27), "    one two three (1,2)\n");
+        assert_eq!(block("one two", Some(" (11,12,13)"), 14), "    one\n    two\n    (11,\n    12,\n    13)\n");
+        // No room at all: a character to a row, and no endless loop.
+        assert_eq!(block("ab", None, 5), "    a\n    b\n");
+        assert_eq!(block("", None, 80), "    \n");
     }
 
     /// REVIEW №122: quotes are not sentence punctuation; CJK ends are.

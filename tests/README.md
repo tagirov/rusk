@@ -122,7 +122,9 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   not changed, so that no unnecessary file write happens.
 - **`output_tests.rs`**: what the commands print, word for word, and in
   which colors (forced with `CLICOLOR_FORCE=1`, compared as escape codes):
-  the rows of the list for open, done, overdue and priority tasks.
+  the rows of the list for open, done, overdue and priority tasks, the
+  reports of `add`, `edit`, `rm` and `mark`, and in a pty the questions of
+  `rm` with every way to answer them.
 - **`mark_success_tests.rs`**: mark command success/failure reporting:
   marking done, unmarking, already-marked tasks, not-found tasks, return
   values.

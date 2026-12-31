@@ -175,7 +175,7 @@ rusk s --id omega        # only the ids, one per line (script-friendly)
 rusk 3                   # task 3 alone; `rusk 1,2` for several
 ```
 
-`rusk <ids>` says which ids no task has: `Tasks not found IDs: 9`.
+`rusk <ids>` says which ids no task has: `Not found: 9`.
 
 In the list a done task is gray throughout. The id of an overdue task is red,
 the id of a priority task orange; of a task that is both, red, with the `p`
@@ -199,7 +199,8 @@ rusk mark 1              # done; run it again to undo
 rusk mark 1 --priority   # priority on; run it again to remove it
 ```
 
-`mark` says what it changed: done, undone, priority or priority removed.
+`mark` says what it changed, a line for every task with its text below:
+`Marked done: 1`, `Marked undone: 1`, `Priority set: 1`, `Priority removed: 1`.
 Priority survives done/undone toggles.
 
 ### Editing
@@ -251,9 +252,13 @@ rusk rm all                        # every task, open or done
 rusk rm all --older 1y             # due a year ago or earlier, done or not
 ```
 
-The question names the tasks that depend on the one being deleted. The
-deletion then says which of them no longer do
-(`Task 3 no longer depends on 1.`). Without a terminal to ask on (a script,
+Every task is asked about on its own, and only `y` deletes it. The question
+names the tasks that depend on it: `Delete: 1 (task 3 depends on it)`. After
+the last one rusk says what was kept (`Canceled deletion: 2, 5`), how many
+tasks are gone (`Removed 1 task(s)`) and which of the others lost a
+dependency (`Task 3 no longer depends on 1`). `Ctrl+D` or `Ctrl+C` at a
+question deletes nothing, not even what was answered `y` before. Without a
+terminal to ask on (a script,
 a pipe) `rusk rm` refuses instead of guessing: `--yes` is how to delete
 there.
 

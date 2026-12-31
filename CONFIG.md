@@ -160,12 +160,12 @@ elements in the terminal's own foreground color until set; their style
 | Key | Default | Used for |
 |---|---|---|
 | `error` | `red` | Error messages, the argument errors of the command line included |
-| `success` | `green` | "Added task", "Edited task", confirmation checkmarks; a valid value in an argument error |
-| `warning` | `yellow` | Warnings, "No tasks", skipped/not-found notices; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about |
-| `notice` | `dim` | "Task unchanged", "Canceled ...", the age and preview in the draft question |
+| `success` | `green` | What was done: "Added", "Edited", "Marked done", "Priority set" and the like; confirmation checkmarks; a valid value in an argument error |
+| `warning` | `yellow` | Warnings, "No tasks", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about |
+| `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question |
 | `info` | `cyan` | Date-change details, completions instructions |
-| `emphasis` | terminal default | IDs and counts inside prompts (always bold, like the ids of the list) |
-| `accent` | `#ffa500` | Confirmation prompts, delete dialogs |
+| `emphasis` | terminal default | IDs and counts in reports and questions (always bold, like the ids of the list) |
+| `accent` | `#ffa500` | The questions of `rusk rm` and of the editor, "Removed" |
 | `list_header` | `blue` | The `id / date / task` header of `rusk list` |
 | `done_marker` | `dim` | A done task in the list: its `✔`, id, date and dependencies (never bold); the date and the dependencies in a report on one. On the web page the `✔` and the date, in the page's own gray (`web_muted`) by default |
 | `priority_marker` | `#ffa500` | The `p` in the list, and the id of an open priority task that is not overdue (always bold) |
@@ -182,7 +182,7 @@ elements in the terminal's own foreground color until set; their style
 | `hint` | terminal default | `[y/N]` prompt hints; the editor help's notes, rule and hint line (always dim) |
 | `editor_help` | terminal default | The editor help's title and key names (always bold) |
 | `editor_selection` | terminal default | The editor's selection: reverse video by default; a set color is its background |
-| `task_text` | terminal default | Task text in the list, the delete dialog and the reports of `add`, `edit` and `mark` (bold where it was); the text of the web page's tasks |
+| `task_text` | terminal default | Task text in the list, the delete question and the reports of `add`, `edit` and `mark`; the text of the web page's tasks |
 | `task_done_text` | `dim` | The text of done tasks: faint in the terminal, as the web page fades it; `task_done_text = task_text` gives it the color of the open ones |
 | `editor_text` | terminal default | The text in the editor |
 | `web_bg`, `web_card`, `web_text`, `web_muted`, `web_border` | the page's own | The web page's surfaces: background, cards and inputs, text, secondary text, borders. Unset, the page keeps its own dark and light colors; set, a key colors both schemes. See [Web mapping](#web-mapping) |

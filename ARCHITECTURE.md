@@ -67,6 +67,7 @@ src/
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
 │   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, restore
+│   ├── report.rs        # What a command says of tasks: `<What>: <ids>`, the words and their colors, id lists, counts
 │   ├── formatter.rs     # The list (format_task_list): rows as byte ranges (by cells), search highlight, compact row; ANSI stripping, terminal width
 │   ├── dialogs.rs       # Confirmation prompts (crossterm raw mode, only while a key is read)
 │   └── editor/          # Interactive full-screen editor (crossterm): task text + first-line date
@@ -108,9 +109,13 @@ cli/handlers
   ├── model       (Task)
   ├── storage     (TaskManager)
   ├── parser/date (parse_cli_date)
+  ├── cli/report
   ├── cli/formatter
   ├── cli/editor                   [feature = "interactive"]
   └── cli/dialogs                  [feature = "interactive"]
+
+cli/report
+  └── cli/formatter                (the text below a report)
 
 cli/formatter
   └── crossterm::terminal::size    [feature = "interactive", fallback to 80]
@@ -121,6 +126,7 @@ cli/editor
   └── error     (AppError::SkipTask)
 
 cli/dialogs
+  ├── cli/report, cli/formatter    (the delete question)
   └── crossterm (raw mode)         [feature = "interactive"]
 
 storage
@@ -779,8 +785,17 @@ looking at a snapshot:
 - The compact row (`compact_row`) is the first row of the first line with
   sentence punctuation cut (not quotes: a closing one belongs to an opening
   one), and ends in `…` when the task goes on.
-- Reports on a task start with `<what>: <id>:` and the text below. `mark`
-  names what its flag became (done, undone, priority, priority removed).
+- A report is one line, `<What>: <ids>` (`cli/report.rs`): the words in the
+  color of what happened (`report::What` holds both, for every command), the
+  ids joined with `, ` and bold, no full stop. The text of a task stands
+  below it where it is the news, painted as in the list
+  (`HandlerCLI::text_block`). Nothing but an id or a count is bold.
+- `mark` names what its flag became (done, undone, priority set, priority
+  removed), a line and the text for every task.
+- `rm` asks about every task first and speaks after the last question: what
+  was kept, how many are gone (counted, not named), who lost a dependency,
+  the ids no task has, those another process deleted meanwhile. A question
+  left with Ctrl+C or Ctrl+D deletes nothing, whatever was answered before.
   `edit` prints dates as the list does (`1-jan-27`) and "cleared" only when
   a value went away.
 - In a list in id order a new task is put in front of the first task with a

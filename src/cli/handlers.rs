@@ -9,6 +9,7 @@ use anyhow::Result;
 use colored::*;
 
 use super::HandlerCLI;
+use super::report::{self, What};
 #[cfg(feature = "interactive")]
 use super::editor::EditorExtras;
 
@@ -64,12 +65,8 @@ impl HandlerCLI {
         let Some(task) = tm.find_task_by_id(id).map(|idx| &tm.tasks()[idx]) else {
             return Ok(());
         };
-        let mut heading = Self::task_heading(theme().success.paint("Added task:"), task.id);
-        if let Some(date) = task.date {
-            heading = format!("{heading} ({})", Self::colored_short_date(date, task.done));
-        }
-        let suffix = Self::after_suffix(task).map(|s| format!(" {s}"));
-        Self::print_task_text_with_wrapping_suffixed(&heading, &task.text, suffix.as_deref(), task.done)
+        let date = task.date.map(|date| Self::colored_short_date(date, task.done).to_string());
+        report::print_task(What::Added, task, date.as_deref())
     }
 
     /// The draft slot of one task, in the directory the drafts of this
@@ -468,35 +465,10 @@ impl HandlerCLI {
             }
         }
 
-        Self::print_not_found_ids(&not_found)?;
+        report::print(What::NotFound, &not_found)?;
         if any_changed {
             // Blank separator comes from the list header's leading newline.
             Self::handle_list_tasks(tm.tasks(), crate::config::config().compact)?;
-        }
-        Ok(())
-    }
-
-    fn print_deleted(count: usize, suffix: &str) -> Result<()> {
-        outln!(
-            "{}{}{}",
-            theme().accent.paint("Deleted "),
-            theme().emphasis.paint(&count.to_string()).bold(),
-            theme().accent.paint(suffix)
-        )
-    }
-
-    /// The tasks that depended on a deleted one and no longer do: a
-    /// dependency list is not changed in silence.
-    fn print_unlinked(unlinked: &[(TaskId, Vec<TaskId>)]) -> Result<()> {
-        for (id, lost) in unlinked {
-            let lost = lost.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
-            outln!(
-                "{}{}{}{}",
-                theme().notice.paint("Task "),
-                theme().emphasis.paint(&id.to_string()).bold(),
-                theme().notice.paint(" no longer depends on "),
-                theme().notice.paint(&format!("{lost}."))
-            )?;
         }
         Ok(())
     }
@@ -515,27 +487,39 @@ impl HandlerCLI {
         )
     }
 
-    /// The tasks of `tasks` the user agrees to delete, asked one by one.
+    /// The tasks of `tasks` the user agrees to delete, asked one by one; a
+    /// line after the last question names the others. Left in the middle,
+    /// nothing is deleted, so that line names all of them, those agreed to
+    /// as well.
     #[cfg(feature = "interactive")]
     fn confirm_each(tasks: Vec<Task>, all: &[Task]) -> Result<Vec<Task>> {
         Self::check_can_ask("rm")?;
+        let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
         let mut confirmed = Vec::new();
+        let mut declined = Vec::new();
         for task in tasks {
             let dependents = crate::storage::dependents_of(all, task.id);
-            let prompt =
-                Self::print_delete_confirmation_dialog(&task.text, task.done, task.id, &dependents)?;
-            if Self::read_confirmation(&prompt)? {
-                confirmed.push(task);
-            } else {
-                outln!(
-                    "{} {}{}",
-                    theme().notice.paint("Canceled deletion of task"),
-                    theme().emphasis.paint(&task.id.to_string()).bold(),
-                    theme().notice.paint(".")
-                )?;
+            let prompt = Self::print_delete_question(&task, &dependents)?;
+            match Self::read_confirmation(&prompt) {
+                Ok(true) => confirmed.push(task),
+                Ok(false) => declined.push(task.id),
+                Err(e) => {
+                    if Self::left_at_the_question(&e) {
+                        report::print(What::CanceledDeletion, &ids)?;
+                    }
+                    return Err(e);
+                }
             }
         }
+        report::print(What::CanceledDeletion, &declined)?;
         Ok(confirmed)
+    }
+
+    /// Whether `error` is the user's Ctrl+C or Ctrl+D at a question, not a
+    /// terminal that failed.
+    #[cfg(feature = "interactive")]
+    fn left_at_the_question(error: &anyhow::Error) -> bool {
+        error.is::<crate::error::AppError>()
     }
 
     /// A deleted task has nothing left to restore a draft into, and its id
@@ -573,7 +557,7 @@ impl HandlerCLI {
             noun.to_string()
         };
         if picked.is_empty() {
-            outln!("{}", theme().warning.paint(&format!("No {which} to delete.")))?;
+            outln!("{}", theme().warning.paint(&format!("No {which} to remove")))?;
             return Self::print_kept_undated(scope, undated);
         }
 
@@ -585,15 +569,14 @@ impl HandlerCLI {
             } else {
                 format!("Delete all {noun} (")
             };
-            let confirmed = Self::read_confirmation(&format!(
-                "{}{}{} {}",
-                theme().accent.paint(&question),
-                theme().emphasis.paint(&picked.len().to_string()).bold(),
-                theme().accent.paint(")?"),
-                Self::yn_hint()
-            ))?;
-            if !confirmed {
-                return outln!("{}", theme().notice.paint("Canceled."));
+            let question = report::counted(theme().accent, &question, picked.len(), ")?");
+            let answer = Self::read_confirmation(&format!("{question} {}", Self::yn_hint()));
+            if !matches!(answer, Ok(true)) {
+                // A terminal that failed is an error, and says so itself.
+                if answer.as_ref().err().is_none_or(Self::left_at_the_question) {
+                    outln!("{}", report::bare(What::CanceledDeletion))?;
+                }
+                return answer.map(drop);
             }
         }
         // A build without a terminal UI has nothing to ask with: it deletes
@@ -610,15 +593,20 @@ impl HandlerCLI {
         })?;
         Self::forget_drafts(&picked, &outcome);
         if !outcome.deleted.is_empty() {
-            let suffix = match scope {
-                Scope::Done => " done task(s).",
-                Scope::All => " task(s).",
+            let tasks = match scope {
+                Scope::Done => " done task(s)",
+                Scope::All => " task(s)",
             };
-            Self::print_deleted(outcome.deleted.len(), suffix)?;
-            Self::print_unlinked(&outcome.unlinked)?;
+            Self::print_removed(&outcome, tasks)?;
         }
         Self::print_kept_undated(scope, undated)?;
         Self::report_unconfirmed(&outcome)
+    }
+
+    /// How many `tasks` are gone, and which of the others depended on them.
+    fn print_removed(outcome: &crate::storage::ConfirmedDeletion, tasks: &str) -> Result<()> {
+        outln!("{}", report::counted(theme().accent, "Removed ", outcome.deleted.len(), tasks))?;
+        report::print_unlinked(&outcome.unlinked, "")
     }
 
     /// The tasks the bounds left alone for want of the day they go by — a
@@ -630,23 +618,15 @@ impl HandlerCLI {
         if count == 0 {
             return Ok(());
         }
-        let tasks = if count == 1 { "task has" } else { "tasks have" };
-        let why = match scope {
-            Scope::Done => format!(
-                " done {tasks} no day on record (done before rusk recorded it, or ticked off in \
-                 a file by hand)"
-            ),
-            Scope::All => format!(" {tasks} no due date, the day the bounds of `all` go by"),
+        let which = match scope {
+            Scope::Done => {
+                " done task(s) with no day on record (done before rusk recorded it, or ticked off in a \
+                 file by hand)"
+            }
+            Scope::All => " task(s) with no due date, the day the bounds of `all` go by",
         };
-        outln!(
-            "{}{}{}",
-            theme().notice.paint("Kept: "),
-            theme().emphasis.paint(&count.to_string()).bold(),
-            theme().notice.paint(&format!(
-                "{why}; `rusk rm {}` without --older/--newer deletes them too.",
-                scope.word()
-            ))
-        )
+        let how = format!("{which}; `rusk rm {}` without --older/--newer removes them too", scope.word());
+        outln!("{}", report::counted(theme().notice, "Kept ", count, &how))
     }
 
     /// Tasks that were to be deleted but are no longer the tasks read when
@@ -654,21 +634,7 @@ impl HandlerCLI {
     /// are fine; changed ones were kept, and that is an error: the command
     /// did not do what was asked.
     fn report_unconfirmed(outcome: &crate::storage::ConfirmedDeletion) -> Result<()> {
-        let list = |ids: &[TaskId]| {
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
-        if !outcome.gone.is_empty() {
-            outln!(
-                "{} {}",
-                theme()
-                    .warning
-                    .paint("Already deleted by another process, IDs:"),
-                list(&outcome.gone)
-            )?;
-        }
+        report::print(What::AlreadyRemoved, &outcome.gone)?;
         match outcome.changed.as_slice() {
             [] => Ok(()),
             [id] => anyhow::bail!(
@@ -678,7 +644,7 @@ impl HandlerCLI {
             ids => anyhow::bail!(
                 "tasks {} were changed by another process meanwhile; \
                  they were not deleted — check `rusk list` and run the command again",
-                list(ids)
+                ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(" ")
             ),
         }
     }
@@ -697,7 +663,15 @@ impl HandlerCLI {
         let found = if yes || found.is_empty() {
             found
         } else {
-            Self::confirm_each(found, tm.tasks())?
+            match Self::confirm_each(found, tm.tasks()) {
+                Ok(confirmed) => confirmed,
+                Err(e) => {
+                    if Self::left_at_the_question(&e) {
+                        report::print(What::NotFound, &not_found)?;
+                    }
+                    return Err(e);
+                }
+            }
         };
         #[cfg(not(feature = "interactive"))]
         let _ = yes;
@@ -709,11 +683,10 @@ impl HandlerCLI {
             outcome = tm.delete_confirmed(&found, |shown, now| now.text == shown.text)?;
             Self::forget_drafts(&found, &outcome);
             if !outcome.deleted.is_empty() {
-                Self::print_deleted(outcome.deleted.len(), " task(s).")?;
-                Self::print_unlinked(&outcome.unlinked)?;
+                Self::print_removed(&outcome, " task(s)")?;
             }
         }
-        Self::print_not_found_ids(&not_found)?;
+        report::print(What::NotFound, &not_found)?;
         Self::report_unconfirmed(&outcome)
     }
 
@@ -733,17 +706,15 @@ impl HandlerCLI {
             };
             let task = &tm.tasks()[idx];
             let what = match (priority, now_set) {
-                (false, true) => "Marked task as done:",
-                (false, false) => "Marked task as undone:",
-                (true, true) => "Marked task as priority:",
-                (true, false) => "Removed priority from task:",
+                (false, true) => What::MarkedDone,
+                (false, false) => What::MarkedUndone,
+                (true, true) => What::PrioritySet,
+                (true, false) => What::PriorityRemoved,
             };
-            let heading = Self::task_heading(theme().success.paint(what), id);
-            let suffix = Self::after_suffix(task).map(|s| format!(" {s}"));
-            Self::print_task_text_with_wrapping_suffixed(&heading, &task.text, suffix.as_deref(), task.done)?;
+            report::print_task(what, task, None)?;
         }
 
-        Self::print_not_found_ids(&not_found)
+        report::print(What::NotFound, &not_found)
     }
 
     /// A ` - <label>: <value>` line of the `edit` report, ending in
@@ -834,13 +805,14 @@ impl HandlerCLI {
                     &Self::format_after_for_display(&task.after),
                 ));
             }
-            Self::print_task_text_with_wrapping(&Self::task_heading(what, id), &task.text, task.done)?;
+            let text = Self::text_block(&task.text, None, task.done, Self::get_max_line_width());
+            out!("{}\n{text}", Self::task_heading(what, id))?;
             for line in lines {
                 outln!("{line}")?;
             }
         }
 
-        Self::print_not_found_ids(&not_found)?;
+        report::print(What::NotFound, &not_found)?;
         if any_edited {
             // Blank separator comes from the list header's leading newline.
             Self::handle_list_tasks(tm.tasks(), crate::config::config().compact)?;
@@ -895,8 +867,7 @@ impl HandlerCLI {
             let shown: Vec<Task> = shown.into_iter().cloned().collect();
             out!("{}", crate::codec::ndjson::encode(&shown)?)?;
             if !not_found.is_empty() {
-                let list = not_found.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(" ");
-                crate::errln!("{} {}", theme().warning.paint("Tasks not found IDs:"), list);
+                crate::errln!("{}", report::line(What::NotFound, &not_found, None));
             }
             return Ok(());
         }
@@ -904,7 +875,7 @@ impl HandlerCLI {
         if !shown.is_empty() {
             Self::render_task_list(&shown, false, None)?;
         }
-        Self::print_not_found_ids(&not_found)
+        report::print(What::NotFound, &not_found)
     }
 
     /// `rusk add --json`: `copies` (what `rusk <IDS> --json` printed) added
@@ -915,17 +886,7 @@ impl HandlerCLI {
         for &id in &copied.ids {
             Self::print_added_task(tm, id)?;
         }
-        for (id, lost) in &copied.dropped {
-            let lost = lost.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
-            outln!(
-                "{}{}{}{}",
-                theme().notice.paint("Task "),
-                theme().emphasis.paint(&id.to_string()).bold(),
-                theme().notice.paint(" no longer depends on "),
-                theme().notice.paint(&format!("{lost}: not among the copied tasks."))
-            )?;
-        }
-        Ok(())
+        report::print_unlinked(&copied.dropped, ": not among the copied tasks")
     }
 
     fn render_task_list(tasks: &[&Task], compact: bool, query: Option<&Query>) -> Result<()> {

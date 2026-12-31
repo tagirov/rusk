@@ -361,7 +361,7 @@ fn test_binary_mark_priority_toggles_and_preserves_across_done() {
     assert_eq!(db[0]["done"], false);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("priority"),
+        stdout.contains("Priority set: 1"),
         "stdout should mention priority:\n{stdout}"
     );
 
@@ -446,7 +446,7 @@ fn test_binary_add_with_after_shows_deps_and_mark_is_not_blocked() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("Marked task as done"),
+        stdout.contains("Marked done: "),
         "mark must not be blocked by unfinished deps:\n{stdout}"
     );
     assert!(sb.read_db().contains("\"done\": true"), "task 3 must be done");

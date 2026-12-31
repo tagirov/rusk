@@ -6,8 +6,10 @@ use crossterm::{
 };
 
 use super::HandlerCLI;
+use super::formatter::TEXT_BLOCK_MARGIN;
+use super::report::{self, What};
 use crate::config::theme;
-use crate::model::TaskId;
+use crate::model::{Task, TaskId};
 use crate::{out, outln};
 
 /// A key typed as itself: no modifier but the Shift that picks its case.
@@ -57,9 +59,9 @@ impl HandlerCLI {
         Self::ask(prompt, |_| true)
     }
 
-    /// The question and its key; `yes` says which modifiers a `y` may come
-    /// with. Raw mode is on only while the key is read, and off again
-    /// whatever the read gives.
+    /// The question and its key, echoed as the answer it was taken for;
+    /// `yes` says which modifiers a `y` may come with. Raw mode is on only
+    /// while the key is read, and off again whatever the read gives.
     fn ask(prompt: &str, yes: fn(KeyModifiers) -> bool) -> Result<bool> {
         out!("{prompt}")?;
         enable_raw_mode().context("Failed to enable raw mode")?;
@@ -71,15 +73,15 @@ impl HandlerCLI {
                 Ok(true)
             }
             (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                outln!("\n")?;
+                outln!()?;
                 Err(crate::error::AppError::UserAbort.into())
             }
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                outln!("\n")?;
+                outln!()?;
                 Err(crate::error::AppError::UserCancel.into())
             }
             _ => {
-                outln!()?;
+                outln!("n")?;
                 Ok(false)
             }
         }
@@ -101,66 +103,32 @@ impl HandlerCLI {
         }
     }
 
-    /// `dependents` are the tasks that depend on this one: the question
-    /// names them, since the deletion takes it off their lists.
-    pub(crate) fn print_delete_confirmation_dialog(
-        task_text: &str,
-        done: bool,
-        task_id: TaskId,
-        dependents: &[TaskId],
-    ) -> Result<String> {
+    /// Prints the question whether to delete `task`, but for the end of it,
+    /// which is returned: the prompt the answer is read after. `dependents`
+    /// are the tasks that depend on this one: the question names them, since
+    /// the deletion takes it off their lists.
+    pub(crate) fn print_delete_question(task: &Task, dependents: &[TaskId]) -> Result<String> {
         let max_line_width = Self::get_max_line_width();
-        const LEFT_MARGIN: usize = 4;
-        const RIGHT_MARGIN: usize = 4;
-        const PROMPT_RIGHT_MARGIN: usize = 4;
+        let width = Self::text_block_width(max_line_width);
+        let prompt = format!(" {}", Self::yn_hint());
+        let prompt_width = Self::display_width(&prompt);
+        let indent = " ".repeat(TEXT_BLOCK_MARGIN);
 
-        let prompt_plain = "[y/N]: ";
-        let prompt_with_space = format!(" {}", prompt_plain);
-        let prompt_width = crate::width::width(&prompt_with_space);
-        let prompt_painted = format!(" {}", Self::yn_hint());
-
-        let available_width_for_text = max_line_width
-            .saturating_sub(LEFT_MARGIN)
-            .saturating_sub(RIGHT_MARGIN);
-
-        let wrapped_lines =
-            Self::wrap_text_by_words(&crate::printable::escape(task_text), available_width_for_text);
-
-        let last_line_width = wrapped_lines.last().map_or(0, |l| crate::width::width(l));
-        let prompt_fits_on_last_line =
-            last_line_width + prompt_width <= available_width_for_text;
-
-        let depended_on = depended_on(dependents)
-            .map(|note| theme().warning.paint(&format!(" ({note})")).to_string())
-            .unwrap_or_default();
-        outln!(
-            "{}{}{}{}",
-            theme().accent.paint("Delete task "),
-            theme().emphasis.paint(&task_id.to_string()).bold(),
-            depended_on,
-            theme().accent.paint(":")
-        )?;
-
-        let left_indent = " ".repeat(LEFT_MARGIN);
-        let color = Self::task_text_color(done);
-
-        for (idx, line) in wrapped_lines.iter().enumerate() {
-            let is_last = idx == wrapped_lines.len() - 1;
-            if is_last && prompt_fits_on_last_line {
-                // Prompt fits after the final text line: print inline and let
-                // the caller read the answer from this position.
-                out!("{}{}{}", left_indent, color.paint(line).bold(), prompt_painted)?;
-                return Ok(String::new());
-            }
-            outln!("{}{}", left_indent, color.paint(line).bold())?;
+        outln!("{}", report::line(What::Delete, &[task.id], depended_on(dependents).as_deref()))?;
+        let mut rows = Self::text_block_rows(&task.text, task.done, width);
+        let last = rows.pop().unwrap_or_default();
+        for row in rows {
+            outln!("{indent}{row}")?;
         }
-
-        let spaces_before_prompt = max_line_width
-            .saturating_sub(prompt_width)
-            .saturating_sub(PROMPT_RIGHT_MARGIN);
-        let indent = " ".repeat(spaces_before_prompt);
-
-        Ok(format!("{}{}", indent, prompt_painted))
+        // The answer is read right after the text, or, where that leaves no
+        // room for it, at the right edge of a line of its own.
+        if Self::display_width(&last) + prompt_width <= width {
+            out!("{indent}{last}{prompt}")?;
+            return Ok(String::new());
+        }
+        outln!("{indent}{last}")?;
+        let lead = max_line_width.saturating_sub(prompt_width).saturating_sub(TEXT_BLOCK_MARGIN);
+        Ok(format!("{}{prompt}", " ".repeat(lead)))
     }
 }
 
@@ -169,22 +137,24 @@ impl HandlerCLI {
 /// R27: a task that 38 depend on made one line of 38 ids).
 fn depended_on(dependents: &[TaskId]) -> Option<String> {
     const NAMED: usize = 5;
-    let list = |ids: &[TaskId]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(", ");
+    let say = |before: &str, ids: &[TaskId], after: &str| {
+        let color = theme().warning;
+        format!("{}{}{}", color.paint(before), report::id_list(ids), color.paint(after))
+    };
     match dependents {
         [] => None,
-        [one] => Some(format!("task {one} depends on it")),
-        few if few.len() <= NAMED => Some(format!("tasks {} depend on it", list(few))),
-        many => Some(format!(
-            "tasks {} and {} more depend on it",
-            list(&many[..NAMED - 1]),
-            many.len() - (NAMED - 1)
-        )),
+        [_] => Some(say("task ", dependents, " depends on it")),
+        few if few.len() <= NAMED => Some(say("tasks ", few, " depend on it")),
+        many => {
+            let named = &many[..NAMED - 1];
+            Some(say("tasks ", named, &format!(" and {} more depend on it", many.len() - named.len())))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{depended_on, is_bare};
+    use super::{HandlerCLI, is_bare};
     use crossterm::event::KeyModifiers;
 
     /// REVIEW section 4: Ctrl+Y and Alt+Y answered yes.
@@ -199,6 +169,7 @@ mod tests {
 
     #[test]
     fn the_question_names_a_handful_of_dependents() {
+        let depended_on = |ids: &[u32]| super::depended_on(ids).map(|note| HandlerCLI::strip_ansi_codes(&note));
         assert_eq!(depended_on(&[]), None);
         assert_eq!(depended_on(&[3]).as_deref(), Some("task 3 depends on it"));
         assert_eq!(depended_on(&[3, 5, 8, 9, 10]).as_deref(), Some("tasks 3, 5, 8, 9, 10 depend on it"));

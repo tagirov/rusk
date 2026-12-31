@@ -66,7 +66,7 @@ fn ids_no_task_has_are_said_after_the_ones_found() {
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
     let shipped = said.find("shipped").expect(&said);
-    let missing = said.find("Tasks not found IDs: 9").expect(&said);
+    let missing = said.find("Not found: 9").expect(&said);
     assert!(shipped < missing, "{said}");
     assert!(!said.contains("deploy"), "{said}");
 }
@@ -77,7 +77,7 @@ fn an_id_no_task_has_is_not_found_and_nothing_else() {
     let before = sb.read_db();
     let out = run(&sb, &["9"]);
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert_eq!(stdout_of(&out).trim(), "Tasks not found IDs: 9");
+    assert_eq!(stdout_of(&out).trim(), "Not found: 9");
     assert_eq!(sb.read_db(), before);
 }
 
@@ -139,7 +139,7 @@ fn json_prints_the_tasks_as_lines_and_the_missing_ids_on_stderr() {
     assert_eq!(lines[0]["after"], serde_json::json!([1]));
     assert_eq!(lines[1]["id"], 3);
     assert_eq!(lines[1]["done_on"], "2026-10-25");
-    assert!(stderr_of(&out).contains("Tasks not found IDs: 9"), "{}", stderr_of(&out));
+    assert!(stderr_of(&out).contains("Not found: 9"), "{}", stderr_of(&out));
 }
 
 /// The whole pipe: each copy gets the target's next free id and keeps its
@@ -154,8 +154,8 @@ fn a_copy_through_the_pipe_lands_with_new_ids() {
     let out = add_json(&dst, &alone);
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Added task: 2:"), "{said}");
-    assert!(said.contains("Task 2 no longer depends on 1: not among the copied tasks."), "{said}");
+    assert!(said.contains("Added: 2 (10-nov-26)\n"), "{said}");
+    assert!(said.contains("Task 2 no longer depends on 1: not among the copied tasks\n"), "{said}");
 
     let all = stdout_of(&run(&src, &["1,2,3", "--json"]));
     let out = add_json(&dst, &all);

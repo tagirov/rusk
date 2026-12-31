@@ -960,7 +960,7 @@ fn r3_a_repaired_list_is_announced_until_it_is_saved() {
     assert!(out.status.success(), "{}", stderr_of(&out));
     let out = sb.cmd().args(["add", "gamma"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("Added task: 4"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Added: 4\n"), "{out:?}");
     let tasks = db_tasks(&sb);
     let ids: Vec<u64> = tasks.iter().map(|t| t["id"].as_u64().unwrap()).collect();
     // Not in id order (the repair put 3 before 2): the new task goes at the
@@ -4862,7 +4862,7 @@ fn r19_del_without_a_terminal_asks_for_yes_instead() {
     // Nothing to confirm, nothing to ask.
     let out = without_terminal(sb.cmd().args(["rm", "9"])).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("not found"), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Not found: 9"), "{}", stdout_of(&out));
 }
 
 /// `--yes` deletes without asking — in every build, so a script works with
@@ -4874,10 +4874,10 @@ fn r19_del_yes_deletes_without_asking() {
     sb.cmd().args(["mark", "3"]).output().unwrap();
     let out = without_terminal(sb.cmd().args(["rm", "1", "--yes"])).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 task"), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 task(s)\n"), "{}", stdout_of(&out));
     let out = without_terminal(sb.cmd().args(["rm", "done", "-y"])).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Deleted 1 done task"), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Removed 1 done task(s)\n"), "{}", stdout_of(&out));
     let tasks = db_tasks(&sb);
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     assert_eq!(text_of(&tasks, 2), "second task");
@@ -4933,12 +4933,12 @@ fn r19_search_folds_the_query_and_the_text_alike() {
 fn r19_mark_says_what_it_changed() {
     let sb = Sandbox::with_db(THREE_TASKS_DB);
     for (args, said) in [
-        (&["mark", "1", "-p"][..], "Marked task as priority: 1"),
-        (&["mark", "1", "-p"], "Removed priority from task: 1"),
-        (&["mark", "2"], "Marked task as done: 2"),
-        (&["mark", "2", "-p"], "Marked task as priority: 2"),
-        (&["mark", "2", "-p"], "Removed priority from task: 2"),
-        (&["mark", "2"], "Marked task as undone: 2"),
+        (&["mark", "1", "-p"][..], "Priority set: 1"),
+        (&["mark", "1", "-p"], "Priority removed: 1"),
+        (&["mark", "2"], "Marked done: 2"),
+        (&["mark", "2", "-p"], "Priority set: 2"),
+        (&["mark", "2", "-p"], "Priority removed: 2"),
+        (&["mark", "2"], "Marked undone: 2"),
     ] {
         let line = first_line_of(&sb, args);
         assert!(line.starts_with(said), "{args:?}: {line}");
@@ -5030,7 +5030,7 @@ fn r19_compact_view_trims_sentence_ends_only() {
 fn r19_a_task_with_a_reused_id_is_listed_in_its_place() {
     let sb = Sandbox::with_db(r#"[{"id":1,"text":"t1"},{"id":3,"text":"t3"},{"id":4,"text":"t4"}]"#);
     let line = first_line_of(&sb, &["add", "t5"]);
-    assert!(line.starts_with("Added task: 2"), "{line}");
+    assert!(line.starts_with("Added: 2"), "{line}");
     assert_eq!(search_ids(&sb, "t"), ["1", "2", "3", "4"]);
     let out = sb.cmd().args(["list", "-c"]).output().unwrap();
     assert_eq!(listed_texts(&out), ["t1", "t5", "t3", "t4"]);
@@ -5062,10 +5062,10 @@ fn r19_edit_reports_a_clear_only_when_something_was_cleared() {
 #[test]
 fn r19_messages_print_dates_and_ids_one_way() {
     let sb = Sandbox::new();
-    assert_eq!(first_line_of(&sb, &["add", "one", "-d", "31-12-2026"]), "Added task: 1: (31-dec-26)");
+    assert_eq!(first_line_of(&sb, &["add", "one", "-d", "31-12-2026"]), "Added: 1 (31-dec-26)");
     let out = stdout_of(&sb.cmd().args(["edit", "1", "-d", "1-1-2027"]).output().unwrap());
     assert!(out.contains(" - date: 1-jan-27 (was: 31-dec-26)"), "{out}");
-    assert_eq!(first_line_of(&sb, &["mark", "1"]), "Marked task as done: 1:");
+    assert_eq!(first_line_of(&sb, &["mark", "1"]), "Marked done: 1");
     assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Edited task: 1:");
     assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Task unchanged: 1:");
 }
@@ -7121,14 +7121,14 @@ fn r27_deleting_a_task_tells_who_depended_on_it() {
     let out = sb.cmd().args(["rm", "1", "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
     let said = stdout_of(&out);
-    assert!(said.contains("Task 3 no longer depends on 1."), "{said}");
-    assert!(said.contains("Task 4 no longer depends on 1."), "{said}");
+    assert!(said.contains("Task 3 no longer depends on 1\n"), "{said}");
+    assert!(said.contains("Task 4 no longer depends on 1\n"), "{said}");
     assert!(!said.contains("Task 5"), "{said}");
     assert_eq!(after_of(&db_tasks(&sb), 3), [2]);
 
     let out = sb.cmd().args(["rm", "done", "--yes"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Task 3 no longer depends on 2."), "{}", stdout_of(&out));
+    assert!(stdout_of(&out).contains("Task 3 no longer depends on 2\n"), "{}", stdout_of(&out));
     assert!(after_of(&db_tasks(&sb), 3).is_empty());
 
     // A task with no dependents is deleted as before, nothing more said.
@@ -7149,8 +7149,8 @@ fn r27_the_delete_question_names_who_depends_on_the_task() {
         return;
     };
     let screen = String::from_utf8_lossy(&run.screen);
-    assert!(screen.contains("Delete task 1 (tasks 3, 5 depend on it):"), "{screen}");
-    assert!(screen.contains("Delete task 3 (task 6 depends on it):"), "{screen}");
+    assert!(screen.contains("Delete: 1 (tasks 3, 5 depend on it)\r\n"), "{screen}");
+    assert!(screen.contains("Delete: 3 (task 6 depends on it)\r\n"), "{screen}");
     assert_eq!(db_tasks(&sb).len(), 4);
 }
 
@@ -7823,7 +7823,7 @@ fn r30_the_delete_question_takes_y_alone() {
             return;
         };
         assert_eq!(run.code, Some(0));
-        assert!(String::from_utf8_lossy(&run.screen).contains("Canceled deletion of task"));
+        assert!(String::from_utf8_lossy(&run.screen).contains("Canceled deletion: 1\r\n"));
     }
     assert_eq!(db_tasks(&sb).len(), 1);
     let Some(_) = sb.in_pty(&["rm", "1"], b"y/N", &[(200, b"y")], false) else {

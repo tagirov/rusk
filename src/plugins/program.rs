@@ -352,10 +352,11 @@ fn ids(answer: &[u8], who: &str) -> Result<Vec<TaskId>> {
     Ok(ids)
 }
 
-/// `line` as an error quotes it.
+/// `line` as an error quotes it: in one line, whatever is in it.
 fn beginning(line: &str) -> String {
     const SHOWN_CHARS: usize = 40;
-    let line = escape(line);
+    let line = line.replace('\r', "\\r");
+    let line = escape(&line);
     let mut shown: String = line.chars().take(SHOWN_CHARS).collect();
     if shown.len() < line.len() {
         shown.push('…');
@@ -519,6 +520,7 @@ mod tests {
             ("-1\n", "\"-1\""),
             ("+1\n", "\"+1\""),
             ("\x1b[31m1\n", "\"\\x1b[31m1\""),
+            ("1\r2\n", "\"1\\r2\""),
         ] {
             let error = read(answer).unwrap_err();
             assert_eq!(error, format!("rusk-list-foo printed {quoted}, which is no task id; nothing was listed"));

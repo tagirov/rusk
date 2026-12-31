@@ -142,6 +142,31 @@ fn exit_if_unknown_command(cmd: &clap::Command, args: &[std::ffi::OsString]) {
     }
 }
 
+/// An option `rusk` does not have, in the place of the COMMAND: clap's tip is
+/// to write `--` before it, which makes an ID of it, and an ID it cannot be.
+/// As `rusk` is `rusk list`, it may well be one of that command's
+/// (`rusk --todo`, `rusk -c`): then the tip says so.
+fn point_to_list(cmd: &clap::Command, args: &[std::ffi::OsString], err: &mut clap::Error) {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let Some(ContextValue::String(option)) = err.get(ContextKind::InvalidArg) else {
+        return;
+    };
+    let mut leading = args.iter().skip(1).map_while(|arg| arg.to_str().filter(|arg| arg.starts_with('-')));
+    if err.kind() != ErrorKind::UnknownArgument || !leading.any(|arg| arg == option) {
+        return;
+    }
+    let is_it = |arg: &clap::Arg| {
+        arg.get_long().is_some_and(|long| option.strip_prefix("--") == Some(long))
+            || arg.get_short().is_some_and(|short| *option == format!("-{short}"))
+    };
+    let of_list = cmd.find_subcommand("list").is_some_and(|list| list.get_arguments().any(is_it));
+    let tip = of_list.then(|| format!("did you mean `rusk list {option}`?"));
+    err.remove(ContextKind::Suggested);
+    if let Some(tip) = tip {
+        err.insert(ContextKind::Suggested, ContextValue::StyledStrs(vec![tip.into()]));
+    }
+}
+
 /// `rusk add --json`: the tasks on standard input, one JSON object per line
 /// (what `rusk <IDS> --json` prints), read and checked before the database
 /// is opened.
@@ -201,7 +226,7 @@ fn run() -> Result<()> {
     ));
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let (cmd, list_flags) = cli_command(&args);
+    let (mut cmd, list_flags) = cli_command(&args);
 
     // A program on PATH that is a command: everything after its name is its
     // own to read. The warnings about the config are left to the rusk it may
@@ -220,7 +245,13 @@ fn run() -> Result<()> {
     }
 
     exit_if_unknown_command(&cmd, &args);
-    let matches = cmd.get_matches();
+    let matches = match cmd.try_get_matches_from_mut(&args) {
+        Ok(matches) => matches,
+        Err(mut err) => {
+            point_to_list(&cmd, &args, &mut err);
+            err.exit()
+        }
+    };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // What the completion scripts ask at a Tab after `rusk list`: the

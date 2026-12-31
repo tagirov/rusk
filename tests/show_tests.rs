@@ -96,6 +96,28 @@ fn a_mistyped_command_is_still_an_unknown_command() {
     }
 }
 
+/// `rusk` is `rusk list`, so an option of that command is typed without it.
+/// Clap's own tip was to write `--` before it, which makes a wrong ID of it.
+#[test]
+fn an_option_of_list_without_the_command_is_told_where_it_belongs() {
+    let sb = source();
+    let said = |args: &[&str]| {
+        let out = sb.cmd().env("PATH", "").args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        stderr_of(&out)
+    };
+    assert!(said(&["-c"]).contains("did you mean `rusk list -c`?"), "{}", said(&["-c"]));
+    let after_json = said(&["--json", "--compact"]);
+    assert!(after_json.contains("did you mean `rusk list --compact`?"), "{after_json}");
+    #[cfg(feature = "keywords")]
+    assert!(said(&["--todo"]).contains("did you mean `rusk list --todo`?"), "{}", said(&["--todo"]));
+    let unknown = said(&["--nonsense"]);
+    assert!(unknown.contains("unexpected argument '--nonsense'") && !unknown.contains("tip:"), "{unknown}");
+    // Of another command it may be a value: a task's text, say.
+    let to_add = said(&["add", "--compact"]);
+    assert!(to_add.contains("use '-- --compact'"), "{to_add}");
+}
+
 #[test]
 fn a_wrong_id_list_is_an_error_before_the_database() {
     let sb = source();

@@ -190,19 +190,9 @@ pub struct Saved {
 
 impl Saved {
     /// "3 minutes ago", for the restore prompt. `None` when the draft
-    /// carries no readable timestamp.
+    /// carries no readable timestamp, or one that is still to come.
     pub fn age(&self) -> Option<String> {
-        let saved_at = self.saved_at?;
-        let seconds = chrono::Local::now()
-            .signed_duration_since(saved_at)
-            .num_seconds()
-            .max(0);
-        Some(match seconds {
-            0..=90 => "just now".to_string(),
-            s if s < 90 * 60 => format!("{} minutes ago", s / 60),
-            s if s < 36 * 3600 => format!("{} hours ago", s / 3600),
-            s => format!("{} days ago", s / 86400),
-        })
+        crate::backend::ago(self.saved_at?.into())
     }
 
     /// The first line, shortened, for the restore prompt.
@@ -465,6 +455,13 @@ mod tests {
         };
         assert_eq!(fresh.age().as_deref(), Some("5 minutes ago"));
         assert_eq!(fresh.preview(), "a fairly long first line that will not f…");
+        let aged = |seconds| Saved {
+            text: String::new(),
+            saved_at: Some(chrono::Local::now() - chrono::Duration::seconds(seconds)),
+        };
+        let age = aged(90).age().unwrap();
+        assert!(age.ends_with(" seconds ago"), "{age}");
+        assert_eq!(aged(-3_600).age(), None);
 
         let undated = Saved { text: "short".to_string(), saved_at: None };
         assert_eq!(undated.age(), None);

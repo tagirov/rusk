@@ -36,6 +36,7 @@ tests/
 ├── id_list_tests.rs                # Task id lists on the command line (parse_id_list, split_leading_ids, parse_id_args, parse_edit_args)
 ├── persistence_tests.rs            # Data persistence and save/load tests
 ├── restore_tests.rs                # Backup restore functionality tests
+├── last_tests.rs                   # rusk last: the time, what changed since the backup, files left as they are
 ├── find_tests.rs                   # Search in the interactive editor (Ctrl+F, F3), in a pty
 ├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
@@ -92,6 +93,12 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   warning that the next save replaces it.
 - **`restore_tests.rs`**: backup file creation, restore from backup, backup
   file naming, restore error handling.
+- **`last_tests.rs`**: `rusk last` through the binary, word for word: the time
+  and its age, what it says after each command, many changed tasks, a backup
+  that is old, equal, missing or damaged, and that no file is made or changed.
+  The databases get their age with `File::set_modified`. The comparison of
+  two lists is unit-tested in `src/cli/last.rs`; SQLite and remote databases,
+  which a debug binary cannot be pointed at, in `src/backend/mod.rs`.
 
 ### Paths and environment
 

@@ -27,7 +27,7 @@
 //! makes of the committed database.
 
 use super::file::Change;
-use super::{ChangeFn, NotBegun, StaleDatabase, Updated};
+use super::{BackupFor, ChangeFn, NotBegun, StaleDatabase, Updated};
 use crate::model::{Task, TaskId};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
@@ -310,8 +310,8 @@ impl std::error::Error for SqliteCause {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Doing {
     Reading,
-    /// Reading a `.backup` copy for `rusk restore`.
-    ReadingBackup,
+    /// Reading a `.backup` copy.
+    ReadingBackup(BackupFor),
     /// Only here is "nothing was saved" worth saying.
     Saving,
 }
@@ -343,7 +343,7 @@ fn explain(error: rusqlite::Error, step: &str, at: At<'_>) -> anyhow::Error {
     let path = at.path.display();
     let (what, nothing_saved) = match at.doing {
         Doing::Reading => ("database", ""),
-        Doing::ReadingBackup => ("backup", ""),
+        Doing::ReadingBackup(_) => ("backup", ""),
         Doing::Saving => ("database", "; nothing was saved"),
     };
     match error.code() {
@@ -355,9 +355,9 @@ fn explain(error: rusqlite::Error, step: &str, at: At<'_>) -> anyhow::Error {
         Some(NotADatabase | DatabaseCorrupt) => match at.doing {
             // "Restore the last backup" would point at the very file that
             // failed.
-            Doing::ReadingBackup => anyhow::anyhow!(
-                "the backup '{path}' is not a valid SQLite database ({error}); \
-                 refusing to replace the database with it"
+            Doing::ReadingBackup(purpose) => anyhow::anyhow!(
+                "the backup '{path}' is not a valid SQLite database ({error}){}",
+                purpose.refusal()
             ),
             Doing::Reading | Doing::Saving => anyhow::Error::new(Rejected {
                 path: at.path.to_path_buf(),
@@ -450,17 +450,40 @@ fn upgrade_schema(tx: &Connection, layout: &Layout, at: At<'_>) -> Result<()> {
     stamp_header(tx, at)
 }
 
+/// The file SQLite names its sidecars after: the real one, not a link to it.
+fn real_file(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The write-ahead log of the database at `path` when it holds anything: an
+/// empty one is there while any program has the database open.
+pub(super) fn filled_wal(path: &Path) -> Option<PathBuf> {
+    let wal = with_suffix(&real_file(path), "-wal");
+    std::fs::metadata(&wal).is_ok_and(|meta| meta.len() > 0).then_some(wal)
+}
+
 /// The committed database as one self-contained file, made by SQLite from
 /// inside a transaction of `conn`: what is committed only in a WAL is in
-/// it too. The header is switched to the rollback journal (bytes 18 and 19,
-/// the file format versions: 2 is WAL), so the copy is read without a WAL
-/// of its own.
+/// it too. The header is switched to the rollback journal, so the copy is
+/// read without a WAL of its own.
 fn image(conn: &Connection, at: At<'_>) -> Result<Vec<u8>> {
     let mut image = serialized(conn).map_err(at.failed("Failed to copy the database"))?;
+    without_wal(&mut image);
+    Ok(image)
+}
+
+/// Switches the header of a database `image` from the WAL to the rollback
+/// journal (bytes 18 and 19, the file format versions: 2 is WAL).
+fn without_wal(image: &mut [u8]) {
     if image.get(18..20) == Some(&[2, 2]) {
         image[18..20].copy_from_slice(&[1, 1]);
     }
-    Ok(image)
 }
 
 /// SQLite's own copy of the database. `Connection::serialize` wants the
@@ -601,13 +624,13 @@ impl SqliteBackend {
         let (application_id, version) = header(conn, at)?;
         // The header holds 32 bits; SQLite hands them over signed.
         let id = application_id as u32;
-        let backup = at.doing == Doing::ReadingBackup;
         if application_id == APPLICATION_ID && version > SCHEMA_VERSION {
-            if backup {
+            if let Doing::ReadingBackup(purpose) = at.doing {
                 bail!(
                     "the backup '{}' was written by a newer rusk (schema {version}; this rusk \
-                     knows schema {SCHEMA_VERSION}); refusing to replace the database with it",
-                    self.path.display()
+                     knows schema {SCHEMA_VERSION}){}",
+                    self.path.display(),
+                    purpose.refusal()
                 );
             }
             bail!(
@@ -617,12 +640,12 @@ impl SqliteBackend {
             );
         }
         if application_id != 0 && application_id != APPLICATION_ID {
-            if backup {
+            if let Doing::ReadingBackup(purpose) = at.doing {
                 bail!(
                     "the backup '{}' belongs to another program (its application id is \
-                     {id:#010x}): it is not a rusk database; refusing to replace the database \
-                     with it",
-                    self.path.display()
+                     {id:#010x}): it is not a rusk database{}",
+                    self.path.display(),
+                    purpose.refusal()
                 );
             }
             bail!(
@@ -681,15 +704,37 @@ impl SqliteBackend {
     /// written into it and then "restore" zero tasks over a healthy
     /// database.)
     pub fn load_backup(&self) -> Result<Vec<Task>> {
-        let at = self.at(Doing::ReadingBackup);
+        let at = self.at(Doing::ReadingBackup(BackupFor::Restoring));
         let conn = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(at.failed("Failed to open the file"))?;
+        self.read_backup(&conn, BackupFor::Restoring)
+    }
+
+    /// Reads a `.backup` copy for `rusk last`, as strictly as
+    /// [`load_backup`](Self::load_backup) but from memory: SQLite never
+    /// opens the file, so it takes no lock on it and puts no `-wal` or
+    /// `-shm` beside a copy whose header asks for them.
+    pub(super) fn peek_backup(&self) -> Result<Vec<Task>> {
+        let at = self.at(Doing::ReadingBackup(BackupFor::Comparing));
+        let mut bytes = std::fs::read(&self.path)
+            .with_context(|| format!("Failed to read the backup '{}'", self.path.display()))?;
+        without_wal(&mut bytes);
+        let mut conn =
+            Connection::open_in_memory().map_err(at.failed("Failed to open a database in memory"))?;
+        conn.deserialize_read_exact(rusqlite::MAIN_DB, bytes.as_slice(), bytes.len(), true)
+            .map_err(at.failed("Failed to read the file"))?;
+        self.read_backup(&conn, BackupFor::Comparing)
+    }
+
+    /// The tasks of the `.backup` copy that `conn` has open.
+    fn read_backup(&self, conn: &Connection, purpose: BackupFor) -> Result<Vec<Task>> {
+        let at = self.at(Doing::ReadingBackup(purpose));
         // What the header says first: a backup of a later schema may have
         // no `tasks` table at all.
-        self.check_header(&conn, at)?;
+        self.check_header(conn, at)?;
         let has_tasks_table = conn
             .prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks' COLLATE NOCASE",
@@ -698,9 +743,9 @@ impl SqliteBackend {
             .map_err(at.failed("Failed to look for the tasks table"))?;
         if !has_tasks_table {
             bail!(
-                "the backup '{}' has no tasks table: it is not a rusk database; \
-                 refusing to replace the database with it",
-                self.path.display()
+                "the backup '{}' has no tasks table: it is not a rusk database{}",
+                self.path.display(),
+                purpose.refusal()
             );
         }
         // The copy was taken from a live file: make sure it is not a torn
@@ -710,13 +755,13 @@ impl SqliteBackend {
             .map_err(at.failed("Failed to check the integrity"))?;
         if integrity != "ok" {
             bail!(
-                "the backup '{}' fails the SQLite integrity check ({integrity}); \
-                 refusing to replace the database with it",
-                self.path.display()
+                "the backup '{}' fails the SQLite integrity check ({integrity}){}",
+                self.path.display(),
+                purpose.refusal()
             );
         }
-        let columns = columns(&conn).map_err(at.failed("Failed to inspect the tasks table"))?;
-        self.read_tasks(&conn, columns, at)
+        let columns = columns(conn).map_err(at.failed("Failed to inspect the tasks table"))?;
+        self.read_tasks(conn, columns, at)
     }
 
     /// For `rusk restore` over a database that failed to load: when SQLite
@@ -745,13 +790,7 @@ impl SqliteBackend {
             expected: Expected::Unchecked,
             file: None,
         };
-        // SQLite names the sidecars after the real file, not after a link.
-        let real = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-        let with_suffix = |path: &Path, suffix: &str| {
-            let mut name = path.as_os_str().to_os_string();
-            name.push(suffix);
-            PathBuf::from(name)
-        };
+        let real = real_file(&self.path);
         const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
         for suffix in SIDECARS {
             let sidecar = with_suffix(&real, suffix);
@@ -779,10 +818,29 @@ impl SqliteBackend {
     }
 
     pub(super) fn read(&self) -> Result<super::Loaded> {
+        self.read_and(|_| ())
+    }
+
+    /// [`load`](Self::load) for `rusk last`: a WAL that holds something stays
+    /// as it is, also when the tasks cannot be read. Otherwise the last
+    /// connection to close moves it into the file, whose time is then no
+    /// longer that of the last change, the very thing the command is asked for.
+    pub(super) fn peek(&self) -> Result<Vec<Task>> {
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        let leave_wal = |conn: &Connection| {
+            if filled_wal(&self.path).is_some() {
+                let _ = conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+            }
+        };
+        Ok(self.read_and(leave_wal)?.tasks)
+    }
+
+    /// `opened` gets the connection before anything is read through it.
+    fn read_and(&self, opened: impl FnOnce(&Connection)) -> Result<super::Loaded> {
         let mut session = self.session();
         // Not there at all is an empty database to be; a file that cannot
         // even be looked at (no permission on its directory) is an error.
-        if !super::exists(&self.path)? {
+        if !super::exists(&self.path, "database file")? {
             *session = Session {
                 conn: None,
                 expected: Expected::Missing,
@@ -795,6 +853,7 @@ impl SqliteBackend {
         }
         let at = self.at(Doing::Reading);
         let conn = self.open(Doing::Reading)?;
+        opened(&conn);
         // One read transaction: the version belongs to exactly the snapshot
         // the tasks are read from.
         let (tasks, version) = {
@@ -908,7 +967,11 @@ impl SqliteBackend {
             })
             .collect::<Result<Vec<_>>>()
             .with_context(not_a_task)?;
-        super::normalized(tasks, &self.path.display().to_string())
+        let location = self.path.display().to_string();
+        match at.doing {
+            Doing::ReadingBackup(purpose) => purpose.normalized(tasks, &location),
+            Doing::Reading | Doing::Saving => super::normalized(tasks, &location),
+        }
     }
 
     /// Replaces the table with `tasks`, unless another connection committed
@@ -1261,14 +1324,15 @@ mod tests {
             assert!(rejected.is::<Rejected>(), "{rejected}");
             assert!(rejected.to_string().contains("rusk restore"), "{rejected}");
             // Not for the backup itself: restoring is what just failed.
-            let backup = explain(failure(code), "step", at(Doing::ReadingBackup));
+            let backup = explain(failure(code), "step", at(Doing::ReadingBackup(BackupFor::Restoring)));
             assert!(!backup.is::<Rejected>(), "{backup}");
             assert!(!format!("{backup:#}").contains("rusk restore"), "{backup:#}");
             assert!(format!("{backup:#}").contains("the backup '/a/tasks.db'"), "{backup:#}");
         }
 
         // A locked backup is locked, not "not a database".
-        let backup = explain(failure(rusqlite::ffi::SQLITE_BUSY), "step", at(Doing::ReadingBackup));
+        let backup =
+            explain(failure(rusqlite::ffi::SQLITE_BUSY), "step", at(Doing::ReadingBackup(BackupFor::Restoring)));
         assert!(backup.to_string().contains("the backup '/a/tasks.db' is locked"), "{backup}");
 
         // SQLite's own message for a file it cannot open is the path again.

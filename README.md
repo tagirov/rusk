@@ -37,6 +37,7 @@
   - [Deleting](#deleting)
   - [Several tasks at once](#several-tasks-at-once)
   - [Interactive editor](#interactive-editor)
+  - [Last change](#last-change)
   - [Plugins](#plugins)
   - [Aliases](#aliases)
 - [Web UI and sync](#web-ui-and-sync)
@@ -364,6 +365,30 @@ rusk edit 1         # edit the text and the due date on the first line
 rusk edit 1,2,3     # several tasks in one session
 ```
 
+### Last change
+
+`rusk last` says when the database was last changed, and what the last save
+changed:
+
+```
+$ rusk last
+Last change: 31-12-2026 16:20 (5 minutes ago)
+Edited: 7
+Edited date: 7 (14-jan-27)
+    pay the rent
+```
+
+- It compares the tasks with the `.backup` that every save keeps, and changes
+  nothing. To go back to that backup, run `rusk restore`.
+- Up to five changed tasks are shown with their text, more of them as lists
+  of ids.
+- `rusk edit 1,2,3` in the editor saves each task on its own: `rusk last`
+  tells of the last one.
+- It needs a database on this machine, not one over ssh or http(s).
+
+What it says when the backup is not of the last save is in
+[STORAGE.md](STORAGE.md#last-change).
+
 ### Plugins
 
 A program of your own adds a command or a way to order the list, in any
@@ -387,6 +412,7 @@ are a plugin that is built in. How to write one, with an example of each:
 | `mark` | `m` |
 | `edit` | `e` |
 | `rm` | — |
+| `last` | — |
 | `restore` | `r` |
 | `gen` | `g` |
 | `search` | `s` |
@@ -532,6 +558,7 @@ Details in [STORAGE.md](STORAGE.md#remote-and-git-backed-databases).
 - Every save first copies the previous database to a `.backup` sibling
   (`tasks.json.backup`; `backup = false` turns this off). `rusk restore`
   brings it back, and keeps what it replaces as `.before_restore`.
+  `rusk last` shows what has changed since.
 - Every file is replaced atomically: temp file, fsync, rename. A crash, a
   full disk or a parallel `rusk` leaves the old content or the new one,
   never a truncated file.

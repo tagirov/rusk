@@ -2049,6 +2049,33 @@ fn r9_restore_refuses_a_zero_length_backup_in_every_format() {
     }
 }
 
+/// Nor is a device a backup: it has no length either, and reading one gives
+/// nothing (or never ends).
+#[test]
+#[cfg(unix)]
+fn restore_refuses_a_device_in_place_of_the_backup() {
+    #[allow(unused_mut)] // no optional format may be compiled in
+    let mut names = vec!["tasks.json", "tasks.csv"];
+    #[cfg(feature = "fmt-markdown")]
+    names.push("tasks.md");
+    #[cfg(feature = "fmt-todotxt")]
+    names.push("tasks.txt");
+    #[cfg(feature = "fmt-ndjson")]
+    names.push("tasks.ndjson");
+
+    for name in names {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        let b = backend(&path);
+        b.save(&[task(1, "healthy one"), task(2, "healthy two")]).unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.path().join(format!("{name}.backup"))).unwrap();
+
+        let error = b.restore_from_backup().unwrap_err().to_string();
+        assert!(error.contains("is empty (zero bytes)"), "{name}: {error}");
+        assert_eq!(backend(&path).load().unwrap().len(), 2, "{name}");
+    }
+}
+
 /// The other side of №56: a backup that holds a real empty database (a CSV
 /// header without rows here) is a state like any other.
 #[test]
@@ -5219,7 +5246,7 @@ fn r19_help_offers_only_what_this_build_has() {
         stdout_of(&out)
     };
     let root = help(&[]);
-    let all = format!("{root}{}{}", help(&["add"]), help(&["edit"]));
+    let all = format!("{root}{}{}{}", help(&["add"]), help(&["edit"]), help(&["last"]));
     let del = help(&["rm"]);
     let list = help(&["list"]);
     for (built, text, words) in [

@@ -3,6 +3,7 @@ mod dialogs;
 mod editor;
 mod formatter;
 mod handlers;
+mod last;
 pub(crate) mod report;
 
 pub struct HandlerCLI;

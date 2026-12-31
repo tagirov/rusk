@@ -49,7 +49,7 @@ src/
 │   ├── ndjson.rs        # one JSON task per line (the db format with fmt-ndjson; the --json of list, <IDS> and add always)
 │   └── ics.rs           # iCalendar VTODO         [feature = "fmt-ics"]
 ├── backend/             # Storage backends, chosen by the shape of rusk_db
-│   ├── mod.rs           # Backend enum: resolve/parse, load/save/update, StaleDatabase, backup/restore
+│   ├── mod.rs           # Backend enum: resolve/parse, load/save/update, StaleDatabase, backup/restore, the backup beside the database (last_save)
 │   ├── file.rs          # Local file: load/save via atomic.rs under the writer lock, JSON corruption reports
 │   ├── sqlite.rs        # SQLite file             [feature = "backend-sqlite"]
 │   ├── http.rs          # rusk serve API client   [feature = "backend-http"]
@@ -72,6 +72,7 @@ src/
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
 │   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, restore
+│   ├── last.rs          # rusk last: what became of each task from the backup to now (differences, pure), and telling it
 │   ├── report.rs        # What a command says of tasks: `<What>: <ids>`, the words and their colors, id lists, counts
 │   ├── formatter.rs     # The list (format_task_list): rows as byte ranges (by cells), search highlight, compact row; ANSI stripping, terminal width
 │   ├── dialogs.rs       # Confirmation prompts (crossterm raw mode, only while a key is read)
@@ -120,6 +121,11 @@ cli/handlers
   ├── cli/formatter
   ├── cli/editor                   [feature = "interactive"]
   └── cli/dialogs                  [feature = "interactive"]
+
+cli/last
+  ├── backend     (Backend::last_save)
+  ├── storage     (Changes)
+  └── cli/report, cli/formatter
 
 cli/report
   └── cli/formatter                (the text below a report)
@@ -523,6 +529,26 @@ Two kinds of destination are told apart:
   `<db>.before_restore[.N]` (never overwriting an earlier copy) and then
   puts the backup in place: a file atomically and byte for byte, a separate
   commit with `git_backend`, SQLite through a transaction.
+- `rusk last` compares the database with the backup
+  (`Backend::last_save`). It reads the backup through the loader of
+  `restore`, for a purpose of its own (`BackupFor`): the errors do not talk
+  of replacing the database, and what the reading mended is not reported.
+  - The times of the files are taken before any is opened, and the backup is
+    read before the database: a save in between then shows up as a change
+    too many, not as "nothing differs". Nothing waits for a save that has
+    made its backup and is still writing the database: for that moment the
+    two are equal, as they stay when the save fails.
+  - Two files up to 5 s apart are of one save (`are_one_save`), and what
+    differs is what it changed. Further apart, the time of the backup is
+    named. (The warning of `restore` about an old backup allows a minute: it
+    is about backups that are not refreshed.)
+  - Neither file is changed, and a file database is not locked. SQLite gets
+    the backup as an image in memory, so that no `-wal` or `-shm` appears
+    beside it. The database it opens as for any other command: it waits for
+    a writer that keeps readers out, and makes the `-shm` that belongs to a
+    filled WAL when it is missing. The WAL is left where it is when the
+    connection closes, also after a failed read (`SqliteBackend::peek`):
+    moved into the file, it would take the time of the last change with it.
 
 ### SQLite
 
@@ -852,6 +878,10 @@ looking at a snapshot:
   ids joined with `, ` and bold, no full stop. The text of a task stands
   below it where it is the news, painted as in the list
   (`HandlerCLI::text_block`). Nothing but an id or a count is bold.
+- `last` says of a task what the commands would have said, from the same
+  `report::What`, whose variants stand in the order they are told in. It names
+  removed tasks by id and gives a date or dependencies in parentheses after
+  the id: it answers a question, and nobody has just typed them.
 - `mark` names what its flag became (done, undone, priority set, priority
   removed), a line and the text for every task.
 - `rm` asks about every task first and speaks after the last question: what

@@ -14,7 +14,7 @@
 //! [`save`]: FileBackend::save
 //! [`update`]: FileBackend::update
 
-use super::{ChangeFn, NotBegun, StaleDatabase, Updated, warn_yellow};
+use super::{BackupFor, ChangeFn, NotBegun, StaleDatabase, Updated, warn_yellow};
 use crate::atomic::{self, Replaced};
 use crate::codec::DbFormat;
 use crate::lock::{self, WriterLock};
@@ -32,8 +32,18 @@ enum Reading {
     /// The database at first sight. What makes no sense then is looked at
     /// again before anything is said about it, see [`FileBackend::read`].
     FirstLook,
-    /// The `.backup` copy, for `rusk restore`.
-    Backup,
+    /// The `.backup` copy.
+    Backup(BackupFor),
+}
+
+impl Reading {
+    /// What the file is called in a message.
+    fn what(self) -> &'static str {
+        match self {
+            Reading::Database | Reading::FirstLook => "database file",
+            Reading::Backup(_) => "backup",
+        }
+    }
 }
 
 /// Why the database file is being written.
@@ -134,7 +144,7 @@ impl FileBackend {
     }
 
     fn read_as(&self, reading: Reading) -> Result<(Vec<Task>, Seen)> {
-        let Some(data) = self.read_text()? else {
+        let Some(data) = self.read_text(reading)? else {
             return Ok((Vec::new(), Seen::Missing));
         };
         let tasks = self.records(&data, reading)?;
@@ -149,7 +159,7 @@ impl FileBackend {
     /// directory in its place, an I/O error — is an error, and so is a
     /// symbolic link pointing nowhere: read as an empty database, any of
     /// them would have the next save replace data that is still there.
-    fn read_file(&self) -> Result<Option<Vec<u8>>> {
+    fn read_file(&self, reading: Reading) -> Result<Option<Vec<u8>>> {
         match fs::read(&self.path) {
             Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -159,21 +169,21 @@ impl FileBackend {
                     // The link is there, its target is not (an unmounted
                     // disk, a moved file). Saving through it would create
                     // the target — somewhere the user no longer means.
-                    Ok(_) => Err(super::dangling_link(&self.path)),
+                    Ok(_) => Err(super::dangling_link(&self.path, reading.what())),
                 }
             }
-            Err(e) => Err(anyhow::Error::new(e).context(self.failed_to("read"))),
+            Err(e) => Err(anyhow::Error::new(e).context(self.not_read(reading))),
         }
     }
 
     /// The file as text, or `None` when there is no file. Every format is
     /// text; bytes that are no UTF-8 are as unreadable as a damaged file.
-    fn read_text(&self) -> Result<Option<String>> {
-        self.read_file()?
+    fn read_text(&self, reading: Reading) -> Result<Option<String>> {
+        self.read_file(reading)?
             .map(|bytes| {
                 String::from_utf8(bytes).map_err(|e| {
                     anyhow::anyhow!("not valid UTF-8: {}", e.utf8_error())
-                        .context(self.failed_to("read"))
+                        .context(self.not_read(reading))
                 })
             })
             .transpose()
@@ -193,7 +203,7 @@ impl FileBackend {
         }
         // Exactly what `load` sees, errors included: a database that cannot
         // be read must not be replaced on the assumption that it is gone.
-        let now = match self.read_file()? {
+        let now = match self.read_file(Reading::Database)? {
             None => Seen::Missing,
             Some(data) => Seen::Content(Fingerprint::of(&data)),
         };
@@ -228,17 +238,18 @@ impl FileBackend {
         }
     }
 
-    /// Reads a `.backup` copy for `rusk restore`: the tasks plus the raw
-    /// content they were decoded from. Stricter than [`load`]: a file that
-    /// is not a task list at all decodes to zero tasks in the lenient
-    /// formats, and must not replace a database.
+    /// Reads a `.backup` copy: the tasks plus the raw content they were
+    /// decoded from. Stricter than [`load`]: a file that is not a task list
+    /// at all decodes to zero tasks in the lenient formats, and must not
+    /// replace a database.
     ///
     /// [`load`]: Self::load
-    pub(super) fn load_backup(&self) -> Result<(Vec<Task>, String)> {
-        let Some(data) = self.read_text()? else {
+    pub(super) fn load_backup(&self, purpose: BackupFor) -> Result<(Vec<Task>, String)> {
+        let reading = Reading::Backup(purpose);
+        let Some(data) = self.read_text(reading)? else {
             bail!("No backup file found at '{}'", self.path.display());
         };
-        let tasks = self.records(&data, Reading::Backup)?;
+        let tasks = self.records(&data, reading)?;
         Ok((tasks, data))
     }
 
@@ -260,18 +271,28 @@ impl FileBackend {
                     self.path.display(),
                     self.format.name()
                 )),
-                Reading::Backup => bail!(
+                Reading::Backup(purpose) => bail!(
                     "no tasks were recognized in the backup '{}', and it is not an empty {} \
-                     database either; refusing to replace the database with it",
+                     database either{}",
                     self.path.display(),
-                    self.format.name()
+                    self.format.name(),
+                    purpose.refusal()
                 ),
             }
         }
-        super::normalized(records, &self.path.display().to_string())
+        let location = self.path.display().to_string();
+        match reading {
+            Reading::Backup(purpose) => purpose.normalized(records, &location),
+            Reading::Database | Reading::FirstLook => super::normalized(records, &location),
+        }
     }
 
-    /// Context for an I/O failure; the cause follows it in the chain.
+    /// Context for a failure to read; the cause follows it in the chain.
+    fn not_read(&self, reading: Reading) -> String {
+        format!("Failed to read the {} '{}'", reading.what(), self.path.display())
+    }
+
+    /// Context for an I/O failure of the database; the cause follows it.
     fn failed_to(&self, action: &str) -> String {
         format!("Failed to {action} the database file '{}'", self.path.display())
     }
@@ -285,7 +306,7 @@ impl FileBackend {
             // that fails during `rusk restore` must not be answered with
             // "restore from backup".)
             if self.format == DbFormat::Json
-                && reading != Reading::Backup
+                && !matches!(reading, Reading::Backup(_))
                 && let Some(decode_err) = e.downcast_ref::<serde_json::Error>()
             {
                 // serde_json stops at the first thing that is not a task
@@ -340,10 +361,7 @@ impl FileBackend {
                 anyhow::anyhow!(
                     "Failed to parse the {} {} at '{}': {e:#}",
                     self.format.name(),
-                    match reading {
-                        Reading::Database | Reading::FirstLook => "database file",
-                        Reading::Backup => "backup",
-                    },
+                    reading.what(),
                     self.path.display()
                 )
             }
@@ -370,7 +388,7 @@ impl FileBackend {
     /// it may be replaced is for the write to decide.
     fn encode(&self, tasks: &[Task]) -> Result<String> {
         let previous = if self.format.keeps_identities() {
-            self.read_text().ok().flatten()
+            self.read_text(Reading::Database).ok().flatten()
         } else {
             None
         };

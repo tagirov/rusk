@@ -299,6 +299,12 @@ fn run() -> Result<()> {
         return HandlerCLI::handle_restore(&mut restore_tm);
     }
 
+    // Looks at the files of the database before it opens them, and must not
+    // seed a debug database either.
+    if let Some(Command::Last) = &cli.command {
+        return HandlerCLI::handle_last();
+    }
+
     match cli.command {
         Some(Command::Add { json: true, .. }) => {
             // clap keeps TEXT, -d and -a away from --json: the tasks bring their own.
@@ -503,7 +509,7 @@ fn run() -> Result<()> {
             let tm = TaskManager::new()?;
             HandlerCLI::handle_list_tasks(tm.tasks(), config::config().compact)?;
         }
-        Some(Command::Restore) => unreachable!("handled before the database is loaded"),
+        Some(Command::Restore | Command::Last) => unreachable!("handled before the database is loaded"),
         #[cfg(feature = "web")]
         Some(Command::Gen { output }) => {
             let tm = TaskManager::new()?;

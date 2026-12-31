@@ -295,6 +295,30 @@ const EDIT_TEXT_HELP: &str = if cfg!(feature = "interactive") {
     "New text (the words after the IDS). Words after `--` are text as they are"
 };
 
+/// `$editor` is a sentence about the editor, for a build that has one.
+macro_rules! last_long_about {
+    ($editor:literal) => {
+        concat!(
+            "Show when the database was last changed, and what the last save changed: the \
+tasks as they are now against the backup (<database>.backup) that every save keeps. Up to five \
+tasks are shown with their text, more of them as a list of ids. A save is what one command stored",
+            $editor,
+            ". When the backup is not of the last save (`backup = false`, or the file was edited by hand \
+since), it says what time the changes count from. Nothing is changed, and \
+nothing restored: `rusk restore` does that. Local databases only: for an ssh or http(s) database \
+it says where the backup is.\n\n\
+Examples:\n  \
+rusk last"
+        )
+    };
+}
+
+const LAST_LONG_ABOUT: &str = if cfg!(feature = "interactive") {
+    last_long_about!(": in the editor (`rusk edit 1,2,3`) each task is a save of its own")
+} else {
+    last_long_about!("")
+};
+
 const LIST_LONG_ABOUT: &str = if cfg!(feature = "keywords") {
     "List all tasks with status, ID, date, and text. Running `rusk` without a subcommand does the \
 same. Use -c for a compact single-line view.\n\n\
@@ -530,6 +554,11 @@ rusk s --id protein"
         #[arg(long, help = "Print only the IDs of matching tasks, one per line")]
         id: bool,
     },
+    #[command(
+        about = "Show when the database was last changed, and what the last save changed",
+        long_about = LAST_LONG_ABOUT
+    )]
+    Last,
     #[command(
         visible_alias = "r",
         about = "Restore task database from the automatic backup (<database>.backup)",

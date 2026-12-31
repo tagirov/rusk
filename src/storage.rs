@@ -73,8 +73,8 @@ pub struct Copied {
     pub dropped: Vec<(TaskId, Vec<TaskId>)>,
 }
 
-/// What an edit changed in a task: judged against the task as the database
-/// had it at that moment, not by what was asked for.
+/// What is different in a task, an edit's work for one: judged against the
+/// task as the database had it at that moment, not by what was asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Changes {
     pub text: bool,
@@ -83,6 +83,15 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// What is different between two states of a task.
+    pub fn between(old: &Task, new: &Task) -> Self {
+        Self {
+            text: text_changes(&old.text, &new.text),
+            date: old.date != new.date,
+            after: deps_change(&old.after, &new.after),
+        }
+    }
+
     pub fn any(self) -> bool {
         self.text || self.date || self.after
     }

@@ -92,7 +92,7 @@ not take away a `db_token`). `RUSK_CONFIG=` is the exception, see above.
 | `git_backend` | bool | `false` | — | Commit every save of a local file database to a git repository in the database directory. See [`git_backend`](#git_backend) |
 | `no_color` | bool | `false` | `RUSK_NO_COLOR` / `NO_COLOR` | Disable ANSI colors, in `--help` and argument errors too. The config can only disable colors, never re-enable them over the environment. An empty `RUSK_NO_COLOR` / `NO_COLOR` means nothing |
 | `compact` | bool | `false` | — | Compact `rusk list` view by default. `-c` still forces it per run; `--no-compact` turns it off for one run |
-| `backup` | bool | `true` | — | Write a `.backup` copy next to the database on every save: locally, and on the remote for an ssh database. With `false` an existing `.backup` is neither refreshed nor removed: `rusk restore` still uses it and warns how old it is |
+| `backup` | bool | `true` | — | Write a `.backup` copy next to the database on every save: locally, and on the remote for an ssh database. With `false` an existing `.backup` is neither refreshed nor removed: `rusk restore` still uses it and warns how old it is, `rusk last` counts the changes from its time |
 | `web_host` | string | `127.0.0.1` | — | Bind address for `rusk serve` (see [WEB.md](WEB.md)). `localhost` binds 127.0.0.1 |
 | `web_port` | u16 | `7272` | — | Port for `rusk serve` |
 | `web_token` | string | — | — | Access token for `rusk serve`; required for non-loopback hosts. Printable ASCII without `;`; spaces inside are fine, spaces at the ends are not (it travels in a cookie and a header as it is) |
@@ -191,9 +191,9 @@ elements in the terminal's own foreground color until set; their style
 |---|---|---|
 | `error` | `red` | Error messages, the argument errors of the command line included |
 | `success` | `green` | What was done: "Added", "Edited", "Marked done", "Priority set" and the like; confirmation checkmarks; a valid value in an argument error |
-| `warning` | `yellow` | Warnings, "No tasks", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about; "no matches" in the editor's find line |
-| `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question |
-| `info` | `cyan` | The setup instructions of `rusk completions`, the section titles of the editor help (bold there) |
+| `warning` | `yellow` | Warnings, "No tasks", "No database yet", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about; "no matches" in the editor's find line |
+| `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question; in `rusk last` the age, and why there is nothing to compare |
+| `info` | `cyan` | The setup instructions of `rusk completions`, the section titles of the editor help (bold there), "Last change" and "Since the backup" of `rusk last` |
 | `emphasis` | terminal default | IDs and counts in reports and questions (always bold, like the ids of the list) |
 | `accent` | `#ffa500` | The questions of `rusk rm` and of the editor, "Removed" |
 | `list_header` | `blue` | The `id / date / task` header of `rusk list` |
@@ -212,7 +212,7 @@ elements in the terminal's own foreground color until set; their style
 | `hint` | terminal default | `[y/N]` prompt hints; the editor help's notes, rule and hint line (always dim) |
 | `editor_help` | terminal default | The editor help's title and key names (always bold) |
 | `editor_selection` | terminal default | The editor's selection, the current match of a search included: reverse video by default; a set color is its background |
-| `task_text` | terminal default | Task text in the list, the delete question and the reports of `add`, `edit` and `mark`; the text of the web page's tasks |
+| `task_text` | terminal default | Task text in the list, the delete question, the reports of `add`, `edit` and `mark` and `rusk last`; the text of the web page's tasks |
 | `task_done_text` | `dim` | The text of done tasks: faint in the terminal, as the web page fades it; `task_done_text = task_text` gives it the color of the open ones |
 | `editor_text` | terminal default | The text in the editor, and the query in its find line |
 | `web_bg`, `web_card`, `web_text`, `web_muted`, `web_border` | the page's own | The web page's surfaces: background, cards and inputs, text, secondary text, borders. Unset, the page keeps its own dark and light colors; set, a key colors both schemes. See [Web mapping](#web-mapping) |

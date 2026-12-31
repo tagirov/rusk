@@ -2,8 +2,8 @@
 
 Where rusk keeps your tasks and what it does to keep them safe: the database
 location, the file formats, remote and git-backed databases, backups,
-concurrent writers and `rusk restore`. The [README](README.md#storage) has
-the short version of each section.
+concurrent writers, `rusk last` and `rusk restore`. The
+[README](README.md#storage) has the short version of each section.
 
 - [Database location](#database-location)
   - [Debug builds](#debug-builds)
@@ -21,6 +21,7 @@ the short version of each section.
 - [Data safety](#data-safety)
   - [Automatic backups](#automatic-backups)
   - [Concurrent writers](#concurrent-writers)
+  - [Last change](#last-change)
   - [Restore](#restore)
 
 ## Database location
@@ -392,6 +393,52 @@ copy.
   of this. What it wrote is noticed up to the moment the file is replaced,
   and the change is applied to that; a window of well under a millisecond
   remains.
+
+### Last change
+
+```bash
+rusk last    # when the database was last changed, and what is different since the backup
+```
+
+The time is that of the database file, however it was changed: by a command,
+the web page, `rusk sync`, or an editor. For SQLite it is that of the `-wal`
+file when that is newer and holds anything.
+
+What changed is the difference between the tasks and the `.backup`, told in
+the words of the commands (`Added`, `Removed`, `Edited`, `Edited date`,
+`Edited dependencies`, `Marked done`, …). A task is known by its id. The order
+of the tasks in the file plays no part.
+
+- Up to five changed tasks: each with a line for everything that changed in
+  it and its text, of a removed task the text it had.
+- More than five: a line for every kind of change with the ids, the first 20
+  of them.
+
+A save makes the backup a moment before it replaces the database, so the
+difference is what the last save changed. (`rusk edit 1,2,3` in the editor
+makes a save for each task.) Below the time it may say something else:
+
+| Below the time | When |
+|---|---|
+| `Since the backup of 30-12-2026 10:00:` above the changes | The backup and the database are more than five seconds apart (as after a change by hand), or `backup = false`: the changes may be of several saves |
+| `Nothing differs from the backup of 30-12-2026 10:00` | Both hold the same tasks, as after `rusk restore` |
+| `No backup to compare with` | The database has been saved only once, or never with `backup` on |
+| `The backup cannot be read: …` | It is damaged, or not a task list |
+
+Two differences are told as of the last save although they are not:
+
+- Changes made by hand within five seconds of a save are told together with
+  it.
+- An empty list is an empty file in Markdown, todo.txt and NDJSON, and such a
+  file [is never backed up](#automatic-backups). A save within five seconds of
+  `rusk rm all`, as in a script, is therefore compared with the tasks that
+  were there before it.
+
+`rusk last` changes neither the database nor the backup and restores nothing.
+A database that is not there yet is not made (`No database yet: …`). A SQLite
+database is read through SQLite: it may wait for a writer, and beside a `-wal`
+that holds something a missing `-shm` is made. It needs a local
+database: for one over ssh or http(s) it says where the backup is.
 
 ### Restore
 

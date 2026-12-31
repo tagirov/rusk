@@ -68,6 +68,38 @@ pub(crate) fn normalized(mut tasks: Vec<Task>, location: &str) -> Result<Vec<Tas
     Ok(tasks)
 }
 
+/// What a `.backup` is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupFor {
+    /// `rusk restore`, which puts it in place of the database.
+    Restoring,
+    /// `rusk last`, which only looks at it.
+    Comparing,
+}
+
+impl BackupFor {
+    /// How the refusal of a file that is no backup ends.
+    fn refusal(self) -> &'static str {
+        match self {
+            BackupFor::Restoring => "; refusing to replace the database with it",
+            BackupFor::Comparing => "",
+        }
+    }
+
+    /// [`normalized`], with a word about the repairs only for a backup that
+    /// becomes the database: what is wrong in one that stays where it is
+    /// needs no advice, the database has been saved since.
+    fn normalized(self, mut tasks: Vec<Task>, location: &str) -> Result<Vec<Task>> {
+        match self {
+            BackupFor::Restoring => normalized(tasks, location),
+            BackupFor::Comparing => {
+                crate::model::normalize(&mut tasks)?;
+                Ok(tasks)
+            }
+        }
+    }
+}
+
 /// `git_backend = true` commits a file database on this machine; `what`
 /// is not one, and is not committed — said rather than done in silence
 /// (review of R22).
@@ -500,23 +532,111 @@ impl Backend {
     /// Reads the `.backup` sibling the strict way (see the backends'
     /// `load_backup`): the file is not modified, and one that is not a task
     /// database is an error rather than "zero tasks".
-    fn load_backup(&self, path: PathBuf) -> Result<BackupContent> {
+    fn load_backup(&self, path: PathBuf, purpose: BackupFor) -> Result<BackupContent> {
         match self {
             Backend::File(_) => {
-                let (tasks, raw) = file::FileBackend::new(path)?.load_backup()?;
+                let (tasks, raw) = file::FileBackend::new(path)?.load_backup(purpose)?;
                 Ok(BackupContent {
                     tasks,
                     raw: Some(raw.into_bytes()),
                 })
             }
             #[cfg(feature = "backend-sqlite")]
-            Backend::Sqlite(_) => Ok(BackupContent {
-                tasks: sqlite::SqliteBackend::new(path).load_backup()?,
-                raw: None,
-            }),
+            Backend::Sqlite(_) => {
+                let backup = sqlite::SqliteBackend::new(path);
+                let tasks = match purpose {
+                    BackupFor::Restoring => backup.load_backup()?,
+                    BackupFor::Comparing => backup.peek_backup()?,
+                };
+                Ok(BackupContent { tasks, raw: None })
+            }
             #[cfg(any(feature = "backend-http", feature = "backend-ssh"))]
             _ => bail!("remote databases have no local backup"),
         }
+    }
+
+    /// The database file, for a command that needs one on this machine. A
+    /// remote database is an error: both kinds do keep a `.backup`, and it
+    /// says where, instead of sending the user to look for a copy that may
+    /// not exist here; `over_ssh` and `over_http` say what to do there.
+    fn local_file(&self, command: &str, over_ssh: &str, over_http: &str) -> Result<&Path> {
+        if let Some(path) = self.local_path() {
+            return Ok(path);
+        }
+        #[cfg(feature = "backend-ssh")]
+        if let Backend::Ssh(b) = self {
+            bail!(
+                "`rusk {command}` needs a local database; the database is at {} — \
+                 the previous content is kept on the remote as '{}.backup', {over_ssh}",
+                self.describe(),
+                b.remote_path()
+            );
+        }
+        let _ = over_ssh;
+        bail!(
+            "`rusk {command}` needs a local database; the database is at {} — \
+             `rusk serve` keeps the backup next to the database it serves, {over_http}",
+            self.describe()
+        );
+    }
+
+    /// The database and its `.backup` side by side, for `rusk last`; `None`
+    /// when there is no database yet. Local backends only. Nothing is
+    /// restored or written, and nothing is locked for it.
+    pub(crate) fn last_save(&self) -> Result<Option<LastSave>> {
+        let db_path = self.local_file("last", "run `rusk last` there", "run `rusk last` on that machine")?;
+        if !exists(db_path, "database file")? {
+            return Ok(None);
+        }
+        let backup_path = aux_path(db_path, "backup");
+        // Before anything is opened: SQLite may tidy up its files on the way.
+        let at = self.changed_at(db_path);
+        let saved = modified(&backup_path);
+        // The backup first: a save in between replaces both, and then this
+        // tells its changes together with those of the save before. The other
+        // way round it would find the two equal. (They are, for the moment
+        // between the two writes of a save, and after one that failed there.)
+        let before = match exists(&backup_path, "backup") {
+            Ok(false) => PreviousState::NoBackup,
+            there => match there.and_then(|_| self.peek_backup(backup_path)) {
+                Ok(tasks) => PreviousState::Backup {
+                    tasks,
+                    saved,
+                    same_save: crate::config::config().backup
+                        && at.zip(saved).is_some_and(|(at, saved)| are_one_save(at, saved)),
+                },
+                Err(error) => {
+                    let cause = format!("{error:#}");
+                    PreviousState::Unreadable(cause.lines().next().unwrap_or_default().to_string())
+                }
+            },
+        };
+        let tasks = match self {
+            #[cfg(feature = "backend-sqlite")]
+            Backend::Sqlite(b) => b.peek()?,
+            _ => self.load()?,
+        };
+        Ok(Some(LastSave { at, tasks, before }))
+    }
+
+    /// The tasks of the `.backup` for `rusk last`. One of no bytes is none,
+    /// as for `rusk restore`.
+    fn peek_backup(&self, path: PathBuf) -> Result<Vec<Task>> {
+        if is_zero_length(&path) {
+            bail!("the file '{}' is empty (zero bytes)", path.display());
+        }
+        Ok(self.load_backup(path, BackupFor::Comparing)?.tasks)
+    }
+
+    /// When the database changed last. What SQLite has committed may be in
+    /// the `-wal` beside the file only.
+    fn changed_at(&self, db_path: &Path) -> Option<SystemTime> {
+        let file = modified(db_path);
+        #[cfg(feature = "backend-sqlite")]
+        if let Backend::Sqlite(_) = self {
+            return file.max(sqlite::filled_wal(db_path).and_then(|wal| modified(&wal)));
+        }
+        file
     }
 
     /// Replaces the database with its `.backup` sibling and returns the
@@ -530,31 +650,12 @@ impl Backend {
     /// `git_backend`, as a commit of its own), SQLite inside a transaction.
     /// The `.backup` itself is left as it is.
     pub fn restore_from_backup(&self) -> Result<Vec<Task>> {
-        let Some(db_path) = self.local_path() else {
-            // Both remote backends do keep a `.backup`, but neither can be
-            // restored from here — say where it is instead of sending the
-            // user to look for a copy that may not exist.
-            #[cfg(feature = "backend-ssh")]
-            if let Backend::Ssh(b) = self {
-                bail!(
-                    "`rusk restore` needs a local database; the database is at {} — \
-                     the previous content is kept on the remote as '{}.backup', \
-                     copy it over the database there",
-                    self.describe(),
-                    b.remote_path()
-                );
-            }
-            bail!(
-                "`rusk restore` needs a local database; the database is at {} — \
-                 `rusk serve` keeps the backup next to the database it serves, \
-                 restore it on that machine",
-                self.describe()
-            );
-        };
+        let db_path =
+            self.local_file("restore", "copy it over the database there", "restore it on that machine")?;
         let backup_path = aux_path(db_path, "backup");
         // "Not there" and "cannot be looked at" are different answers: an
         // unreadable directory must not be reported as a missing backup.
-        if !exists(&backup_path)? {
+        if !exists(&backup_path, "backup")? {
             bail!("No backup file found at '{}'", backup_path.display());
         }
         // Writers stay out from the look at the current database to its
@@ -573,7 +674,7 @@ impl Backend {
         // rusk never writes a zero-length backup (see `refresh_backup`), and
         // for the formats whose empty database is an empty file it could
         // not be told from the leftover of an interrupted copy.
-        if std::fs::metadata(&backup_path).is_ok_and(|meta| meta.len() == 0) {
+        if is_zero_length(&backup_path) {
             bail!(
                 "The backup file '{}' is empty (zero bytes); there is nothing to restore from",
                 backup_path.display()
@@ -581,7 +682,7 @@ impl Backend {
         }
         // Nothing has been touched yet, and the report says so (REVIEW
         // №101): the cause first, like the other refusals of a restore.
-        let backup = self.load_backup(backup_path.clone()).map_err(|e| {
+        let backup = self.load_backup(backup_path.clone(), BackupFor::Restoring).map_err(|e| {
             anyhow::anyhow!("{e:#}; nothing was restored, the database is unchanged")
         })?;
         let saved = modified(&backup_path);
@@ -595,7 +696,7 @@ impl Backend {
         // then on the kept copy is the only one.
         #[cfg_attr(not(feature = "backend-sqlite"), allow(unused_mut))]
         let mut emptied = false;
-        if exists(db_path)? {
+        if exists(db_path, "database file")? {
             let current = match (self, &lock) {
                 (Backend::File(b), Some(turn)) => b.load_in_turn(turn),
                 _ => self.load(),
@@ -736,6 +837,31 @@ struct BackupContent {
     raw: Option<Vec<u8>>,
 }
 
+/// The database beside the state its last save replaced (see
+/// [`Backend::last_save`]).
+#[derive(Debug)]
+pub(crate) struct LastSave {
+    /// When the database changed last, where the filesystem says it.
+    pub(crate) at: Option<SystemTime>,
+    pub(crate) tasks: Vec<Task>,
+    pub(crate) before: PreviousState,
+}
+
+/// What the `.backup` tells of the state before the last save.
+#[derive(Debug)]
+pub(crate) enum PreviousState {
+    NoBackup,
+    /// Why it cannot be read, in one line.
+    Unreadable(String),
+    Backup {
+        tasks: Vec<Task>,
+        saved: Option<SystemTime>,
+        /// Made by the save that made the database what it is; otherwise the
+        /// database has changed since, no telling how often.
+        same_save: bool,
+    },
+}
+
 /// Copies the current database — its bytes, or `image` when there is one —
 /// to `<db>.before_restore`, or to the first free `<db>.before_restore.N`:
 /// a second `rusk restore` must not destroy the state the first one saved.
@@ -772,21 +898,22 @@ fn keep_before_restore(db_path: &Path, image: Option<&[u8]>) -> std::io::Result<
 /// look into and to an I/O error alike, and a database that cannot be
 /// reached is not a database that is gone. Nor is a symbolic link whose
 /// target is gone: `try_exists` follows the link and reports the target,
-/// while the link itself is there and a save would replace it.
-fn exists(path: &Path) -> Result<bool> {
+/// while the link itself is there and a save would replace it. `what` the
+/// file is, "database file" or "backup", is for the message about such a link.
+fn exists(path: &Path, what: &str) -> Result<bool> {
     let there = path
         .try_exists()
         .with_context(|| format!("Failed to look at '{}'", path.display()))?;
     if !there && std::fs::symlink_metadata(path).is_ok() {
-        return Err(dangling_link(path));
+        return Err(dangling_link(path, what));
     }
     Ok(there)
 }
 
 /// One wording for the link that points nowhere, wherever it turns up.
-pub(crate) fn dangling_link(path: &Path) -> anyhow::Error {
+pub(crate) fn dangling_link(path: &Path, what: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "The database file '{}' is a symbolic link that points to nothing \
+        "The {what} '{}' is a symbolic link that points to nothing \
          (is the target's filesystem mounted?)",
         path.display()
     )
@@ -809,10 +936,43 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn local_time(time: SystemTime) -> String {
+/// A device or a FIFO counts: it has no length, and must not be read as a
+/// backup. A directory, which some filesystems give none either, is for the
+/// read to report.
+fn is_zero_length(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0 && !meta.is_dir())
+}
+
+/// A date and time as the messages about a database and its backup give it.
+pub(crate) fn local_time(time: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(time)
         .format("%d-%m-%Y %H:%M")
         .to_string()
+}
+
+/// How long ago `time` was, in words. Nothing for a time still to come: a
+/// clock that was set back, a file from another machine.
+pub(crate) fn ago(time: SystemTime) -> Option<String> {
+    age(time, SystemTime::now())
+}
+
+fn age(time: SystemTime, now: SystemTime) -> Option<String> {
+    let age = now.duration_since(time).ok()?;
+    Some(match age.as_secs() {
+        0 => "just now".to_string(),
+        _ => format!("{} ago", describe_duration(age)),
+    })
+}
+
+/// Whether the database and its `.backup`, by their times, are of one save:
+/// it refreshes the backup moments before it replaces the database. The
+/// limit is short, for the two mistakes are not alike. Two saves taken for
+/// one make `rusk last` tell of the last save what the one before it did; a
+/// save on a slow disk taken for two makes it name the time of the backup,
+/// and that is right in any case.
+fn are_one_save(database: SystemTime, backup: SystemTime) -> bool {
+    const APART: Duration = Duration::from_secs(5);
+    database.duration_since(backup).unwrap_or_else(|e| e.duration()) <= APART
 }
 
 /// A save refreshes `.backup` moments before it replaces the database, so
@@ -994,6 +1154,170 @@ mod tests {
         }
     }
 
+    /// `rusk last` and `rusk restore` say where a remote database keeps its
+    /// backup, each in its own name, and contact nobody for it.
+    #[cfg(all(feature = "backend-ssh", feature = "backend-http"))]
+    #[test]
+    fn the_backup_of_a_remote_database_is_there() {
+        for (location, kept) in [
+            ("alex@vps:/srv/tasks.json", "kept on the remote as '/srv/tasks.json.backup'"),
+            ("https://tasks.example.com", "`rusk serve` keeps the backup"),
+        ] {
+            let b = Backend::parse(location).unwrap();
+            for (command, error) in [
+                ("last", b.last_save().map(|_| ()).unwrap_err()),
+                ("restore", b.restore_from_backup().map(|_| ()).unwrap_err()),
+            ] {
+                let error = error.to_string();
+                let start = format!("`rusk {command}` needs a local database; the database is at {location} — ");
+                assert!(error.starts_with(&start) && error.contains(kept), "{error}");
+            }
+        }
+    }
+
+    /// Reading the two for `rusk last` leaves both as they are: no `-wal` or
+    /// `-shm` beside a backup in WAL mode, and what a crash left in the WAL of
+    /// the database stays there, with its time, which is the last change's.
+    #[cfg(feature = "backend-sqlite")]
+    #[test]
+    fn looking_at_the_last_save_moves_no_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let backend = Backend::from_local_path(db.clone()).unwrap();
+        let task = |id, text: &str| Task {
+            id,
+            text: text.into(),
+            date: None,
+            done: false,
+            done_on: None,
+            priority: false,
+            after: Vec::new(),
+        };
+        assert!(backend.last_save().unwrap().is_none());
+        backend.save(&[task(1, "one")]).unwrap();
+        assert!(matches!(backend.last_save().unwrap().unwrap().before, PreviousState::NoBackup));
+        backend.save(&[task(1, "one"), task(2, "two")]).unwrap();
+        drop(backend);
+
+        let wal_mode = |path: &Path| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;").unwrap();
+            conn
+        };
+        drop(wal_mode(&aux_path(&db, "backup")));
+        let conn = wal_mode(&db);
+        conn.execute("UPDATE tasks SET text = 'three' WHERE id = 2", []).unwrap();
+        // Copied while the connection lives: closing it empties the WAL.
+        let left = dir.path().join("left.db");
+        for (from, to) in [("tasks.db", "left.db"), ("tasks.db-wal", "left.db-wal"), ("tasks.db.backup", "left.db.backup")] {
+            std::fs::copy(dir.path().join(from), dir.path().join(to)).unwrap();
+        }
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let committed = long_ago + Duration::from_secs(3_600);
+        let set_modified = |name: &str, time| {
+            std::fs::File::options().write(true).open(dir.path().join(name)).unwrap().set_modified(time).unwrap();
+        };
+        set_modified("left.db", long_ago);
+        set_modified("left.db-wal", committed);
+
+        for _ in 0..2 {
+            let last = Backend::from_local_path(left.clone()).unwrap().last_save().unwrap().unwrap();
+            assert_eq!(last.at.map(local_time), Some(local_time(committed)));
+            assert_eq!(last.tasks, [task(1, "one"), task(2, "three")]);
+            let PreviousState::Backup { tasks, same_save: false, .. } = last.before else {
+                panic!("{:?}", last.before);
+            };
+            assert_eq!(tasks, [task(1, "one")]);
+            for sidecar in ["left.db.backup-wal", "left.db.backup-shm", "left.db.backup-journal"] {
+                assert!(!dir.path().join(sidecar).exists(), "{sidecar}");
+            }
+        }
+
+        // Nor when the tasks cannot be read.
+        conn.execute("UPDATE tasks SET date = 'no day' WHERE id = 2", []).unwrap();
+        for (from, to) in [("tasks.db", "left.db"), ("tasks.db-wal", "left.db-wal")] {
+            std::fs::copy(dir.path().join(from), dir.path().join(to)).unwrap();
+        }
+        set_modified("left.db", long_ago);
+        set_modified("left.db-wal", committed);
+        for _ in 0..2 {
+            let error = Backend::from_local_path(left.clone()).unwrap().last_save().map(|_| ()).unwrap_err();
+            assert!(format!("{error:#}").contains("no day"), "{error:#}");
+            let times = [&left, &dir.path().join("left.db-wal")].map(|path| modified(path).map(local_time));
+            assert_eq!(times, [long_ago, committed].map(|time| Some(local_time(time))));
+        }
+    }
+
+    /// The state between the two saves is compared with, not the one before.
+    /// (Markdown, todo.txt and NDJSON have nothing to copy for an empty list,
+    /// see `refresh_backup`.)
+    #[test]
+    fn the_save_after_an_emptied_list_is_told_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            Some("tasks.json"),
+            Some("tasks.csv"),
+            cfg!(feature = "fmt-ics").then_some("tasks.ics"),
+            cfg!(feature = "backend-sqlite").then_some("tasks.db"),
+        ];
+        for name in names.into_iter().flatten() {
+            let backend = Backend::from_local_path(dir.path().join(name)).unwrap();
+            let task = Task {
+                id: 1,
+                text: "one".into(),
+                date: None,
+                done: false,
+                done_on: None,
+                priority: false,
+                after: Vec::new(),
+            };
+            for tasks in [&[task.clone()][..], &[], &[Task { text: "new".into(), ..task.clone() }]] {
+                backend.save(tasks).unwrap();
+            }
+            let PreviousState::Backup { tasks, .. } = backend.last_save().unwrap().unwrap().before else {
+                panic!("{name}");
+            };
+            assert_eq!(tasks, [], "{name}");
+        }
+    }
+
+    /// Where an empty list is an empty file, the backup stays that of the
+    /// save before: seconds later it is no longer taken for that of the last
+    /// one.
+    #[test]
+    fn a_backup_from_before_an_emptied_list_is_told_by_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            cfg!(feature = "fmt-markdown").then_some("tasks.md"),
+            cfg!(feature = "fmt-todotxt").then_some("tasks.txt"),
+            cfg!(feature = "fmt-ndjson").then_some("tasks.ndjson"),
+        ];
+        for name in names.into_iter().flatten() {
+            let path = dir.path().join(name);
+            let backend = Backend::from_local_path(path.clone()).unwrap();
+            let task = |text: &str| Task {
+                id: 1,
+                text: text.into(),
+                date: None,
+                done: false,
+                done_on: None,
+                priority: false,
+                after: Vec::new(),
+            };
+            backend.save(&[task("one")]).unwrap();
+            backend.save(&[]).unwrap();
+            let emptied = SystemTime::now() - Duration::from_secs(10);
+            let backup = std::fs::File::options().write(true).open(aux_path(&path, "backup")).unwrap();
+            backup.set_modified(emptied).unwrap();
+            backend.save(&[task("new")]).unwrap();
+            let PreviousState::Backup { tasks, same_save: false, saved } = backend.last_save().unwrap().unwrap().before
+            else {
+                panic!("{name}");
+            };
+            assert_eq!((tasks, saved.map(local_time)), (vec![task("one")], Some(local_time(emptied))), "{name}");
+        }
+    }
+
     #[cfg(feature = "backend-ssh")]
     #[test]
     fn ssh_location() {
@@ -1063,6 +1387,16 @@ mod tests {
         assert_eq!(describe_duration(Duration::from_secs(3_600)), "60 minutes");
         assert_eq!(describe_duration(Duration::from_secs(7_200)), "2 hours");
         assert_eq!(describe_duration(Duration::from_secs(86_400 * 3)), "3 days");
+    }
+
+    #[test]
+    fn an_age_is_told_of_the_past_only() {
+        let now = SystemTime::now();
+        assert_eq!(age(now, now).as_deref(), Some("just now"));
+        assert_eq!(age(now - Duration::from_secs(1), now).as_deref(), Some("1 second ago"));
+        assert_eq!(age(now - Duration::from_secs(119), now).as_deref(), Some("119 seconds ago"));
+        assert_eq!(age(now - Duration::from_secs(120), now).as_deref(), Some("2 minutes ago"));
+        assert_eq!(age(now + Duration::from_secs(1), now), None);
     }
 
     #[test]

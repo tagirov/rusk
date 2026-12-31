@@ -10,10 +10,13 @@ use crate::config::{ColorValue, theme};
 use crate::model::{Task, TaskId};
 use crate::{out, outln};
 
-/// What a report says of its tasks: one vocabulary for every command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a report says of its tasks: one vocabulary for every command. The
+/// variants stand in the order in which `rusk last` tells them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum What {
     Added,
+    /// Gone. `rusk rm` counts them ([`counted`]) and does not name them.
+    Removed,
     Edited,
     EditedDate,
     EditedDependencies,
@@ -39,6 +42,7 @@ impl What {
         let theme = theme();
         match self {
             What::Added => ("Added", theme.success),
+            What::Removed => ("Removed", theme.accent),
             What::Edited => ("Edited", theme.success),
             What::EditedDate => ("Edited date", theme.success),
             What::EditedDependencies => ("Edited dependencies", theme.success),
@@ -73,6 +77,18 @@ pub(crate) fn line(what: What, ids: &[TaskId], note: Option<&str>) -> String {
     format!("{} {}{note}", color.paint(&format!("{label}:")), id_list(ids))
 }
 
+/// The [`line`] on any number of tasks: it names so many and says how many
+/// there are.
+pub(crate) fn short_line(what: What, ids: &[TaskId]) -> String {
+    const NAMED: usize = 20;
+    match ids.get(..NAMED) {
+        Some(first) if ids.len() > NAMED => {
+            format!("{}{}", line(what, first, None), counted(theme().notice, " … (", ids.len(), " in all)"))
+        }
+        _ => line(what, ids, None),
+    }
+}
+
 /// The label alone, for a report on tasks nobody named one by one.
 #[cfg(feature = "interactive")]
 pub(crate) fn bare(what: What) -> String {
@@ -91,10 +107,15 @@ pub(crate) fn print(what: What, ids: &[TaskId]) -> Result<()> {
 /// Prints the [`line`] on one task and its text below, as the list shows it:
 /// with its dependencies after it.
 pub(crate) fn print_task(what: What, task: &Task, note: Option<&str>) -> Result<()> {
-    let after = HandlerCLI::after_suffix(task).map(|s| format!(" {s}"));
+    out!("{}\n{}", line(what, &[task.id], note), text_below(task, true))
+}
+
+/// A task's text as it stands below a line on the task: as the list shows it,
+/// with its dependencies after it unless the line has named them.
+pub(crate) fn text_below(task: &Task, with_dependencies: bool) -> String {
+    let after = HandlerCLI::after_suffix(task).filter(|_| with_dependencies).map(|s| format!(" {s}"));
     let width = HandlerCLI::get_max_line_width();
-    let text = HandlerCLI::text_block(&task.text, after.as_deref(), task.done, width);
-    out!("{}\n{text}", line(what, &[task.id], note))
+    HandlerCLI::text_block(&task.text, after.as_deref(), task.done, width)
 }
 
 /// Prints the [`line`] on tasks that have one text now, and that text below;
@@ -145,6 +166,7 @@ mod tests {
     fn a_report_is_one_line_without_a_full_stop() {
         for (what, said) in [
             (What::Added, "Added: 5, 7"),
+            (What::Removed, "Removed: 5, 7"),
             (What::Edited, "Edited: 5, 7"),
             (What::EditedDate, "Edited date: 5, 7"),
             (What::EditedDependencies, "Edited dependencies: 5, 7"),
@@ -168,6 +190,15 @@ mod tests {
         #[cfg(feature = "interactive")]
         assert_eq!(plain(&bare(What::CanceledDeletion)), "Canceled deletion");
         assert_eq!(plain(&counted(ColorValue::Dim, "Removed ", 2, " task(s)")), "Removed 2 task(s)");
+    }
+
+    #[test]
+    fn a_short_line_names_twenty_and_counts_the_rest() {
+        let ids: Vec<TaskId> = (1..=21).collect();
+        let twenty = "Added: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20";
+        assert_eq!(plain(&short_line(What::Added, &ids[..2])), "Added: 1, 2");
+        assert_eq!(plain(&short_line(What::Added, &ids[..20])), twenty);
+        assert_eq!(plain(&short_line(What::Added, &ids)), format!("{twenty} … (21 in all)"));
     }
 
     /// The words are in the color of what happened, the ids and the number

@@ -5238,7 +5238,10 @@ fn r19_help_offers_only_what_this_build_has() {
         (cfg!(feature = "fmt-ndjson"), &root, &[" .ndjson"]),
         (cfg!(feature = "fmt-ics"), &root, &[" .ics"]),
         (cfg!(feature = "completions"), &root, &["rusk completions install"]),
-        (cfg!(feature = "keywords"), &list, &["--todo", "--fixme", "--only"]),
+        (cfg!(feature = "keywords"), &list, &["--todo", "--fixme"]),
+        (cfg!(any(feature = "keywords", feature = "plugins")), &root, &["PLUGINS.md"]),
+        (cfg!(feature = "keywords"), &root, &["keywords (built in)"]),
+        (cfg!(feature = "plugins"), &root, &["`rusk-<name>` on PATH", "`rusk-list-<name>` on PATH"]),
     ] {
         for word in words {
             assert_eq!(text.contains(word), built, "{word:?} in the help of this build:\n{text}");

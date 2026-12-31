@@ -55,6 +55,7 @@ src/
 │   ├── http.rs          # rusk serve API client   [feature = "backend-http"]
 │   ├── ssh.rs           # File over ssh           [feature = "backend-ssh"]
 │   └── git.rs           # Auto-commit layer for file dbs [feature = "backend-git"]
+├── bounded.rs           # Reading up to a limit what another program says
 ├── transport.rs         # System ssh/curl processes: fenced remote read, verified remote write [backend-http/-ssh]
 ├── location.rs          # One reading of rusk_db / RUSK_DB / sync_remote: local path (~ expanded), http base URL, [user@]host:path
 ├── config.rs            # Config file (~/.config/rusk/cfg): parser, Theme, global access
@@ -66,7 +67,8 @@ src/
 │   └── ids.rs           # Task id lists (mark/rm/edit, --after): one comma-separated list, glued back across shell-split commas; edit: ids, then text
 ├── plugins/             # What rusk can do beside its own commands (PLUGINS.md)
 │   ├── mod.rs           # The Plugin trait; what the plugins paint (head), their flags of `rusk list` (ListFlags), the picked tasks first (order)
-│   └── keywords.rs      # The words of `keywords` at the start of a text [feature = "keywords"]
+│   ├── keywords.rs      # The words of `keywords` at the start of a text [feature = "keywords"]
+│   └── program.rs       # Programs on PATH: rusk-<name>, rusk-list-<name> [feature = "plugins"]
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
 │   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, restore
@@ -101,7 +103,7 @@ main.rs
   ├── args        (Cli, Command)
   ├── cli         (HandlerCLI)
   ├── config      (load, init, theme)
-  ├── plugins     (extend, ListFlags, order)
+  ├── plugins     (extend, ListFlags, order; program::command)
   ├── parser      (parse_id_args, parse_edit_args, parse_id_list, is_cli_date_help_value)
   ├── storage     (TaskManager)
   ├── atomic      (rusk gen -o)     [feature = "web"]
@@ -176,6 +178,7 @@ Nearly every module also reads `config::theme()` for output colors.
 | `interactive`    | yes     | `crossterm` dep, editor, dialogs                             |
 | `clipboard`      | yes     | `arboard` dep, the system clipboard in the editor; implies `interactive` |
 | `keywords`       | yes     | `plugins::keywords`: the words of `keywords` painted at the start of a task, and as flags of `rusk list` |
+| `plugins`        | yes     | `plugins::program`: programs on PATH as commands and as flags of `rusk list` |
 | `web`            | yes     | `tiny_http` dep, `web` module, `gen` + `serve` CLI commands  |
 | `sync`           | yes     | `sync` module + CLI command; implies `backend-ssh` + `backend-http` |
 | `fmt-markdown`   | yes     | `.md` database format (GitHub task list)                     |
@@ -199,10 +202,13 @@ Builds without a feature:
   copy in the editor goes to the terminal (OSC 52) and to the editor's own
   clipboard, `Ctrl+V` pastes the editor's own. The terminal's own paste
   brings in the system clipboard as before.
-- Without `keywords`: no word of a task is painted, `rusk list` has neither
-  the flags of the keywords nor `--only`, and a `keywords = …` in the config
-  warns that nothing will look for it. The setting itself, its
-  parsing and the `keyword` color are the config's in every build.
+- Without `plugins`: PATH is not searched, `rusk foo` is an unknown command
+  whatever is on it.
+- Without `keywords`: no word of a task is painted, the keywords are no flags
+  of `rusk list`, and a `keywords = …` in the config warns that nothing will
+  look for it. The setting itself, its parsing and the `keyword` color are the
+  config's in every build.
+- Without both `rusk list` has no `--only`: it goes with their flags.
 - The help names only what the build has (`args::root_after_long_help`, the
   add/edit texts): no editor, SQLite, ssh or sync variables where they are
   compiled out.
@@ -372,6 +378,9 @@ rusk list --todo --only: main::cli_command → plugins::extend (the flags of
     order of the command line) → plugins::pick (the ids each puts first)
     → plugins::order → the list, or its JSON lines
 
+rusk foo (a program rusk-foo on PATH): plugins::program::command, before clap
+    reads anything → exec (on Windows: spawn, wait, the same exit code)
+
 rusk <IDS> --json | RUSK_DB=… rusk add --json: the tasks as NDJSON lines
     (codec/ndjson.rs) → TaskManager::add_copies: new ids, dependencies
     among the copies remapped, the rest dropped and reported, one update
@@ -380,6 +389,19 @@ rusk sync: sync.rs → the ssh/http backends as transports
     → conflict check against the .sync state file
     → local Backend::save or remote replace
 ```
+
+**Plugins.** The core asks through `plugins::Plugin` what to paint at the head
+of a text, which flags to add to `rusk list` and which tasks a flag puts
+first; `plugins::order` makes the list of the answers, whoever gave them.
+
+- PATH is read as little as can be (`program::wanted`): for a word that is no
+  command, or a flag that is neither the list's nor a keyword's, that one file
+  is looked for. Directories are read for `rusk --help`, `rusk list --help`
+  and `--for-completion-flags` only.
+- `rusk-list-<name>` gets the tasks as NDJSON from a thread of its own, may
+  leave them unread, and its answer is read up to 1 MiB (`bounded.rs`).
+- The names of `list`'s own flags are compared by hand (`is_own_flag`): clap
+  adds `--help` when it builds the command, after the plugins' flags.
 
 **The http backend.** curl runs with `-q` (no `~/.curlrc`). A stall of 30 s
 ends it; a slow transfer does not. The `Authorization` header (a token, or

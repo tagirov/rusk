@@ -494,7 +494,7 @@ rusk mark 1 -p"
         json: bool,
         /// The flags the plugins add are not here: they are known at run
         /// time only (see `plugins::extend`).
-        #[cfg(feature = "keywords")]
+        #[cfg(any(feature = "keywords", feature = "plugins"))]
         #[arg(
             short = 'o',
             long,
@@ -505,7 +505,7 @@ rusk mark 1 -p"
         only: bool,
         /// What the completion scripts read: the flags of the plugins, one
         /// per line.
-        #[cfg(feature = "keywords")]
+        #[cfg(any(feature = "keywords", feature = "plugins"))]
         #[arg(long, hide = true)]
         for_completion_flags: bool,
     },

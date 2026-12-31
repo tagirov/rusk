@@ -39,7 +39,7 @@ tests/
 ├── find_tests.rs                   # Search in the interactive editor (Ctrl+F, F3), in a pty
 ├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
-├── plugin_tests.rs                 # The plugins: the flags of `rusk list` for the keywords, --only, --json
+├── plugin_tests.rs                 # The plugins: keywords and programs on PATH as flags of `rusk list`, programs as commands, --only, --json
 ├── review_urgent_tests.rs          # Regression tests for the urgent REVIEW.md fixes (№1, №6, №7, №154, №161)
 ├── review_known_bugs.rs            # REVIEW.md repros by refactor cluster: #[ignore]d while open, regressions once closed (R1–R30)
 ├── unchanged_detection_tests.rs    # Unchanged task detection tests
@@ -146,6 +146,9 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   keywords, their order, `--only`, `--json`, names a keyword must not take.
   What a keyword is and which flag it has is unit-tested in
   `src/plugins/keywords.rs`, the order of the list in `src/plugins/mod.rs`.
+  Programs on PATH, as commands and as flags (unix only: they are shell
+  scripts); what is Windows' own (`PATHEXT`), and when PATH is read at all, is
+  unit-tested in `src/plugins/program.rs`.
 
 ### Review regressions and the web
 
@@ -174,6 +177,8 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   and `sb.read_db()` / `sb.write_db()` / `sb.db_path()` inspect it.
   `sb.cmd_with_fake_ssh()` (unix) puts a local `ssh` shim first in PATH, so
   ssh locations can be tested without sshd or network.
+- `sb.add_program(name, script)` and `sb.cmd_with_programs()` (unix) put
+  programs of the test's own first in PATH.
 - `Sandbox::in_pty` and `Sandbox::in_pty_steps` run the binary in a
   pseudo-terminal through `common/pty_driver.py` (see R24 and R30 below);
   `PtyStep::Run` lets a second `rusk` at the database while the first one

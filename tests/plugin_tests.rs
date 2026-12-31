@@ -1,5 +1,7 @@
 //! What the plugins add: the flags of `rusk list` that put tasks first (one
-//! for each keyword), and the listing as JSON lines that goes with them.
+//! for each keyword, one for each program `rusk-list-<name>` on PATH), the
+//! programs that are commands (`rusk-<name>`), and the listing as JSON lines
+//! that goes with them.
 
 mod common;
 
@@ -165,6 +167,300 @@ fn the_flags_for_completion_need_no_database() {
     // Without a flag there is nothing `--only` could go with.
     assert_eq!(printed(&sb, "keywords =\n", &["l", "--for-completion-flags"]), "");
     assert!(!printed(&sb, "keywords =\n", &["list", "--help"]).contains("--only"));
+}
+
+#[cfg(all(unix, feature = "plugins"))]
+mod programs {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// Prints its arguments, one per line, and ends with 7.
+    const ARGS: &str = "#!/bin/sh\nfor arg in \"$@\"; do printf '<%s>\\n' \"$arg\"; done\nexit 7\n";
+
+    /// Runs `rusk <args>` with the sandbox's programs on PATH.
+    fn run(sb: &Sandbox, args: &[&str]) -> Output {
+        sb.cmd_with_programs().args(args).output().unwrap()
+    }
+
+    /// The same with nothing else on PATH: for a word that is to be unknown,
+    /// and for the help. Whoever runs this may have plugins too.
+    fn run_alone(sb: &Sandbox, args: &[&str]) -> Output {
+        sb.cmd().env("PATH", sb.programs_dir()).args(args).output().unwrap()
+    }
+
+    /// The ids `rusk <args> --json` prints, with the programs on PATH.
+    fn ids(sb: &Sandbox, args: &[&str]) -> Vec<u64> {
+        let out = run(sb, &[args, &["--json"]].concat());
+        assert!(out.status.success(), "{args:?}: {}", stderr_of(&out));
+        stdout_of(&out)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["id"].as_u64().unwrap())
+            .collect()
+    }
+
+    /// The one error `rusk <args>` ends with, and nothing listed.
+    fn error(sb: &Sandbox, args: &[&str]) -> String {
+        let out = run(sb, args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr_of(&out));
+        assert_eq!(stdout_of(&out), "", "{args:?}");
+        stderr_of(&out)
+    }
+
+    /// The arguments are the program's as they were typed, clap's own
+    /// `--help` and `--` among them, and one that is no UTF-8.
+    #[test]
+    fn a_program_is_a_command_with_its_own_arguments() {
+        // Not a database rusk could read: it is not opened for a program.
+        let sb = Sandbox::with_db("no database at all");
+        sb.add_program("rusk-args", ARGS);
+        let out = sb
+            .cmd_with_programs()
+            .args(["args", "--help", "-h", "--", "two words", "", "--json"])
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout, b"<--help>\n<-h>\n<-->\n<two words>\n<>\n<--json>\n<\xff>\n");
+        assert_eq!(out.status.code(), Some(7));
+        assert_eq!(stderr_of(&out), "");
+    }
+
+    /// `rusk --json args` is no way to call it: the options in front would be
+    /// lost in silence.
+    #[test]
+    fn a_program_is_a_command_only_as_the_first_word() {
+        let sb = Sandbox::with_db(TASKS);
+        sb.add_program("rusk-args", ARGS);
+        for line in [&["--json", "args"][..], &["--help", "args"], &["--", "args"], &["help", "args"]] {
+            let out = run(&sb, line);
+            assert_eq!(out.status.code(), Some(2), "{line:?}: {}", stdout_of(&out));
+            assert!(stderr_of(&out).contains("unrecognized subcommand 'args'"), "{line:?}: {}", stderr_of(&out));
+        }
+        assert_eq!(run_alone(&sb, &["arg"]).status.code(), Some(2));
+    }
+
+    #[test]
+    fn the_commands_of_rusk_itself_win() {
+        let sb = Sandbox::with_db(TASKS);
+        for name in ["rusk-list", "rusk-l", "rusk-help", "rusk-list-todo", "rusk-list-compact", "rusk-list-help"] {
+            sb.add_program(name, ARGS);
+        }
+        for line in [&["list"][..], &["l"], &["help"], &["list", "--compact"], &["list", "--help"]] {
+            let out = run(&sb, line);
+            assert!(out.status.success(), "{line:?}: {}", stderr_of(&out));
+            assert_eq!(stderr_of(&out), "", "{line:?}");
+        }
+        #[cfg(feature = "keywords")]
+        assert_eq!(ids(&sb, &["list", "--todo", "-o"]), [2, 5]);
+        // Nor in another case, which some file systems ignore.
+        let other = Sandbox::with_db(TASKS);
+        for name in ["rusk-Add", "rusk-List-Due"] {
+            other.add_program(name, ARGS);
+        }
+        for word in ["Add", "List-Due"] {
+            assert_eq!(run_alone(&other, &[word]).status.code(), Some(2), "{word}");
+        }
+        let help = stdout_of(&run_alone(&other, &["--help"]));
+        assert!(!help.contains("rusk-Add") && !help.contains("  List-Due"), "{help}");
+        // A program for the list is no command, and none of these is shown.
+        assert_eq!(run(&sb, &["list-compact"]).status.code(), Some(2));
+        let help = stdout_of(&run(&sb, &["--help"]));
+        let dir = sb.programs_dir().display().to_string();
+        assert_eq!(help.contains(&dir), cfg!(not(feature = "keywords")), "{help}");
+    }
+
+    /// A program finds the rusk that called it in `RUSK`, and with it the
+    /// same tasks; a warning about the config comes once.
+    #[test]
+    fn a_program_calls_the_rusk_that_called_it() {
+        let sb = Sandbox::with_db(TASKS);
+        let config = sb.path().join("cfg");
+        std::fs::write(&config, "no_color = true\nno such line\n").unwrap();
+        sb.add_program("rusk-first", "#!/bin/sh\n\"$RUSK\" 1 --json\necho \"NO_COLOR=$NO_COLOR\"\n");
+        let first = || {
+            let mut cmd = sb.cmd_with_programs();
+            cmd.env_remove("RUSK_NO_COLOR").arg("first");
+            cmd
+        };
+        let out = first().env("RUSK_CONFIG", &config).output().unwrap();
+        let printed = stdout_of(&out);
+        assert!(printed.contains("\"text\":\"buy milk\""), "{printed}{}", stderr_of(&out));
+        assert!(printed.ends_with("NO_COLOR=1\n"), "{printed}");
+        assert_eq!(stderr_of(&out).matches("cfg:2:").count(), 1, "{}", stderr_of(&out));
+        // Colors that are off because the output is no terminal are not the
+        // user's word.
+        assert!(stdout_of(&first().output().unwrap()).ends_with("NO_COLOR=\n"));
+    }
+
+    /// A PATH may have the current directory in it: what `rusk foo` runs
+    /// must not depend on where it is called.
+    #[test]
+    fn a_program_is_searched_in_the_absolute_directories_of_path_in_order() {
+        let sb = Sandbox::with_db(TASKS);
+        sb.add_program("rusk-here", "#!/bin/sh\necho first\n");
+        let here = sb.programs_dir();
+        let second = sb.path().join("second");
+        std::fs::create_dir_all(second.join("rusk-dir")).unwrap();
+        std::fs::write(second.join("rusk-here"), "not to be run").unwrap();
+        let with_path = |path: &str, args: &[&str]| {
+            sb.cmd().current_dir(&here).env("PATH", path).args(args).output().unwrap()
+        };
+        let (here, second) = (here.display(), second.display());
+        for path in ["", ".", ":", "./", "../programs"] {
+            assert_eq!(with_path(path, &["here"]).status.code(), Some(2), "{path:?}");
+        }
+        // Not a file that may not be run, nor a directory; one that is not
+        // there is passed over.
+        let path = format!("/no/such/directory:{second}:{here}");
+        assert_eq!(stdout_of(&with_path(&path, &["here"])), "first\n");
+        assert_eq!(with_path(&path, &["dir"]).status.code(), Some(2));
+        // Of two that may be run the first is taken, and is the one shown.
+        std::fs::create_dir(sb.path().join("third")).unwrap();
+        sb.add_program("../third/rusk-here", "#!/bin/sh\necho third\n");
+        let third = sb.path().join("third");
+        let third = third.display();
+        assert_eq!(stdout_of(&with_path(&format!("{here}:{third}"), &["here"])), "first\n");
+        let path = format!("{third}:{here}");
+        assert_eq!(stdout_of(&with_path(&path, &["here"])), "third\n");
+        let help = stdout_of(&with_path(&path, &["--help"]));
+        assert!(help.contains(&format!("  here  {third}/rusk-here\n")), "{help}");
+        assert!(!help.contains(&format!("{here}/rusk-here")), "{help}");
+    }
+
+    #[test]
+    fn a_program_puts_the_tasks_it_names_first() {
+        let sb = Sandbox::with_db(TASKS);
+        // With a CR, blanks, a repetition and ids no task has.
+        sb.add_program("rusk-list-mine", "#!/bin/sh\nprintf '6\\r\\n\\n 3 \\n6\\n77\\n99999999999999\\n'\n");
+        sb.add_program("rusk-list-none", "#!/bin/sh\nexit 0\n");
+        assert_eq!(ids(&sb, &["list", "--mine"]), [6, 3, 1, 2, 4, 5, 7]);
+        assert_eq!(ids(&sb, &["l", "-o", "--mine"]), [6, 3]);
+        assert_eq!(shown_ids(&stdout_of(&run(&sb, &["list", "-c", "--mine"]))), [6, 3, 1, 2, 4, 5, 7]);
+        assert_eq!(ids(&sb, &["list", "--none"]), [1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(stdout_of(&run(&sb, &["list", "--none", "-o"])), "No matching tasks\n");
+        #[cfg(feature = "keywords")]
+        {
+            assert_eq!(ids(&sb, &["list", "--fixme", "--mine", "-o"]), [3, 6]);
+            assert_eq!(ids(&sb, &["list", "--mine", "--todo", "-o"]), [6, 3, 2, 5]);
+        }
+        // A flag nobody has is unknown as before. Only `rusk-list-mines` was
+        // looked for: had the directories been read, clap would know of
+        // `--mine` and point to it.
+        let out = run_alone(&sb, &["list", "--mines"]);
+        assert_eq!(out.status.code(), Some(2));
+        let said = stderr_of(&out);
+        assert!(said.contains("unexpected argument '--mines'") && !said.contains("'--mine'"), "{said}");
+    }
+
+    #[test]
+    fn a_program_is_given_the_tasks_as_the_list_prints_them() {
+        let sb = Sandbox::with_db(TASKS);
+        let seen = sb.path().join("seen");
+        sb.add_program("rusk-list-save", &format!("#!/bin/sh\ncat > '{}'\n", seen.display()));
+        let list = stdout_of(&run(&sb, &["list", "--json"]));
+        assert!(run(&sb, &["list", "--save", "--only"]).status.success());
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), list);
+    }
+
+    /// More tasks than a pipe holds: a program that ends without reading them
+    /// closes the pipe while rusk still writes.
+    #[test]
+    fn a_program_need_not_read_the_tasks() {
+        let tasks: Vec<String> =
+            (1..=2000).map(|id| format!("{{\"id\":{id},\"text\":\"{}\"}}", "x".repeat(100))).collect();
+        let sb = Sandbox::with_db(&format!("[{}]", tasks.join(",")));
+        sb.add_program("rusk-list-last", "#!/bin/sh\necho 2000\n");
+        // And one that answers with a lot before it reads.
+        sb.add_program("rusk-list-all", "#!/bin/sh\nseq 2000 -1 1\nseq 1 60000\ncat > /dev/null\n");
+        assert_eq!(ids(&sb, &["list", "--last", "-o"]), [2000]);
+        assert_eq!(ids(&sb, &["list", "--all"]), (1..=2000).rev().collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_program_that_fails_lists_nothing() {
+        let sb = Sandbox::with_db(TASKS);
+        sb.add_program("rusk-list-fails", "#!/bin/sh\necho 1\necho 'its own words' >&2\nexit 3\n");
+        let said = error(&sb, &["list", "--fails"]);
+        assert!(said.contains("rusk-list-fails failed (exit status 3); nothing was listed"), "{said}");
+        assert!(said.contains("its own words"), "{said}");
+        sb.add_program("rusk-list-killed", "#!/bin/sh\nkill -9 $$\n");
+        let said = error(&sb, &["list", "--killed"]);
+        assert!(said.contains("rusk-list-killed failed (killed by signal 9); nothing was listed"), "{said}");
+
+        sb.add_program("rusk-list-talks", "#!/bin/sh\nprintf '1\\n\\033[2Jtwo tasks\\n'\n");
+        let said = error(&sb, &["list", "--talks", "--json"]);
+        assert!(
+            said.contains("rusk-list-talks printed \"\\x1b[2Jtwo tasks\", which is no task id; nothing was listed"),
+            "{said}"
+        );
+        // It does not end when nobody reads on: it is stopped, not waited for.
+        let ended = sb.path().join("ended");
+        let script = format!(
+            "#!/bin/sh\ntrap '' PIPE\nyes 1 2>/dev/null | head -c 2000000 2>/dev/null\nsleep 5 2>/dev/null\ntouch '{}'\n",
+            ended.display()
+        );
+        sb.add_program("rusk-list-endless", &script);
+        let said = error(&sb, &["list", "--endless"]);
+        assert!(said.contains("rusk-list-endless printed more than 1 MiB"), "{said}");
+        assert!(!ended.exists());
+    }
+
+    /// The system's words for a missing interpreter are "No such file or
+    /// directory", of a file that is there.
+    #[test]
+    fn a_program_that_cannot_be_started_is_named() {
+        let sb = Sandbox::with_db(TASKS);
+        for (name, line) in [("rusk-lost", &["lost"][..]), ("rusk-list-lost", &["list", "--lost"])] {
+            sb.add_program(name, "#!/no/such/interpreter\n");
+            let said = error(&sb, line);
+            let path = sb.programs_dir().join(name);
+            assert!(said.contains(&format!("Error: cannot run {}: ", path.display())), "{said}");
+            assert!(said.contains("`#!`"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_help_shows_the_programs_and_starts_none() {
+        let sb = Sandbox::with_db("no database at all");
+        let started = sb.path().join("started");
+        let script = format!("#!/bin/sh\ntouch '{}'\n", started.display());
+        for name in ["rusk-report", "rusk-list-mine", "rusk-odd.name"] {
+            sb.add_program(name, &script);
+        }
+        let dir = sb.programs_dir().display().to_string();
+        let run = run_alone;
+        for line in [&["--help"][..], &["help"]] {
+            let help = stdout_of(&run(&sb, line));
+            assert!(help.contains(&format!("  report       {dir}/rusk-report\n")), "{help}");
+            assert!(help.contains(&format!("  list --mine  {dir}/rusk-list-mine\n")), "{help}");
+            assert!(!help.contains("odd.name"), "{help}");
+        }
+        for line in [&["list", "--help"][..], &["l", "-h"], &["help", "list"]] {
+            let help = stdout_of(&run(&sb, line));
+            assert!(help.contains("--mine") && help.contains(&format!("{dir}/rusk-list-mine")), "{help}");
+            assert!(help.contains("--only") && !help.contains("rusk-report"), "{help}");
+        }
+        let flags = run(&sb, &["list", "--for-completion-flags"]);
+        assert!(stdout_of(&flags).ends_with("--mine\n--only\n-o\n"), "{}", stdout_of(&flags));
+        assert_eq!(stderr_of(&flags), "");
+        // The short help and that of another command have no use for them.
+        for line in [&["-h"][..], &["add", "--help"]] {
+            assert!(!stdout_of(&run(&sb, line)).contains(&dir), "{line:?}");
+        }
+        assert!(!started.exists());
+    }
+}
+
+#[test]
+#[cfg(all(unix, not(feature = "plugins")))]
+fn without_the_feature_a_program_is_not_looked_for() {
+    let sb = Sandbox::with_db(TASKS);
+    sb.add_program("rusk-foo", "#!/bin/sh\necho foo\n");
+    sb.add_program("rusk-list-foo", "#!/bin/sh\necho 1\n");
+    for line in [&["foo"][..], &["list", "--foo"]] {
+        assert_eq!(sb.cmd_with_programs().args(line).output().unwrap().status.code(), Some(2), "{line:?}");
+    }
+    assert!(!stdout_of(&sb.cmd_with_programs().arg("--help").output().unwrap()).contains("rusk-foo"));
 }
 
 #[test]

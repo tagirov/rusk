@@ -1,12 +1,18 @@
 //! Plugins: what rusk can do beside its own commands (see PLUGINS.md).
 //!
 //! The rest of rusk asks "the plugins" and does not know which there are.
-//! One that is built in is a Cargo feature and a module here.
+//! One that is built in is a Cargo feature and a module here; the others are
+//! programs on PATH ([`program`]). Both answer through [`Plugin`], but for
+//! one thing: a program that is a command of its own (`rusk <name>`) gets
+//! the command line before clap reads it, and nothing is asked of it.
 
 #[cfg(feature = "keywords")]
 pub mod keywords;
+#[cfg(feature = "plugins")]
+pub mod program;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
@@ -154,16 +160,57 @@ fn is_own_flag(list: &clap::Command, name: &str) -> bool {
     ["help", "version"].contains(&name) || list.get_arguments().any(|arg| arg.get_long() == Some(name))
 }
 
-/// `cmd`, rusk's command line, with what the plugins add to `rusk list`.
-pub fn extend(cmd: clap::Command) -> (clap::Command, ListFlags) {
+/// `cmd`, rusk's command line, with what the plugins add to it: their flags
+/// of `rusk list`, and in the long help what there is. `args` is the command
+/// line at hand: programs are looked for only as far as it has to do with
+/// them.
+pub fn extend(cmd: clap::Command, args: &[OsString]) -> (clap::Command, ListFlags) {
     let mut flags = ListFlags::default();
+    // What each adds, and its path.
+    #[cfg_attr(not(feature = "plugins"), allow(unused_mut))]
+    let mut programs: Vec<(String, String)> = Vec::new();
     if let Some(list) = cmd.find_subcommand("list") {
         for plugin in BUILT_IN.iter() {
             flags.add(Arc::clone(plugin), list);
         }
+        #[cfg(feature = "plugins")]
+        for program in program::wanted_by(args, &cmd, |name| is_own_flag(list, name) || flags.has(name)) {
+            programs.push(program.described());
+            if program.kind == program::Kind::ListFlag {
+                flags.add(Arc::new(program), list);
+            }
+        }
     }
-    let cmd = cmd.mut_subcommand("list", |list| flags.extend(list));
+    #[cfg(not(feature = "plugins"))]
+    let _ = args;
+    let help = cmd.get_after_long_help().map(ToString::to_string).unwrap_or_default();
+    let cmd = cmd
+        .mut_subcommand("list", |list| flags.extend(list))
+        .after_long_help(help + &long_help(&programs));
     (cmd, flags)
+}
+
+/// The part of `rusk --help` about the plugins: how a program becomes one,
+/// and those there are, each of `programs` with its path.
+fn long_help(programs: &[(String, String)]) -> String {
+    if cfg!(not(any(feature = "keywords", feature = "plugins"))) {
+        return String::new();
+    }
+    let mut help = String::from("\nPlugins (see PLUGINS.md):\n");
+    if cfg!(feature = "plugins") {
+        help.push_str(
+            "  A program `rusk-<name>` on PATH is the command `rusk <name>`.\n  \
+             A program `rusk-list-<name>` on PATH is the flag `rusk list --<name>`.\n",
+        );
+    }
+    if cfg!(feature = "keywords") {
+        help.push_str("  keywords (built in)\n");
+    }
+    let width = programs.iter().map(|(typed, _)| typed.len()).max().unwrap_or(0);
+    for (typed, path) in programs {
+        help.push_str(&format!("  {typed:<width$}  {path}\n"));
+    }
+    help
 }
 
 #[cfg(test)]

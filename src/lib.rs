@@ -3,6 +3,8 @@ pub mod atomic;
 pub mod backend;
 #[cfg(any(feature = "interactive", feature = "backend-http", feature = "backend-ssh"))]
 mod base64;
+#[cfg(any(feature = "backend-http", feature = "backend-ssh", feature = "plugins"))]
+mod bounded;
 pub mod cli;
 pub mod codec;
 #[cfg(feature = "completions")]

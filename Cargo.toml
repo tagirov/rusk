@@ -25,6 +25,7 @@ default = [
     "interactive",
     "clipboard",
     "keywords",
+    "plugins",
     "web",
     "sync",
     "fmt-markdown",
@@ -43,6 +44,9 @@ clipboard = ["interactive", "dep:arboard"]
 # Plugins (see PLUGINS.md). Built in: the words a task may start with
 # (TODO, FIXME), painted in the list.
 keywords = []
+# Programs on PATH: `rusk-<name>` is the command `rusk <name>`,
+# `rusk-list-<name>` the flag `rusk list --<name>`.
+plugins = []
 web = ["dep:tiny_http"]
 # `rusk sync` shares the ssh/http transports with the remote database backends.
 sync = ["backend-ssh", "backend-http"]

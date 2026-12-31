@@ -299,17 +299,49 @@ impl Sandbox {
             std::fs::write(&ssh, script).unwrap();
             std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let path = match env::var_os("PATH") {
-            Some(old) => {
-                let mut dirs = vec![bin_dir];
-                dirs.extend(env::split_paths(&old));
-                env::join_paths(dirs).unwrap()
-            }
-            None => bin_dir.into_os_string(),
-        };
+        self.cmd_with_first_in_path(&bin_dir)
+    }
+
+    #[cfg(unix)]
+    fn cmd_with_first_in_path(&self, dir: &Path) -> Command {
+        let mut dirs = vec![dir.to_path_buf()];
+        dirs.extend(env::var_os("PATH").iter().flat_map(env::split_paths));
         let mut cmd = self.cmd();
-        cmd.env("PATH", path);
+        cmd.env("PATH", env::join_paths(dirs).unwrap());
         cmd
+    }
+
+    /// Where [`cmd_with_programs`](Self::cmd_with_programs) finds its
+    /// programs.
+    pub fn programs_dir(&self) -> PathBuf {
+        self.root.path().join("programs")
+    }
+
+    /// Puts the script `text` into [`programs_dir`](Self::programs_dir),
+    /// ready to run. A shell writes it, not this process: a test on another
+    /// thread that starts a program at that moment would take the open file
+    /// along, and a script somebody has open for writing cannot be run
+    /// ("Text file busy").
+    #[cfg(unix)]
+    pub fn add_program(&self, name: &str, text: &str) {
+        use std::io::Write;
+        let dir = self.programs_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shell = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(dir.join(name))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        shell.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(shell.wait().unwrap().success(), "{name}");
+    }
+
+    /// `cmd()` with the programs of [`add_program`](Self::add_program) first
+    /// in PATH.
+    #[cfg(unix)]
+    pub fn cmd_with_programs(&self) -> Command {
+        self.cmd_with_first_in_path(&self.programs_dir())
     }
 }
 

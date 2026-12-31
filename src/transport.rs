@@ -4,6 +4,7 @@
 //! rusk needs no TLS or ssh dependencies.
 
 use crate::backend::NotBegun;
+use crate::bounded::read_at_most;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
@@ -94,18 +95,6 @@ fn brought_back_too_much(tool: &str, limit: u64, answer: Answer) -> anyhow::Erro
             anyhow::anyhow!("{tool} brought back more than {shown} where nothing was expected")
         }
     }
-}
-
-/// Up to `limit` bytes of `reader`, and whether there was more. That is
-/// all that is read: the caller decides what becomes of the rest.
-fn read_at_most(reader: &mut impl Read, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    reader.by_ref().take(limit + 1).read_to_end(&mut out)?;
-    let more = out.len() as u64 > limit;
-    if more {
-        out.truncate(limit as usize);
-    }
-    Ok((out, more))
 }
 
 /// The `rusk:` lines of what is left of a stream — the reason a remote

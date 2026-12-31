@@ -22,6 +22,7 @@
   todo.txt, NDJSON, iCalendar or SQLite. Or a remote one, or a git repository.
 - Atomic saves, a backup on every save and commands that can run at the same time.
 - Tab completion for bash, zsh, fish, nu, PowerShell, Elvish and Xonsh.
+- Plugins: a program `rusk-<name>` on `PATH` is the command `rusk <name>`.
 
 <br />
 
@@ -36,6 +37,7 @@
   - [Deleting](#deleting)
   - [Several tasks at once](#several-tasks-at-once)
   - [Interactive editor](#interactive-editor)
+  - [Plugins](#plugins)
   - [Aliases](#aliases)
 - [Web UI and sync](#web-ui-and-sync)
 - [Storage](#storage)
@@ -362,6 +364,20 @@ rusk edit 1         # edit the text and the due date on the first line
 rusk edit 1,2,3     # several tasks in one session
 ```
 
+### Plugins
+
+A program of your own adds a command or a way to order the list, in any
+language:
+
+```bash
+rusk today           # runs the program `rusk-today` on PATH
+rusk list --due      # the tasks first that the program `rusk-list-due` names
+```
+
+`rusk --help` shows the programs it finds. The [keywords](#dependencies-and-keywords)
+are a plugin that is built in. How to write one, with an example of each:
+[PLUGINS.md](PLUGINS.md).
+
 ### Aliases
 
 | Command | Alias |
@@ -381,7 +397,7 @@ rusk edit 1,2,3     # several tasks in one session
 | `--date` | `-d` | `add`, `edit` |
 | `--after` | `-a` | `add`, `edit` |
 | `--compact` | `-c` | `list` (`--no-compact` has no short form) |
-| `--only` | `-o` | `list`, with the flag of a keyword (`--todo`) |
+| `--only` | `-o` | `list`, with a flag that puts tasks first (`--todo`) |
 | `--json` | — | `list`, `add`, and `rusk [IDS]` |
 | `--priority` | `-p` | `mark` |
 | `--yes` | `-y` | `rm` |
@@ -635,7 +651,7 @@ export RUSK_NO_COLOR=1
 | [CONFIG.md](CONFIG.md) | the configuration file: settings, theme, variables |
 | [EDITOR.md](EDITOR.md) | the interactive editor: keys, drafts, the date header |
 | [WEB.md](WEB.md) | the web UI, `rusk serve`, deployment, the API, `rusk sync` |
-| [PLUGINS.md](PLUGINS.md) | the keywords |
+| [PLUGINS.md](PLUGINS.md) | plugins: the keywords, programs on `PATH` as commands and as flags of `rusk list` |
 | [STORAGE.md](STORAGE.md) | database location, formats, remote backends, backups, concurrent writers |
 | [completions/README.md](completions/README.md) | shell completion, per shell |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the code is laid out |

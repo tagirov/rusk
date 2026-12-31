@@ -18,16 +18,17 @@ use rusk::{args::CompletionAction, completions::Shell};
 
 /// The command line as clap reads it, painting its help and errors the way
 /// the rest of the output is painted (see `output::Colors`), in the
-/// theme's colors; with the flags the plugins add to `rusk list`.
-fn cli_command() -> (clap::Command, ListFlags) {
+/// theme's colors; with what the plugins add to it for `args` (all of them,
+/// the program's name first).
+fn cli_command(args: &[std::ffi::OsString]) -> (clap::Command, ListFlags) {
     let cmd = Cli::command()
         .color(output::colors().clap())
         .styles(config::theme().clap_styles());
-    plugins::extend(cmd)
+    plugins::extend(cmd, args)
 }
 
 fn print_subcommand_help(name: &str) -> anyhow::Result<()> {
-    let (mut cmd, _) = cli_command();
+    let (mut cmd, _) = cli_command(&[]);
     // Built, so the usage line names the subcommand as `rusk add`.
     cmd.build();
     let sub = cmd
@@ -119,8 +120,7 @@ fn only_needs_a_flag(flags: &ListFlags) -> String {
 /// as rusk gave it before it took IDS there. The root options in front of
 /// the word are left out (none of them takes a value), so that the word is
 /// what is answered, not a `--help` or `--json` before it.
-fn exit_if_unknown_command(cmd: &clap::Command) {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+fn exit_if_unknown_command(cmd: &clap::Command, args: &[std::ffi::OsString]) {
     let Some(at) = (1..args.len()).find(|&i| !args[i].to_string_lossy().starts_with('-')) else {
         return;
     };
@@ -200,6 +200,17 @@ fn run() -> Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
     ));
 
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let (cmd, list_flags) = cli_command(&args);
+
+    // A program on PATH that is a command: everything after its name is its
+    // own to read. The warnings about the config are left to the rusk it may
+    // call.
+    #[cfg(feature = "plugins")]
+    if let Some(program) = plugins::program::command(&cmd, &args) {
+        match program.run(&args[2..])? {}
+    }
+
     // After the color decision so warnings respect no_color.
     for warning in &outcome.warnings {
         rusk::errln!(
@@ -208,14 +219,13 @@ fn run() -> Result<()> {
         );
     }
 
-    let (cmd, list_flags) = cli_command();
-    exit_if_unknown_command(&cmd);
+    exit_if_unknown_command(&cmd, &args);
     let matches = cmd.get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // What the completion scripts ask at a Tab after `rusk list`: the
     // database, which may be a remote one, is not opened for it.
-    #[cfg(feature = "keywords")]
+    #[cfg(any(feature = "keywords", feature = "plugins"))]
     if let Some(Command::List { for_completion_flags: true, .. }) = &cli.command {
         return HandlerCLI::handle_list_flags_for_completion(&list_flags);
     }
@@ -449,13 +459,13 @@ fn run() -> Result<()> {
             compact,
             no_compact,
             json,
-            #[cfg(feature = "keywords")]
+            #[cfg(any(feature = "keywords", feature = "plugins"))]
             only,
             ..
         }) => {
             // `matches` has the plugins' flags, which `Cli` cannot know.
             let given = matches.subcommand_matches("list").map_or_else(Vec::new, |list| list_flags.given(list));
-            #[cfg(not(feature = "keywords"))]
+            #[cfg(not(any(feature = "keywords", feature = "plugins")))]
             let only = false;
             if only && given.is_empty() {
                 exit_with_error(only_needs_a_flag(&list_flags));

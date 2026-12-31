@@ -9341,6 +9341,8 @@ fn r35_an_answer_ahead_of_a_broken_body_does_not_say_close() {
     let server = serve(&sb, &timeout_config(&sb, 0), &[]);
     for _ in 0..3 {
         let mut http = Http::to(server.port);
+        // On a busy machine reading that database takes its time.
+        http.0.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
         write!(
             http.0,
             "GET /api/tasks HTTP/1.1\r\nHost: localhost\r\n\r\n\

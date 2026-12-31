@@ -212,6 +212,20 @@ rusk edit 1 -- -x means exclude                  # text that starts with a dash
 rusk edit 1 -- 42                                # text made of numbers only
 ```
 
+rusk answers with what changed and the ids it changed in, and shows a new text
+below:
+
+```
+$ rusk edit 1,2 buy oat milk -d +2w
+Edited: 1, 2
+    buy oat milk
+Edited date: 1, 2
+```
+
+There is a line for each kind of change (`Edited`, `Edited date`,
+`Edited dependencies`), one for the tasks that were like that already
+(`Unchanged: 3`) and one for ids no task has (`Not found: 9`).
+
 Everything after `--` is text, word for word. Before `--`, a word that starts
 with a dash is an option, and `-h` prints the help. Without new text,
 `rusk edit 1` opens the [interactive editor](#interactive-editor).

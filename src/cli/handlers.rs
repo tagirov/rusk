@@ -3,6 +3,7 @@ use crate::parse_cli_date_for_edit;
 use crate::config::theme;
 use crate::parser::date::is_cli_date_clear_value;
 use crate::search::Query;
+use crate::storage::Changes;
 use crate::{Task, TaskId, TaskManager, validate_cli_date_edit_arg};
 use crate::{out, outln};
 use anyhow::Result;
@@ -53,12 +54,6 @@ impl HandlerCLI {
         } else {
             format!("({})", ids.bold())
         })
-    }
-
-    /// `<what>: <id>:` — the line every report on a task starts with, the
-    /// task's text following on the lines below.
-    fn task_heading(what: ColoredString, id: TaskId) -> String {
-        format!("{what} {id}:")
     }
 
     fn print_added_task(tm: &TaskManager, id: TaskId) -> Result<()> {
@@ -326,6 +321,8 @@ impl HandlerCLI {
             allow_skip,
         })?;
         if edited.trim().is_empty() {
+            // Leaves the task as it is, so there is nothing to keep.
+            super::editor::draft::remove(&slot);
             return Ok(None);
         }
         let (parsed_date, stripped) = Self::extract_leading_date(&edited, task_date);
@@ -416,61 +413,77 @@ impl HandlerCLI {
 
     #[cfg(feature = "interactive")]
     pub fn handle_edit_tasks_interactive(tm: &mut TaskManager, ids: Vec<TaskId>) -> Result<()> {
-        let mut any_changed = false;
-        let mut not_found: Vec<TaskId> = Vec::new();
+        // Every task of several gets its line, also one left with Esc; Esc
+        // on the only one ends the command without a word.
+        let several = ids.len() > 1;
+        let (found, not_found): (Vec<TaskId>, Vec<TaskId>) =
+            ids.into_iter().partition(|&id| tm.find_task_by_id(id).is_some());
+        // Said before the first editor opens: Esc or Ctrl+C in one of them
+        // may end the command.
+        report::print(What::NotFound, &not_found)?;
 
-        let total_ids = ids.len();
-        for (task_idx, id) in ids.iter().enumerate() {
-            let is_last = task_idx == total_ids - 1;
-            let allow_skip = !is_last;
-
-            let Some(idx) = tm.find_task_by_id(*id) else {
-                not_found.push(*id);
+        // Whether the list in memory may be older than the last editor: only
+        // a save brings it up to date.
+        let mut stale = false;
+        for id in found {
+            if stale {
+                tm.reload()?;
+            }
+            stale = true;
+            let Some(idx) = tm.find_task_by_id(id) else {
+                report::print(What::AlreadyRemoved, &[id])?;
                 continue;
             };
             let current_text = tm.tasks()[idx].text.clone();
             let current_date = tm.tasks()[idx].date;
 
-            match Self::interactive_edit_text(&current_text, *id, current_date, allow_skip) {
-                Ok(Some((new_date, new_text, buffer, slot)))
-                    if new_text != current_text || new_date != current_date =>
-                {
+            let edited = match Self::interactive_edit_text(&current_text, id, current_date, several) {
+                Err(e) if e.downcast_ref() == Some(&crate::error::AppError::SkipTask) => {
+                    report::print(What::Skipped, &[id])?;
+                    continue;
+                }
+                edited => edited?,
+            };
+            let mut changes = Changes::default();
+            if let Some((new_date, new_text, buffer, slot)) = edited {
+                changes.text = crate::storage::text_changes(&current_text, &new_text);
+                changes.date = new_date != current_date;
+                if changes.any() {
                     // Saved right away, against the database as it is now:
                     // the editor may have been open for minutes, and a
                     // later Esc or Ctrl+C in this batch must not take a
                     // confirmed edit with it. Success is reported only
                     // once the edit is stored.
-                    tm.edit_task_as_seen(
-                        *id,
-                        (&current_text, current_date),
-                        (&new_text, new_date),
-                    )
-                    .map_err(|e| {
-                        Self::draft_survives_failed_save(e, &slot, &buffer, &format!("rusk edit {id}"))
-                    })?;
-                    // Stored: the draft has done its job.
-                    super::editor::draft::remove(&slot);
-                    any_changed = true;
-                    outln!("{} {}", theme().success.paint("Edited task:"), id)?;
+                    tm.edit_task_as_seen(id, (&current_text, current_date), (&new_text, new_date))
+                        .map_err(|e| {
+                            Self::draft_survives_failed_save(e, &slot, &buffer, &format!("rusk edit {id}"))
+                        })?;
+                    stale = false;
                 }
-                Ok(_) => {
-                    outln!("{} {}", theme().notice.paint("Task unchanged:"), id)?;
-                }
-                Err(e) => {
-                    if Self::handle_skip_task_error(&e, *id)? {
-                        continue;
-                    }
-                    return Err(e);
-                }
+                // Stored, or no different from what is: nothing unsaved is
+                // left to keep.
+                super::editor::draft::remove(&slot);
             }
-        }
-
-        report::print(What::NotFound, &not_found)?;
-        if any_changed {
-            // Blank separator comes from the list header's leading newline.
-            Self::handle_list_tasks(tm.tasks(), crate::config::config().compact)?;
+            Self::report_edits(tm, &[(id, changes)])?;
         }
         Ok(())
+    }
+
+    /// What an edit changed, a line for each kind of change with the tasks
+    /// it holds for, and a line for the tasks that were like that already.
+    /// The new text, the same for all of them, stands below its line.
+    fn report_edits(tm: &TaskManager, edits: &[(TaskId, Changes)]) -> Result<()> {
+        let ids = |kind: fn(Changes) -> bool| -> Vec<TaskId> {
+            edits.iter().filter(|(_, changes)| kind(*changes)).map(|(id, _)| *id).collect()
+        };
+        let rewritten: Vec<&Task> = ids(|changes| changes.text)
+            .into_iter()
+            .filter_map(|id| tm.find_task_by_id(id).map(|idx| &tm.tasks()[idx]))
+            .collect();
+        report::print_text(What::Edited, &rewritten)?;
+        report::print(What::EditedDate, &ids(|changes| changes.date))?;
+        report::print(What::EditedDependencies, &ids(|changes| changes.after))?;
+        report::print(What::Unchanged, &ids(|changes| !changes.any()))
     }
 
     /// `rusk rm` asks before it deletes, on the terminal; without one there
@@ -717,46 +730,6 @@ impl HandlerCLI {
         report::print(What::NotFound, &not_found)
     }
 
-    /// A ` - <label>: <value>` line of the `edit` report, ending in
-    /// `(was: <old>)` when the value changed.
-    fn field_line(label: &str, value: &str, old: Option<&str>) -> String {
-        let line = format!(" {} {}", theme().info.paint(&format!("- {label}:")), value.bold());
-        match old {
-            None => line,
-            Some(old) => {
-                let old = if old == "empty" {
-                    theme().emphasis.paint(old).bold()
-                } else {
-                    theme().info.paint(old)
-                };
-                format!("{line} {}{}{}", theme().info.paint("(was: "), old, theme().info.paint(")"))
-            }
-        }
-    }
-
-    /// The report line for a field that `edit` was asked to set: its value,
-    /// "cleared" when a value went away, and what it was when it changed.
-    /// Clearing a value that was not there changes nothing (REVIEW №134).
-    fn changed_field_line(label: &str, old: &str, new: &str) -> String {
-        match (old, new) {
-            _ if old == new => Self::field_line(label, new, None),
-            (_, "empty") => Self::field_line(label, "cleared", Some(old)),
-            _ => Self::field_line(label, new, Some(old)),
-        }
-    }
-
-    fn format_after_for_display(after: &[TaskId]) -> String {
-        if after.is_empty() {
-            "empty".to_string()
-        } else {
-            after
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        }
-    }
-
     pub fn handle_edit_tasks(
         tm: &mut TaskManager,
         ids: Vec<TaskId>,
@@ -764,60 +737,14 @@ impl HandlerCLI {
         date: Option<String>,
         after: Option<Vec<TaskId>>,
     ) -> Result<()> {
-        // Each task as it was, for the report of what changed.
-        let before: Vec<Task> = ids
-            .iter()
-            .filter_map(|&id| tm.find_task_by_id(id).map(|idx| tm.tasks()[idx].clone()))
-            .collect();
-
         if let Some(d) = &date
             && !is_cli_date_clear_value(d)
         {
             validate_cli_date_edit_arg(d)?;
         }
-        let date_change_requested = date.is_some();
-        let after_change_requested = after.is_some();
-
-        let (edited, unchanged, not_found) = tm.edit_tasks_with_after(ids, text, date, after)?;
-        let any_edited = !edited.is_empty();
-
-        let reports = edited
-            .iter()
-            .map(|&id| (id, theme().success.paint("Edited task:")))
-            .chain(unchanged.iter().map(|&id| (id, theme().notice.paint("Task unchanged:"))));
-        for (id, what) in reports {
-            let Some(task) = tm.find_task_by_id(id).map(|idx| &tm.tasks()[idx]) else {
-                continue;
-            };
-            let old = before.iter().find(|t| t.id == id).unwrap_or(task);
-            let mut lines = vec![];
-            if date_change_requested {
-                lines.push(Self::changed_field_line(
-                    "date",
-                    &Self::format_date_for_display(old.date),
-                    &Self::format_date_for_display(task.date),
-                ));
-            }
-            if after_change_requested {
-                lines.push(Self::changed_field_line(
-                    "after",
-                    &Self::format_after_for_display(&old.after),
-                    &Self::format_after_for_display(&task.after),
-                ));
-            }
-            let text = Self::text_block(&task.text, None, task.done, Self::get_max_line_width());
-            out!("{}\n{text}", Self::task_heading(what, id))?;
-            for line in lines {
-                outln!("{line}")?;
-            }
-        }
-
-        report::print(What::NotFound, &not_found)?;
-        if any_edited {
-            // Blank separator comes from the list header's leading newline.
-            Self::handle_list_tasks(tm.tasks(), crate::config::config().compact)?;
-        }
-        Ok(())
+        let edits = tm.edit_tasks_with_after(ids, text, date, after)?;
+        Self::report_edits(tm, &edits.tasks)?;
+        report::print(What::NotFound, &edits.not_found)
     }
 
     pub fn handle_list_tasks(tasks: &[Task], compact: bool) -> Result<()> {
@@ -930,16 +857,6 @@ impl HandlerCLI {
             outln!("{}", theme().notice.paint(&note))?;
         }
         Ok(())
-    }
-
-    #[cfg(feature = "interactive")]
-    fn handle_skip_task_error(e: &anyhow::Error, id: TaskId) -> Result<bool> {
-        if e.downcast_ref::<crate::error::AppError>() == Some(&crate::error::AppError::SkipTask) {
-            outln!("{} {}", theme().warning.paint("Skipped task:"), id)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
     }
 }
 

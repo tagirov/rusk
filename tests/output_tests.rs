@@ -306,6 +306,70 @@ fn the_ids_no_task_has_are_named_one_way() {
     assert!(stdout_of(&out).starts_with(r#"{"id":1,"#), "{}", stdout_of(&out));
 }
 
+/// A line for every kind of change, with the tasks it holds for; the new
+/// text once, and no list after it.
+#[test]
+fn edit_reports_each_kind_of_change_with_its_tasks() {
+    let sb = Sandbox::with_db(
+        r#"[{"id":1,"text":"one"},{"id":2,"text":"same","date":"2099-01-01"},
+            {"id":3,"text":"three","date":"2099-01-01","after":[5]},{"id":4,"text":"same","date":"2099-01-01","after":[5]},
+            {"id":5,"text":"five"}]"#,
+    );
+    assert_eq!(
+        colored_out(&sb, &["edit", "4,9,3,1,2", "same", "-d", "1-1-2099", "-a", "5"]),
+        format!(
+            "{edited} {}, {}\n    same\n{date} {}\n{deps} {}, {}\n{unchanged} {}\n{missing} {}\n",
+            bold("3"),
+            bold("1"),
+            bold("1"),
+            bold("1"),
+            bold("2"),
+            bold("4"),
+            bold("9"),
+            edited = sgr(GREEN, "Edited:"),
+            date = sgr(GREEN, "Edited date:"),
+            deps = sgr(GREEN, "Edited dependencies:"),
+            unchanged = dim("Unchanged:"),
+            missing = sgr(YELLOW, "Not found:"),
+        )
+    );
+}
+
+/// Set, moved by an offset of each task's own, cleared: the ids and nothing
+/// more.
+#[test]
+fn a_date_is_edited_quietly() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"one"},{"id":2,"text":"two","date":"2099-01-01"}]"#);
+    let edit = |args: &[&str]| {
+        let out = sb.cmd().arg("edit").args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", stderr_of(&out));
+        stdout_of(&out)
+    };
+    assert_eq!(edit(&["1,2", "-d", "+2w"]), "Edited date: 1, 2\n");
+    assert_eq!(edit(&["2,1", "-d", "1-1-2098"]), "Edited date: 2, 1\n");
+    assert_eq!(edit(&["1", "-d", "_"]), "Edited date: 1\n");
+    assert_eq!(edit(&["1,2", "-d", "_"]), "Edited date: 2\nUnchanged: 1\n");
+    assert_eq!(edit(&["1", "uno", "-d", "1-1-2098"]), "Edited: 1\n    uno\nEdited date: 1\n");
+    assert_eq!(edit(&["1", "-a", "2"]), "Edited dependencies: 1\n");
+    assert_eq!(edit(&["1", "-a", "_"]), "Edited dependencies: 1\n");
+}
+
+/// One text for several tasks is a done one's only when all of them are
+/// done.
+#[test]
+fn the_new_text_is_gray_when_every_task_of_the_line_is_done() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"a","done":true},{"id":2,"text":"b","done":true},{"id":3,"text":"c"}]"#);
+    let edited = sgr(GREEN, "Edited:");
+    assert_eq!(
+        colored_out(&sb, &["edit", "1,2", "TEMP x"]),
+        format!("{edited} {}, {}\n    {}\n", bold("1"), bold("2"), dim("TEMP x"))
+    );
+    assert_eq!(
+        colored_out(&sb, &["edit", "1,3", "TEMP y"]),
+        format!("{edited} {}, {}\n    {} y\n", bold("1"), bold("3"), sgr(YELLOW, "TEMP"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The questions, in a pseudo-terminal
 // ---------------------------------------------------------------------------
@@ -423,4 +487,120 @@ fn the_delete_question_is_painted_like_a_report() {
             bold("1")
         )
     );
+}
+
+// ---------------------------------------------------------------------------
+// The editor's reports, in a pseudo-terminal
+// ---------------------------------------------------------------------------
+
+/// The screen of `rusk edit <ids>` without what the editors painted on
+/// their own: what the user sees in the shell. The keys are typed 400 ms
+/// apart. With the exit code; `None` without a pty.
+#[cfg(all(unix, feature = "interactive"))]
+fn edited(sb: &Sandbox, ids: &str, keys: &[&[u8]]) -> Option<(String, i32)> {
+    let steps: Vec<(u64, &[u8])> = keys.iter().map(|key| (400, *key)).collect();
+    let run = sb.in_pty(&["edit", ids], b"\x1b[?1049h", &steps, false)?;
+    let screen = String::from_utf8_lossy(&run.screen).replace("\r\n", "\n");
+    let code = run.code.unwrap_or_else(|| panic!("rusk edit {ids} did not exit: {screen}"));
+    let mut shell = String::new();
+    for (n, part) in screen.split("\x1b[?1049h").enumerate() {
+        let after = if n == 0 { part } else { part.split_once("\x1b[?1049l").map_or("", |(_, after)| after) };
+        shell.push_str(after);
+    }
+    Some((rusk::cli::HandlerCLI::strip_ansi_codes(&shell), code))
+}
+
+#[cfg(all(unix, feature = "interactive"))]
+const CTRL_S: &[u8] = b"\x13";
+#[cfg(all(unix, feature = "interactive"))]
+const ESC: &[u8] = b"\x1b";
+#[cfg(all(unix, feature = "interactive"))]
+const CTRL_C: &[u8] = b"\x03";
+
+#[cfg(all(unix, feature = "interactive"))]
+const DATED_DB: &str = r#"[{"id":1,"text":"alpha"},{"id":2,"text":"beta","date":"2099-01-01"},{"id":3,"text":"gamma"}]"#;
+
+/// `rusk edit 1` ends as `rusk add` does, with the text, not with the list.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_editor_reports_what_it_changed_and_no_list() {
+    let sb = Sandbox::with_db(DATED_DB);
+    for (ids, keys, said) in [
+        ("1", &[&b"X"[..], CTRL_S][..], "Edited: 1\n    Xalpha\n"),
+        ("1", &[CTRL_S], "Unchanged: 1\n"),
+        ("1", &[b"1-1-2099 ", CTRL_S], "Edited date: 1\n"),
+        // The date and the space after it, then a letter.
+        ("2", &[b"\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~", b"X", CTRL_S], "Edited: 2\n    Xbeta\nEdited date: 2\n"),
+        ("3", &[ESC], ""),
+        ("3", &[CTRL_C], "\n"),
+    ] {
+        let Some((screen, code)) = edited(&sb, ids, keys) else {
+            return;
+        };
+        assert_eq!(screen, said, "{ids}: {keys:?}");
+        assert_eq!(code, if keys == [CTRL_C] { 130 } else { 0 });
+    }
+}
+
+/// Each task of several gets its line when its editor closes, the last one
+/// too; an id no task has gets it before the first editor opens, so that
+/// leaving the command early does not lose it.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_editor_accounts_for_every_id_of_several() {
+    let sb = Sandbox::with_db(DATED_DB);
+    for (ids, keys, said, exit) in [
+        ("1,9,2,3", &[&b"X"[..], CTRL_S, CTRL_S, ESC][..], "Not found: 9\nEdited: 1\n    Xalpha\nUnchanged: 2\nSkipped: 3\n", 0),
+        ("1,2", &[ESC, ESC], "Skipped: 1\nSkipped: 2\n", 0),
+        ("9,1", &[ESC], "Not found: 9\nSkipped: 1\n", 0),
+        ("1,9,2", &[CTRL_S, CTRL_C], "Not found: 9\nUnchanged: 1\n\n", 130),
+    ] {
+        let Some((screen, code)) = edited(&sb, ids, keys) else {
+            return;
+        };
+        assert_eq!(screen, said, "{ids}");
+        assert_eq!(code, exit, "{ids}");
+    }
+    // Nothing to open an editor for.
+    let Some(run) = sb.in_pty(&["edit", "8,9"], b"Not found", &[], false) else {
+        return;
+    };
+    assert_eq!(String::from_utf8_lossy(&run.screen), "Not found: 8, 9\r\n");
+}
+
+/// A buffer that differs from the task by nothing that is stored leaves no
+/// draft: the next `rusk edit` would offer the text the task has.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn an_unchanged_task_keeps_no_draft() {
+    let sb = Sandbox::with_db(DATED_DB);
+    // End and a space; the five letters deleted.
+    for keys in [&[&b"\x1b[F "[..], CTRL_S][..], &[b"\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x1b[3~", CTRL_S]] {
+        let Some((screen, code)) = edited(&sb, "1", keys) else {
+            return;
+        };
+        assert_eq!((screen.as_str(), code), ("Unchanged: 1\n", 0));
+        assert!(!sb.db_dir().join("editor-task-1.draft").exists(), "{keys:?}");
+        assert_eq!(sb.read_db(), DATED_DB);
+    }
+}
+
+/// The question about a draft shows the answer it got, as the others do.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_declined_draft_is_echoed() {
+    let sb = Sandbox::new();
+    let draft = serde_json::json!({
+        "key": "new-task",
+        "base": rusk::revision::text_revision(""),
+        "text": "left behind",
+        "timestamp": "2026-09-27T10:00:00+00:00",
+    });
+    std::fs::write(sb.db_dir().join("editor-new-task.draft"), draft.to_string()).unwrap();
+    let steps: &[(u64, &[u8])] = &[(400, b"x"), (800, b"new"), (400, CTRL_S)];
+    let Some(run) = sb.in_pty(&["add"], b"y/N", steps, false) else {
+        return;
+    };
+    assert!(run.saw(b"[y/N]: n\r\n"), "{}", String::from_utf8_lossy(&run.screen));
+    assert!(run.after_editor().ends_with("Added: 1\r\n    new\r\n"), "{:?}", run.after_editor());
 }

@@ -796,8 +796,12 @@ looking at a snapshot:
   was kept, how many are gone (counted, not named), who lost a dependency,
   the ids no task has, those another process deleted meanwhile. A question
   left with Ctrl+C or Ctrl+D deletes nothing, whatever was answered before.
-  `edit` prints dates as the list does (`1-jan-27`) and "cleared" only when
-  a value went away.
+- `edit` has a line for each kind of change: text (with the new one below),
+  date, dependencies, nothing. Which hold for a task is found out where the
+  edit is applied (`storage::Changes`, inside `TaskManager::update`), against
+  the task as the database has it then, not as it was read at the start. The
+  editor reports each task through the same function
+  (`handlers::report_edits`) as soon as it is stored.
 - In a list in id order a new task is put in front of the first task with a
   higher id (`storage::insert_by_id`), so an id reused after a delete is
   listed in its place. A list in an order of its own gets it at the end.

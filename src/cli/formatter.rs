@@ -57,15 +57,9 @@ impl HandlerCLI {
         }
     }
 
-    /// A date as every message prints it, the list's `D-mon-yy`
-    /// (`7-jul-26`); "empty" for none.
-    #[doc(hidden)]
-    pub fn format_date_for_display(date: Option<chrono::NaiveDate>) -> String {
-        date.map_or_else(|| "empty".to_string(), Self::short_date)
-    }
-
-    /// `D-mon-yy`; a year outside 2000-2099 keeps all four digits, as two
-    /// of them would name another century (REVIEW №18).
+    /// A date as every message prints it: `D-mon-yy` (`7-jul-26`). A year
+    /// outside 2000-2099 keeps all four digits, as two of them would name
+    /// another century (REVIEW №18).
     fn short_date(date: chrono::NaiveDate) -> String {
         use chrono::Datelike;
         let year = if (2000..=2099).contains(&date.year()) {
@@ -81,8 +75,8 @@ impl HandlerCLI {
         )
     }
 
-    /// Short list-style date: `D-mon-yy` (e.g. `7-jul-26`). An overdue date
-    /// is in `date_overdue`, today's in `date_today`, a later one in
+    /// [`short_date`](Self::short_date) in its color. An overdue date is in
+    /// `date_overdue`, today's in `date_today`, a later one in
     /// `date_upcoming`; that of a done task is in `done_marker`, whenever it
     /// was due.
     pub(crate) fn colored_short_date(date: chrono::NaiveDate, done: bool) -> ColoredString {
@@ -944,14 +938,13 @@ mod tests {
 
     #[test]
     fn dates_are_printed_the_way_the_list_prints_them() {
-        let date = chrono::NaiveDate::from_ymd_opt(2027, 1, 1);
-        assert_eq!(HandlerCLI::format_date_for_display(date), "1-jan-27");
-        assert_eq!(HandlerCLI::format_date_for_display(None), "empty");
+        let shown = |y, m, d| HandlerCLI::short_date(chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap());
+        assert_eq!(shown(2027, 1, 1), "1-jan-27");
+        assert_eq!(shown(2025, 6, 15), "15-jun-25");
+        assert_eq!(shown(2024, 12, 31), "31-dec-24");
         // Another century keeps its four digits.
-        let date = chrono::NaiveDate::from_ymd_opt(1975, 5, 4);
-        assert_eq!(HandlerCLI::format_date_for_display(date), "4-may-1975");
-        let date = chrono::NaiveDate::from_ymd_opt(100, 1, 1);
-        assert_eq!(HandlerCLI::format_date_for_display(date), "1-jan-0100");
+        assert_eq!(shown(1975, 5, 4), "4-may-1975");
+        assert_eq!(shown(100, 1, 1), "1-jan-0100");
     }
 
     /// Review of R25: a date of another century is wider than the date

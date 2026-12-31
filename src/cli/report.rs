@@ -14,6 +14,13 @@ use crate::{out, outln};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum What {
     Added,
+    Edited,
+    EditedDate,
+    EditedDependencies,
+    Unchanged,
+    /// Left alone with Esc, one of several tasks to edit.
+    #[cfg(feature = "interactive")]
+    Skipped,
     MarkedDone,
     MarkedUndone,
     PrioritySet,
@@ -32,6 +39,12 @@ impl What {
         let theme = theme();
         match self {
             What::Added => ("Added", theme.success),
+            What::Edited => ("Edited", theme.success),
+            What::EditedDate => ("Edited date", theme.success),
+            What::EditedDependencies => ("Edited dependencies", theme.success),
+            What::Unchanged => ("Unchanged", theme.notice),
+            #[cfg(feature = "interactive")]
+            What::Skipped => ("Skipped", theme.warning),
             What::MarkedDone => ("Marked done", theme.success),
             What::MarkedUndone => ("Marked undone", theme.success),
             What::PrioritySet => ("Priority set", theme.success),
@@ -84,6 +97,18 @@ pub(crate) fn print_task(what: What, task: &Task, note: Option<&str>) -> Result<
     out!("{}\n{text}", line(what, &[task.id], note))
 }
 
+/// Prints the [`line`] on tasks that have one text now, and that text below;
+/// as a done one when all of them are done.
+pub(crate) fn print_text(what: What, tasks: &[&Task]) -> Result<()> {
+    let Some(task) = tasks.first() else {
+        return Ok(());
+    };
+    let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
+    let done = tasks.iter().all(|task| task.done);
+    let text = HandlerCLI::text_block(&task.text, None, done, HandlerCLI::get_max_line_width());
+    out!("{}\n{text}", line(what, &ids, None))
+}
+
 /// `before`, how many, `after`: a line about tasks that are counted, not
 /// named. The number is bold like an id.
 pub(crate) fn counted(color: ColorValue, before: &str, count: usize, after: &str) -> String {
@@ -120,6 +145,12 @@ mod tests {
     fn a_report_is_one_line_without_a_full_stop() {
         for (what, said) in [
             (What::Added, "Added: 5, 7"),
+            (What::Edited, "Edited: 5, 7"),
+            (What::EditedDate, "Edited date: 5, 7"),
+            (What::EditedDependencies, "Edited dependencies: 5, 7"),
+            (What::Unchanged, "Unchanged: 5, 7"),
+            #[cfg(feature = "interactive")]
+            (What::Skipped, "Skipped: 5, 7"),
             (What::MarkedDone, "Marked done: 5, 7"),
             (What::MarkedUndone, "Marked undone: 5, 7"),
             (What::PrioritySet, "Priority set: 5, 7"),

@@ -489,11 +489,7 @@ fn test_binary_edit_sets_and_clears_after() {
         .output()
         .unwrap();
     assert!(out.status.success(), "edit -a should succeed: {out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("- after: 2"),
-        "edit should report the new deps:\n{stdout}"
-    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Edited dependencies: 1\n");
     assert!(sb.read_db().contains("\"after\""), "deps must be persisted");
 
     // Self-dependency is rejected.

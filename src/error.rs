@@ -1,10 +1,10 @@
 #[derive(Debug, PartialEq, Eq)]
 pub enum AppError {
-    /// User pressed Esc in the interactive editor and there is another task
-    /// after the current one to edit. Handled silently by the batch edit loop.
+    /// User pressed Esc in the interactive editor of one of several tasks:
+    /// the batch edit loop reports it and goes on with the next one.
     SkipTask,
-    /// User cancelled the editor session (e.g. Esc on the last task, or a
-    /// discarded change confirmation). Maps to a clean `exit 0` in `main`.
+    /// User left the editor of the only task with Esc, or a question with
+    /// Ctrl+D. Maps to a clean `exit 0` in `main`.
     UserCancel,
     /// User pressed Ctrl+C inside an interactive prompt. Maps to `exit 130`
     /// in `main` (the conventional SIGINT exit code).

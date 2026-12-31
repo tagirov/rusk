@@ -304,7 +304,7 @@ take the earlier edits with it.
 - Where not even the draft could be written (a read-only directory refuses
   the database and the draft alike), the error says so and carries your text
   instead, so it is on the screen rather than lost.
-- "Edited task" is printed only once the task is stored.
+- `Edited: 3` is printed only once the task is stored.
 
 **Recovery.** When the editor is about to open a task that has a draft, it
 says how old the draft is and what is in it:
@@ -390,18 +390,28 @@ leading `+`.
 
 ## Output after editing
 
-Each task that was saved, left unchanged or skipped gets a status line with
-its id once its editor is closed. When something was saved, the task list
-follows, as after a one-shot `rusk edit <id> <text>`. `Esc` on the last (or
-only) task cancels: nothing more is printed, and what was saved before it
-stays saved.
+Once an editor is closed, rusk says what became of its task: the new text
+below `Edited`, a line for a date that was set, moved or removed, or that
+nothing changed. The task list is not printed; `rusk` shows it.
 
 ```
-Edited task: 3
-Task unchanged: 4
-Skipped task: 5
-
-  #  id    date       task
-  ──────────────────────────
-  ...
+Edited: 3
+    buy oat milk
+Edited date: 3
 ```
+
+With several ids (`rusk edit 9,3,4,5`) every task gets its line once its
+editor is closed. Ids that no task has are named before the first editor
+opens. `Esc` skips a task, the last one too, and the next one opens. `Ctrl+C`,
+or a save that fails, ends the command: the task it happened in and those
+after it get no line and stay as they are. What was saved before stays saved.
+
+```
+Not found: 9
+Edited: 3
+    buy oat milk
+Unchanged: 4
+Skipped: 5
+```
+
+`Esc` in the editor of the only task prints nothing.

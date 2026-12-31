@@ -1,4 +1,3 @@
-use chrono::NaiveDate;
 use rusk::cli::HandlerCLI;
 use rusk::search::Query;
 
@@ -257,27 +256,6 @@ fn test_jump_next_word_end() {
 fn test_jump_next_word_with_punctuation() {
     let result = HandlerCLI::jump_next_word("hello, world!", 5);
     assert_eq!(result, 7); // Should jump to start of "world"
-}
-
-#[test]
-fn test_format_date_for_display_none() {
-    let result = HandlerCLI::format_date_for_display(None);
-    assert_eq!(result, "empty");
-}
-
-#[test]
-fn test_format_date_for_display_some() {
-    let date = NaiveDate::parse_from_str("15-06-2025", "%d-%m-%Y").unwrap();
-    let result = HandlerCLI::format_date_for_display(Some(date));
-    // The list's form: every message prints a date the same way.
-    assert_eq!(result, "15-jun-25");
-}
-
-#[test]
-fn test_format_date_for_display_different_date() {
-    let date = NaiveDate::parse_from_str("31-12-2024", "%d-%m-%Y").unwrap();
-    let result = HandlerCLI::format_date_for_display(Some(date));
-    assert_eq!(result, "31-dec-24");
 }
 
 #[test]

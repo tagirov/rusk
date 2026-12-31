@@ -73,6 +73,29 @@ pub struct Copied {
     pub dropped: Vec<(TaskId, Vec<TaskId>)>,
 }
 
+/// What an edit changed in a task: judged against the task as the database
+/// had it at that moment, not by what was asked for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Changes {
+    pub text: bool,
+    pub date: bool,
+    pub after: bool,
+}
+
+impl Changes {
+    pub fn any(self) -> bool {
+        self.text || self.date || self.after
+    }
+}
+
+/// What [`TaskManager::edit_tasks_with_after`] did to the tasks it was given.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Edits {
+    /// The tasks found, changed or not, in the order they were given.
+    pub tasks: Vec<(TaskId, Changes)>,
+    pub not_found: Vec<TaskId>,
+}
+
 /// Position of the task with this id.
 pub fn position_of(tasks: &[Task], id: TaskId) -> Option<usize> {
     tasks.iter().position(|t| t.id == id)
@@ -689,24 +712,31 @@ impl TaskManager {
         })
     }
 
+    /// New text and / or due date for the tasks with these ids. Returns the
+    /// ids of those it changed, of those that were like that already, and
+    /// the ids no task has.
     pub fn edit_tasks(
         &mut self,
         ids: Vec<TaskId>,
         text: Option<Vec<String>>,
         date: Option<String>,
     ) -> Result<(Vec<TaskId>, Vec<TaskId>, Vec<TaskId>)> {
-        self.edit_tasks_with_after(ids, text, date, None)
+        let edits = self.edit_tasks_with_after(ids, text, date, None)?;
+        let (edited, unchanged): (Vec<_>, Vec<_>) = edits.tasks.iter().partition(|(_, changes)| changes.any());
+        let ids = |tasks: Vec<(TaskId, Changes)>| tasks.into_iter().map(|(id, _)| id).collect();
+        Ok((ids(edited), ids(unchanged), edits.not_found))
     }
 
     /// Like [`edit_tasks`](Self::edit_tasks) plus an optional new dependency
-    /// list: `Some(vec![])` clears it, `None` leaves it untouched.
+    /// list (`Some(vec![])` clears it, `None` leaves it untouched), and with
+    /// what it changed in each task.
     pub fn edit_tasks_with_after(
         &mut self,
         ids: Vec<TaskId>,
         text: Option<Vec<String>>,
         date: Option<String>,
         after: Option<Vec<TaskId>>,
-    ) -> Result<(Vec<TaskId>, Vec<TaskId>, Vec<TaskId>)> {
+    ) -> Result<Edits> {
         let text = text.map(|words| clean_text(&words.join(" ")).to_string());
         // The same rule as for a new task (`rusk edit 1 "$EMPTY"`).
         if text.as_deref().is_some_and(str::is_empty) {
@@ -714,13 +744,11 @@ impl TaskManager {
         }
 
         self.update(|tasks| {
-            let mut not_found = Vec::new();
-            let mut edited = Vec::new();
-            let mut unchanged = Vec::new();
+            let mut edits = Edits::default();
 
             for &id in &ids {
                 let Some(idx) = position_of(tasks, id) else {
-                    not_found.push(id);
+                    edits.not_found.push(id);
                     continue;
                 };
                 // Cycle detection depends on the task being edited, so the
@@ -731,20 +759,20 @@ impl TaskManager {
                 };
 
                 let task = &mut tasks[idx];
-                let mut was_changed = false;
+                let mut changes = Changes::default();
 
                 if let Some(new_text) = &text
                     && text_changes(&task.text, new_text)
                 {
                     task.text = new_text.clone();
-                    was_changed = true;
+                    changes.text = true;
                 }
 
                 if let Some(new_date) = &date {
                     if is_cli_date_clear_value(new_date) {
                         if task.date.is_some() {
                             task.date = None;
-                            was_changed = true;
+                            changes.date = true;
                         }
                     } else {
                         // `+1d` counts from each task's own date, so one
@@ -753,7 +781,7 @@ impl TaskManager {
                             .map_err(|e| anyhow::anyhow!("task {id}: {e:#}"))?;
                         if task.date != Some(parsed_date) {
                             task.date = Some(parsed_date);
-                            was_changed = true;
+                            changes.date = true;
                         }
                     }
                 }
@@ -762,17 +790,13 @@ impl TaskManager {
                     && deps_change(&task.after, &new_after)
                 {
                     task.after = new_after;
-                    was_changed = true;
+                    changes.after = true;
                 }
 
-                if was_changed {
-                    edited.push(id);
-                } else {
-                    unchanged.push(id);
-                }
+                edits.tasks.push((id, changes));
             }
 
-            Ok((edited, unchanged, not_found))
+            Ok(edits)
         })
     }
 
@@ -838,6 +862,19 @@ impl TaskManager {
         Ok(updated.value)
     }
 
+    /// Reads the database again: another process may have written while the
+    /// user was busy with something else. Needs no turn among the writers.
+    /// Changes that are in memory only are gone after it.
+    pub fn reload(&mut self) -> Result<()> {
+        // What comes out of a device or a FIFO is there once.
+        if self.backend.local_path().is_some_and(crate::atomic::is_special_file) {
+            return Ok(());
+        }
+        self.tasks = self.backend.load()?;
+        *self.synced() = self.tasks.clone();
+        Ok(())
+    }
+
     fn synced(&self) -> std::sync::MutexGuard<'_, Vec<Task>> {
         self.synced.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -875,7 +912,7 @@ impl TaskManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{TaskManager, dependents_of, deps_change, strip_deps};
+    use super::{Changes, Edits, TaskManager, dependents_of, deps_change, strip_deps};
     use crate::model::{Task, TaskId};
     use chrono::NaiveDate;
 
@@ -1075,6 +1112,25 @@ mod tests {
         tm.edit_tasks_with_after(vec![1], None, None, Some(vec![]))
             .unwrap();
         assert!(tm.tasks[0].after.is_empty());
+    }
+
+    /// Another process gave task 1 the very text this one is about to give
+    /// it: by the time of the save the text is no change, while the tasks
+    /// read at the start say it is one.
+    #[test]
+    fn what_an_edit_changes_is_judged_by_the_database_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        std::fs::write(&path, r#"[{"id":1,"text":"old"},{"id":2,"text":"old","date":"2027-01-01"}]"#).unwrap();
+        let mut stale = TaskManager::open_at(path.clone()).unwrap();
+        let words = |text: &str| Some(vec![text.to_string()]);
+        TaskManager::open_at(path).unwrap().edit_tasks(vec![1], words("new"), None).unwrap();
+
+        let date = Some("01-01-2027".to_string());
+        let edits = stale.edit_tasks_with_after(vec![2, 9, 1], words("new"), date, Some(vec![])).unwrap();
+        let text = Changes { text: true, ..Changes::default() };
+        let date = Changes { date: true, ..Changes::default() };
+        assert_eq!(edits, Edits { tasks: vec![(2, text), (1, date)], not_found: vec![9] });
     }
 
     #[test]

@@ -4986,7 +4986,7 @@ fn r19_text_is_stored_trimmed_and_searched_by_words() {
 
     let before = sb.read_db();
     let line = first_line_of(&sb, &["edit", "1", "buy   milk "]);
-    assert!(line.starts_with("Task unchanged: 1"), "{line}");
+    assert_eq!(line, "Unchanged: 1");
     assert_eq!(sb.read_db(), before);
 
     // Review of R19: a text stored with spaces at its edges before texts
@@ -4994,7 +4994,7 @@ fn r19_text_is_stored_trimmed_and_searched_by_words() {
     let sb = Sandbox::with_db(r#"[{"id":1,"text":"  buy milk  "}]"#);
     let before = sb.read_db();
     let line = first_line_of(&sb, &["edit", "1", "  buy milk  "]);
-    assert!(line.starts_with("Task unchanged: 1"), "{line}");
+    assert_eq!(line, "Unchanged: 1");
     assert_eq!(sb.read_db(), before);
 }
 
@@ -5049,12 +5049,11 @@ fn r19_a_task_with_a_reused_id_is_listed_in_its_place() {
 #[test]
 fn r19_edit_reports_a_clear_only_when_something_was_cleared() {
     let sb = Sandbox::with_db(THREE_TASKS_DB);
-    let out = stdout_of(&sb.cmd().args(["edit", "2", "renamed", "-d", "_"]).output().unwrap());
-    assert!(!out.contains("cleared") && out.contains(" - date: empty"), "{out}");
-    let out = stdout_of(&sb.cmd().args(["edit", "2", "renamed2", "-a", "_"]).output().unwrap());
-    assert!(!out.contains("cleared") && out.contains(" - after: empty"), "{out}");
-    let out = stdout_of(&sb.cmd().args(["edit", "1", "-d", "_"]).output().unwrap());
-    assert!(out.contains(" - date: cleared (was: 1-jan-27)"), "{out}");
+    let edit = |args: &[&str]| stdout_of(&sb.cmd().arg("edit").args(args).output().unwrap());
+    assert_eq!(edit(&["2", "renamed", "-d", "_"]), "Edited: 2\n    renamed\n");
+    assert_eq!(edit(&["2", "renamed2", "-a", "_"]), "Edited: 2\n    renamed2\n");
+    assert_eq!(edit(&["2", "-d", "_", "-a", "_"]), "Unchanged: 2\n");
+    assert_eq!(edit(&["1", "-d", "_"]), "Edited date: 1\n");
 }
 
 /// REVIEW №135: `edit` printed dates as 01-01-2027 where `add` and the list
@@ -5063,11 +5062,11 @@ fn r19_edit_reports_a_clear_only_when_something_was_cleared() {
 fn r19_messages_print_dates_and_ids_one_way() {
     let sb = Sandbox::new();
     assert_eq!(first_line_of(&sb, &["add", "one", "-d", "31-12-2026"]), "Added: 1 (31-dec-26)");
-    let out = stdout_of(&sb.cmd().args(["edit", "1", "-d", "1-1-2027"]).output().unwrap());
-    assert!(out.contains(" - date: 1-jan-27 (was: 31-dec-26)"), "{out}");
+    assert_eq!(first_line_of(&sb, &["edit", "1", "-d", "1-1-2027"]), "Edited date: 1");
+    assert_eq!(first_line_of(&sb, &["add", "two", "-d", "1-1-2027"]), "Added: 2 (1-jan-27)");
     assert_eq!(first_line_of(&sb, &["mark", "1"]), "Marked done: 1");
-    assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Edited task: 1:");
-    assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Task unchanged: 1:");
+    assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Edited: 1");
+    assert_eq!(first_line_of(&sb, &["edit", "1", "two"]), "Unchanged: 1");
 }
 
 /// REVIEW №141: without the `interactive` feature, `rusk add` without text
@@ -5346,7 +5345,7 @@ fn r24_a_date_like_first_word_stays_text() {
         let Some(run) = in_editor(&sb, &["edit", id], &[CTRL_S], false) else {
             return;
         };
-        assert!(run.after_editor().contains("Task unchanged"), "{}", run.after_editor());
+        assert!(run.after_editor().contains(&format!("Unchanged: {id}")), "{}", run.after_editor());
     }
     assert_eq!(sb.read_db(), before);
 
@@ -7163,12 +7162,12 @@ fn r27_the_same_dependencies_in_another_order_are_no_change() {
     let sb = Sandbox::with_db(db);
     let out = sb.cmd().args(["edit", "3", "-a", "2,1"]).output().unwrap();
     assert!(out.status.success(), "{}", stderr_of(&out));
-    assert!(stdout_of(&out).contains("Task unchanged:"), "{}", stdout_of(&out));
+    assert_eq!(stdout_of(&out), "Unchanged: 3\n");
     assert_eq!(sb.read_db(), db, "the database was written");
     assert!(!sb.db_path().with_file_name("tasks.json.backup").exists());
     // Another set is a change, in the order given.
     let out = sb.cmd().args(["edit", "3", "-a", "2"]).output().unwrap();
-    assert!(stdout_of(&out).contains("Edited task:"), "{}", stdout_of(&out));
+    assert_eq!(stdout_of(&out), "Edited dependencies: 3\n");
     assert_eq!(after_of(&db_tasks(&sb), 3), [2]);
 }
 

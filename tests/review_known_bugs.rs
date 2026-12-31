@@ -2161,9 +2161,7 @@ fn r9_restore_is_committed_with_git_backend() {
 
     let db_dir = sb.db_path().parent().unwrap().to_path_buf();
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&db_dir)
+        let out = common::git_in(&db_dir)
             .args(args)
             .output()
             .unwrap();
@@ -6453,9 +6451,7 @@ fn r21_a_remote_is_one_however_it_is_spelled() {
 /// The run must succeed.
 #[cfg(feature = "backend-git")]
 fn git_out(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = common::git_in(dir)
         .args(args)
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
@@ -6547,9 +6543,7 @@ fn r22_a_repository_git_will_not_use_is_no_reason_to_create_one() {
     }
     let (sb, config) = in_alices_repository();
     // A git that knows no test switch for another owner has nothing to show.
-    let refused = std::process::Command::new("git")
-        .arg("-C")
-        .arg(sb.path())
+    let refused = common::git_in(sb.path())
         .args(["rev-parse", "--git-dir"])
         .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
         .output()

@@ -600,9 +600,15 @@ mod tests {
     use super::*;
 
     /// git as the user would run it in `dir` — without the developer's own
-    /// configuration, as rusk's calls in unit tests.
+    /// configuration, as rusk's calls in unit tests, and never in the
+    /// repository the tests were started from: git tells what it starts (a
+    /// hook, `git rebase --exec`) which one that is.
     fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        for var in REPOSITORY_ENV {
+            cmd.env_remove(var);
+        }
+        let out = cmd
             .arg("-C")
             .arg(dir)
             .args(args)

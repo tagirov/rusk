@@ -155,6 +155,21 @@ pub fn private_dir_name() -> String {
     format!("rusk-{user}")
 }
 
+/// `git` in `dir`, and never in the repository the tests were started from:
+/// git tells what it starts (a hook, `git rebase --exec`) which one that is,
+/// with variables that count for more than `dir`.
+#[allow(dead_code)]
+pub fn git_in(dir: &Path) -> Command {
+    let mut git = Command::new("git");
+    for (var, _) in env::vars_os() {
+        if var.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(var);
+        }
+    }
+    git.arg("-C").arg(dir);
+    git
+}
+
 /// Gives a shell that a test runs `home` for all it keeps to itself (xonsh
 /// makes its directories and a history even for one command), and none of
 /// the settings of a xonsh that `cargo test` was started from.

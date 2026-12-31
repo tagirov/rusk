@@ -16,11 +16,12 @@ fn stderr_of(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Runs `rusk <args>`, with `config` as the text of its config file.
+/// Runs `rusk <args>`, with `config` as the text of its config file. PATH is
+/// empty: the plugins of whoever runs the tests are not theirs.
 fn rusk(sb: &Sandbox, config: &str, args: &[&str]) -> Output {
     let path = sb.path().join("cfg");
     std::fs::write(&path, config).unwrap();
-    sb.cmd().env("RUSK_CONFIG", &path).args(args).output().unwrap()
+    sb.cmd().env("RUSK_CONFIG", &path).env("PATH", "").args(args).output().unwrap()
 }
 
 /// What `rusk <args>` printed, which has to end well and without a warning.
@@ -150,7 +151,7 @@ fn keywords_do_not_take_the_flags_of_the_command() {
         "--bug\n--срочно\n--only\n-o\n"
     );
     let help = printed(&sb, config, &["list", "--help"]);
-    assert!(help.contains("Usage: rusk list") && help.contains("BUG or bug"), "{help}");
+    assert!(help.contains(" list [OPTIONS]") && help.contains("BUG or bug"), "{help}");
     assert_eq!(shown_ids(&printed(&sb, config, &["list", "--compact"])), [1, 2, 3, 4]);
     assert_eq!(ids(&sb, config, &["list", "--bug"]), [2, 4, 1, 3]);
     assert_eq!(ids(&sb, config, &["list", "--срочно", "-o"]), [3]);

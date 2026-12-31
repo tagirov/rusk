@@ -83,11 +83,12 @@ fn an_id_no_task_has_is_not_found_and_nothing_else() {
 
 /// A word that does not start like an id gets clap's answer to a command
 /// it does not know, the tip on a similar one included, as before IDS.
+/// PATH is empty: whoever runs this may have a plugin of that name.
 #[test]
 fn a_mistyped_command_is_still_an_unknown_command() {
     let sb = source();
     for args in [&["lsit"][..], &["lsit", "--json"], &["--json", "lsit"]] {
-        let out = run(&sb, args);
+        let out = sb.cmd().env("PATH", "").args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let said = stderr_of(&out);
         assert!(said.contains("unrecognized subcommand 'lsit'"), "{args:?}: {said}");

@@ -40,9 +40,38 @@ pub fn escape(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// `json` as it may be printed: the controls that JSON lets stand in a string
+/// (DEL and C1) become `\u00NN`, the same text to whoever reads the JSON.
+pub fn escape_json(json: String) -> String {
+    let is_left = |c: char| c.is_control() && !c.is_ascii_control() || c == '\x7f';
+    if !json.contains(is_left) {
+        return json;
+    }
+    json.chars().fold(String::with_capacity(json.len() + 8), |mut out, c| {
+        if is_left(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_keeps_its_text_and_loses_its_controls() {
+        let text = "x\u{9b}2Jy\x7f\x1b[31m\tz\nЮ日 \u{a0}\"\\";
+        let json = serde_json::to_string(text).unwrap();
+        let printed = escape_json(json.clone() + "\n");
+        assert!(printed.contains("x\\u009b2Jy\\u007f\\u001b[31m\\tz\\nЮ日 \u{a0}"), "{printed}");
+        assert!(!printed.trim_end().chars().any(char::is_control), "{printed:?}");
+        assert_eq!(serde_json::from_str::<String>(&printed).unwrap(), text);
+        // Nothing to escape, nothing done.
+        assert_eq!(escape_json("{\"text\":\"日本\"}\n".to_string()), "{\"text\":\"日本\"}\n");
+    }
 
     #[test]
     fn plain_text_is_borrowed() {

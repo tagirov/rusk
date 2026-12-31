@@ -133,6 +133,20 @@ fn a_wrong_id_list_is_an_error_before_the_database() {
     }
 }
 
+/// JSON lets DEL and the C1 controls stand in a string. A terminal obeys
+/// them: U+009B begins a sequence as `ESC [` does.
+#[test]
+fn json_prints_no_control_a_terminal_would_obey() {
+    let text = "a\u{9b}2Jb\x7fc\x1bd";
+    let src = Sandbox::with_db(&serde_json::json!([{ "id": 1, "text": text }]).to_string());
+    let lines = stdout_of(&run(&src, &["1", "--json"]));
+    assert!(!lines.trim_end().chars().any(char::is_control), "{lines:?}");
+    assert_eq!(stdout_of(&run(&src, &["list", "--json"])), lines);
+    let dst = Sandbox::with_db("[]");
+    assert!(add_json(&dst, &lines).status.success());
+    assert_eq!(db_tasks(&dst)[0]["text"], text);
+}
+
 #[test]
 fn json_without_ids_is_every_task_and_add_json_takes_nothing_else() {
     let sb = source();

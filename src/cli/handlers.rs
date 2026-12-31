@@ -768,7 +768,7 @@ impl HandlerCLI {
 
     /// The tasks as JSON lines: `rusk list --json` and `rusk <IDS> --json`.
     pub fn handle_tasks_as_json(tasks: &[&Task]) -> Result<()> {
-        out!("{}", crate::codec::ndjson::encode(tasks.iter().copied())?)
+        out!("{}", crate::printable::escape_json(crate::codec::ndjson::encode(tasks.iter().copied())?))
     }
 
     /// Case-insensitive phrase search (see [`crate::search`]): prints

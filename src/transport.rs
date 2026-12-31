@@ -481,20 +481,28 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   the one rusk on the remote gives to a save without the lock (see
 ///   `lock`): it waits for this one to end, or takes the file away if
 ///   that takes too long, and the status says so ([`OVERTAKEN`]);
-/// - the temp file takes the mode of the database it replaces, and is
-///   nobody else's to read until all of it is there; it takes the owner and
-///   the group in the directory of that very owner (see
-///   `atomic::apply_template`): a root login must not take the database away
-///   from its user. `ls` tells what they are, `stat` being different
-///   everywhere. Best effort, and what fails leaves the file too strict;
-/// - whoever may write to the directory can put a link to any other file in
-///   place of the temp file, at any moment. So it is made new (`set -C`),
-///   and from then on goes by the descriptor it was opened with: `chown` and
-///   `chmod` get the name Linux has for that. Elsewhere they get the name in
-///   the directory, but only in one that nobody else can change (`like`);
-/// - the `.backup` copy is made in the same way, as a temp file of its own:
-///   the login may be root, and a link in place of the `.backup` is not to
-///   be written through. Best effort: it is not worth losing a save.
+/// - a link in place of the database is followed only when it belongs to the
+///   login or to root (see `atomic::refuse_foreign_symlink`): the login may
+///   be root, and the directory that of somebody who would like another file
+///   replaced;
+/// - whoever may write to the directory can put a link to any other file, or
+///   to a device, in place of the temp file at any moment, and `set -C` opens
+///   what is no regular file. So it is made in a directory of its own that
+///   nobody else can write to (`enter`), gets its owner and mode there, and
+///   only then moves to where the others look for it. From there on it is
+///   written to by its descriptor. The moves name the directory they go to,
+///   `..`: a link in place of the file is replaced then, not followed;
+/// - a mount that knows no owners or modes has no such directory. There the
+///   file has to be a regular one before a byte goes into it (`safe`), and
+///   gets its mode by the name Linux has for an open file, or not at all;
+/// - the file takes the mode of the database it replaces before there is
+///   anything in it to read, and the owner and the group in the directory of
+///   that very owner (see `atomic::apply_template`): a root login must not
+///   take the database away from its user. `ls` tells what they are, `stat`
+///   being different everywhere. Best effort, and what fails leaves the file
+///   too strict;
+/// - the `.backup` copy is made in the same way. Best effort: it is not worth
+///   losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
     // inside quotes, and the login shell on the other side is whatever the
@@ -502,37 +510,49 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // called `-odd.json` is a name and not an option.
     const SCRIPT: &str = concat!(
         "mkdir -p -- \"$2\" || exit 1; ",
-        "dst=$1; ",
+        "unset CDPATH; me=$(id -u); dst=$1; ",
+        // Two looks at one link, so that it is the one `readlink` has read.
+        "fourth() { printf %s \"$4\"; }; ",
         "if test -L \"$dst\"; then ",
+        "seen=$(ls -ldni -- \"$dst\" 2>/dev/null); ",
         "link=$(readlink -- \"$dst\" 2>/dev/null); ",
+        "test \"$seen\" = \"$(ls -ldni -- \"$dst\" 2>/dev/null)\" || seen=; ",
+        "case $(fourth $seen) in 0|\"$me\") ;; *) ",
+        "echo \"rusk: $dst is a symbolic link that belongs to another user; refusing to write through it\" >&2; ",
+        "exit 25 ;; esac; ",
         "if test -n \"$link\"; then ",
         "case $link in /*) dst=$link ;; ",
         "*) case $dst in */*) dst=${dst%/*}/$link ;; *) dst=$link ;; esac ;; esac; ",
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
-        "look() { mode=$1; uid=$3; gid=$4; }; ",
+        "look() { set -- $(ls -ldnL -- \"$1\" 2>/dev/null); mode=$1; uid=$3; gid=$4; }; ",
         "bits() { printf %s \"$mode\" | cut -c \"$1\" | tr st xx | tr -dc rwx; }; ",
-        "give() { if test \"$uid\" = \"$own\"; then ",
-        "chown -- \"$uid:$gid\" \"$1\" 2>/dev/null || ",
-        "chgrp -- \"$gid\" \"$1\" 2>/dev/null; fi; ",
-        "chmod -- \"$was\" \"$1\" 2>/dev/null; return 0; }; ",
-        // `like FILE OTHER`: the file, open as descriptor 3, gets what the
-        // other one has.
-        "like() { case $1 in */*) dir=${1%/*}/ ;; *) dir=. ;; esac; ",
-        "look $(ls -ldnL -- \"$dir\" 2>/dev/null); own=$uid; ",
-        "look $(ls -ldnL -- \"$2\" 2>/dev/null); ",
-        "test -n \"$mode\" || return 0; ",
-        "was=\"u=$(bits 2-4),g=$(bits 5-7),o=$(bits 8-10)\"; ",
-        "if test -L /proc/self/fd/0; then give /proc/self/fd/0 0>&3; return 0; fi; ",
-        "(unset CDPATH; cd -P -- \"$dir\" && set -- \"./${1##*/}\" $(ls -ldn .) && ",
-        "test \"$4\" = \"$(id -u)\" && ",
-        "case $2 in *+*) false ;; d????-??-*) give \"$1\" ;; *) false ;; esac); }; ",
+        // `mine DIR`: nobody but the login can change what is in it.
+        "mine() { look \"$1\"; case $uid:$mode in \"$me\":d????-??-*) ;; *) false ;; esac; }; ",
+        // `enter DATABASE NEW`: into a new directory next to the database, where
+        // the file NEW is to be made; `file` is the name it can be changed by.
+        "work=.rusk.${4%%.*}; ",
+        "enter() { case $1 in */*) cd -P -- \"${1%/*}/\" ;; esac && ",
+        "mkdir -m 700 -- \"$work\" && cd -P -- \"$work\" && test -d \"../$work\" && ",
+        "name=${1##*/} && new=$2 && ",
+        "if mine .; then file=./$new; else file=/proc/self/fd/0; fi; }; ",
+        "safe() { test \"$file\" = \"./$new\" || test -f /proc/self/fd/3 || test -f /dev/fd/3 || ",
+        "test \"$me\" != 0; }; ",
+        // `like OTHER..`: the new file, open as descriptor 3, gets what the first
+        // of these has that is a file.
+        "like() { look ..; own=$uid; ",
+        "for other in \"$@\"; do look \"$other\"; case $mode in -*) ",
+        "if test \"$uid\" = \"$own\"; then ",
+        "chown -- \"$uid:$gid\" \"$file\" 2>/dev/null 0>&3 || ",
+        "chgrp -- \"$gid\" \"$file\" 2>/dev/null 0>&3; fi; ",
+        "chmod -- \"u=$(bits 2-4),g=$(bits 5-7),o=$(bits 8-10)\" \"$file\" 2>/dev/null 0>&3; ",
+        "return 0 ;; esac; done; }; ",
         "tmp=$dst.$4; ",
         "(set -C; if test -e \"$dst\"; then umask 077; fi; ",
-        "{ cat >&3 && { like \"$tmp\" \"$dst\" || ",
-        "echo \"rusk: $dst is for this login only now: others can write to its directory, ",
-        "and there is no safe way to keep its mode there\" >&2; }; } 3> \"$tmp\") || { ",
+        "enter \"$dst\" \"${tmp##*/}\" && { { safe && like \"../$name\" && ",
+        "mv -f -- \"$new\" .. && cd -P .. && { rmdir -- \"$work\" 2>/dev/null; cat >&3; }; ",
+        "} 3> \"$new\" || { rm -f -- \"$new\"; rmdir -- \"../$work\" 2>/dev/null; false; }; }) || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "test -e \"$tmp\" || exit 24; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
@@ -541,16 +561,16 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "echo \"rusk: only $got of $3 bytes reached $dst; it was left as it was\" >&2; ",
         "exit 22; fi; ",
         "if test -n \"$5\" && test -f \"$1\"; then ",
-        "old=$1.backup.${4%%.*}.tmp; ",
-        // What it holds and its mode are those of one open file, descriptor
-        // 0: a name could stand for another one a moment later. (Not `cp`:
-        // that of busybox does not write to a file there already.)
-        "(set -C; umask 077; { from=$1; ",
-        "if test -L /proc/self/fd/0; then from=/proc/self/fd/0; fi; ",
-        "cat >&3 && { like \"$old\" \"$from\" || :; }; } 3> \"$old\" < \"$1\") 2>/dev/null && ",
-        "test ! -d \"$1.backup\" && mv -f -- \"$old\" \"$1.backup\" 2>/dev/null || { ",
-        "rm -f -- \"$old\"; ",
-        "echo \"rusk: could not keep $1.backup on the remote\" >&2; }; fi; ",
+        // What it holds and its mode are those of one open file, descriptor 0: a
+        // name could stand for another one a moment later. Without a name for that,
+        // the copy is for the login only, unless the directory is the login's own.
+        // (Not `cp`: that of busybox does not write to a file there already.)
+        "(set -C; umask 077; enter \"$1\" \"${1##*/}.backup\" && { { safe && cat >&3 && ",
+        "if mine ..; then like /proc/self/fd/0 /dev/fd/0 \"../$name\"; ",
+        "else like /proc/self/fd/0 /dev/fd/0; fi && mv -f -- \"$new\" ..; ",
+        "} 3> \"$new\" || { rm -f -- \"$new\"; false; }; }; ",
+        "kept=$?; rmdir -- \"../$work\"; exit $kept) 2>/dev/null < \"$1\" || ",
+        "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
         "{ test ! -d \"$dst\" && mv -- \"$tmp\" \"$dst\"; } || { test -e \"$tmp\" || exit 24; ",
         "echo \"rusk: cannot put $tmp in place of $dst\" >&2; rm -f -- \"$tmp\"; exit 23; }",
     );
@@ -1212,7 +1232,7 @@ mod tests {
                 let before = mode_of(&db) & 0o777;
                 let on_its_way = write(&db);
                 assert_eq!(mode_of(&db), before, "{shell}: {mode:o} became {:o}", mode_of(&db));
-                assert_eq!(on_its_way & 0o077, 0, "{shell}: {on_its_way:o}");
+                assert_eq!(on_its_way & 0o777, before, "{shell}: {on_its_way:o}");
                 let backup = mode_of(&dir.path().join("tasks.json.backup"));
                 assert_eq!(backup & 0o777, before, "{shell}: {backup:o}");
             }
@@ -1245,10 +1265,12 @@ mod tests {
     #[cfg(unix)]
     fn write_command_on(system: System, path: &Path, backup: bool) -> String {
         let command = ssh_write_command(&path.display().to_string(), 3, backup);
-        assert!(command.contains("/proc/self/fd/0"));
+        assert!(command.contains("/proc/self/fd/") && command.contains("/dev/fd/"));
         match system {
             System::AsItIs => command,
-            System::WithoutProc => command.replace("/proc/self/fd/0", "/no/such/fd"),
+            System::WithoutProc => {
+                command.replace("/proc/self/fd/", "/no/such/fd/").replace("/dev/fd/", "/no/such/fd/")
+            }
         }
     }
 
@@ -1298,9 +1320,10 @@ mod tests {
             let mut child = spawn_in(shell, &command).unwrap();
             let _ = child.stdin.take().unwrap().write_all(b"[2]");
             let out = child.wait_with_output().unwrap();
-            assert_eq!(out.status.code(), Some(21), "{shell}: {}", stderr_of(&out));
+            assert!(out.status.success(), "{shell}: {}", stderr_of(&out));
             is_untouched("a planted temp file");
-            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[1]", "{shell}");
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]", "{shell}");
+            std::fs::write(&db, "[1]").unwrap();
 
             // In place of the `.backup`, which is replaced.
             let backup = dir.path().join("tasks.json.backup");
@@ -1317,29 +1340,95 @@ mod tests {
         }
     }
 
-    /// Where an open file has no name and others can write to the
-    /// directory, the mode cannot be kept safely. The file is too strict
-    /// then, and the user is told.
+    /// What is no regular file is not written into: `set -C` opens it. Here
+    /// a FIFO, which would hold up the save until somebody reads it.
     #[test]
     #[cfg(unix)]
-    fn a_mode_that_cannot_be_kept_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("tasks.json");
-        std::fs::write(&db, "[1]").unwrap();
-        for path in [dir.path(), &db] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o777)).unwrap();
+    fn the_write_script_does_not_open_a_planted_fifo() {
+        use std::os::unix::fs::symlink;
+        for system in SYSTEMS {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let fifo = elsewhere.path().join("fifo");
+            crate::atomic::tests::make_fifo(&fifo);
+            // A reader, so that whoever opens it to write does not wait.
+            let mut reader = {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).custom_flags(libc::O_NONBLOCK).open(&fifo).unwrap()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            std::fs::write(&db, "[1]").unwrap();
+            let command = write_command_on(system, &db, true);
+            let at = command.rfind(".unlocked.tmp").unwrap();
+            let id = &command[at - 16..at];
+            for name in [format!("tasks.json.{id}.unlocked.tmp"), "tasks.json.backup".to_string()] {
+                symlink(&fifo, dir.path().join(name)).unwrap();
+            }
+            let mut child = spawn_in("sh", &command).unwrap();
+            child.stdin.take().unwrap().write_all(b"[2]").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{system:?}: {}", stderr_of(&out));
+            assert_eq!(stderr_of(&out), "", "{system:?}");
+            let mut got = Vec::new();
+            let _ = reader.read_to_end(&mut got);
+            assert!(got.is_empty(), "{system:?}: {got:?}");
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]");
+            assert_eq!(std::fs::read_to_string(dir.path().join("tasks.json.backup")).unwrap(), "[1]");
+            assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{system:?}");
         }
-        let mut child = spawn_in("sh", &write_command_on(System::WithoutProc, &db, true)).unwrap();
-        child.stdin.take().unwrap().write_all(b"[2]").unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", stderr_of(&out));
-        assert!(stderr_of(&out).starts_with("rusk: "), "{}", stderr_of(&out));
-        assert!(stderr_of(&out).contains("for this login only"), "{}", stderr_of(&out));
-        assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]");
-        for name in ["tasks.json", "tasks.json.backup"] {
-            let mode = std::fs::metadata(dir.path().join(name)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "{name}: {mode:o}");
+    }
+
+    /// A link in place of the database that somebody else has put there is
+    /// not followed. (Nobody can make a link of another user's here, so it
+    /// is the login that is told to be another one.)
+    #[test]
+    #[cfg(unix)]
+    fn the_write_script_follows_no_link_of_another_user() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("shadow");
+        std::fs::write(&victim, "[v]").unwrap();
+        let db = dir.path().join("tasks.json");
+        symlink(&victim, &db).unwrap();
+        if std::fs::symlink_metadata(&db).unwrap().uid() == 0 {
+            eprintln!("skipping: running as root, whose links are followed");
+            return;
+        }
+        for shell in shells() {
+            let command = write_command_on(System::AsItIs, &db, true);
+            let as_another = command.replace("me=$(id -u)", "me=4294967");
+            assert_ne!(command, as_another);
+            let mut child = spawn_in(shell, &as_another).unwrap();
+            let _ = child.stdin.take().unwrap().write_all(b"[2]");
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(25), "{shell}: {}", stderr_of(&out));
+            assert!(stderr_of(&out).contains("belongs to another user"), "{}", stderr_of(&out));
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "[v]", "{shell}");
+            assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{shell}");
+        }
+    }
+
+    /// A mount that knows no owners or modes shows no directory as the
+    /// login's own: a save works there as well.
+    #[test]
+    #[cfg(unix)]
+    fn the_write_script_works_where_no_directory_is_private() {
+        for system in SYSTEMS {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            std::fs::write(&db, "[1]").unwrap();
+            let command = write_command_on(system, &db, true);
+            let nowhere = command.replace("d????-??-*", "nothing");
+            assert_ne!(command, nowhere);
+            let mut child = spawn_in("sh", &nowhere).unwrap();
+            child.stdin.take().unwrap().write_all(b"[2]").unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{system:?}: {}", stderr_of(&out));
+            assert_eq!(stderr_of(&out), "", "{system:?}");
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]");
+            assert_eq!(std::fs::read_to_string(dir.path().join("tasks.json.backup")).unwrap(), "[1]");
+            assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{system:?}");
         }
     }
 

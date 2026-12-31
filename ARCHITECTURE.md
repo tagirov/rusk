@@ -661,8 +661,12 @@ Check and write are one step:
   so that a rusk running there waits for it; a save that one went ahead of
   is a `StaleDatabase` like any other. It gets the mode and the owner of the
   database as a local one does, from what `ls -n` says about that. The
-  script goes by the open file (`/proc/self/fd`) for it, never by a name
-  that whoever owns the directory could make a link.
+  login may be root and the directory somebody else's, who can put a link
+  in place of any name there. So the file is made in a new directory that
+  only the login can write to, gets owner and mode there, and is moved out
+  before the data comes; after that the script writes to the open file. A
+  link in place of the database is followed only if it is the login's own
+  or root's, as it is locally.
 - The `.backup` rotation and the git commit happen inside that step, after
   the staleness check, so a refused save leaves the backup alone.
 

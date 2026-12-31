@@ -73,8 +73,9 @@ src/
 │   └── editor/          # Interactive full-screen editor (crossterm): task text + first-line date
 │       ├── mod.rs       # Session loop: setup → poll → dispatch → render; save/cancel exits
 │       ├── state.rs     # EditorState: buffer, cursor, selection, snapshots
-│       ├── view.rs      # Layout, word-aware soft wrap by cells, date highlighting, footer
+│       ├── view.rs      # Layout, word-aware soft wrap by cells, date and match highlighting, footer / find line
 │       ├── input.rs     # Key / mouse / paste dispatch into Actions
+│       ├── find.rs      # Search in the text: the find line (Ctrl+F) and F3
 │       ├── terminal.rs  # TerminalGuard (alt screen / raw mode / signals / panic hook), help, discard confirm
 │       ├── history.rs   # Undo/redo stacks with single-char coalescing
 │       ├── text_ops.rs  # Pure text helpers: char boundaries, word jumps, multi-line edits
@@ -122,6 +123,7 @@ cli/formatter
 
 cli/editor
   ├── crossterm (raw mode, cursor) [feature = "interactive"]
+  ├── search    (Query)
   ├── arboard   (system clipboard) [feature = "clipboard"]
   └── error     (AppError::SkipTask)
 
@@ -213,11 +215,11 @@ tasks without that day are kept and counted.
 
 With `interactive`, `rusk edit <id>` opens the full-screen editor for task
 text and an optional due date on the first line: `Enter` inserts a newline,
-`Ctrl+S` saves, `Esc` skips, `Ctrl+G` / `F1` shows the in-editor help
-(including the date syntax). The same editor is used for `rusk add` with no
-inline task text (an optional `rusk add -d …` pre-fills the first line;
-drafts use the `new-task` key). Both need a TTY and say so when there is
-none.
+`Ctrl+S` saves, `Esc` skips, `Ctrl+F` searches, `Ctrl+G` / `F1` shows the
+in-editor help (including the date syntax). The same editor is used for
+`rusk add` with no inline task text (an optional `rusk add -d …` pre-fills
+the first line; drafts use the `new-task` key). Both need a TTY and say so
+when there is none.
 
 **Giving the terminal back.** However a session ends (`Ctrl+S`, `Esc`, an
 error, a panic, or a terminating signal), `terminal::TerminalGuard` gives
@@ -275,6 +277,25 @@ control character from it reaches the terminal.
 - The editor does not switch the kitty keyboard protocol on: with it, a
   non-Latin layout reports Ctrl+S as the letter of that layout and no
   shortcut works.
+
+**Search.**
+
+- The find line (`find::Find`) is state beside `EditorState`, drawn by
+  `view::render` in the footer's place. It has no event loop of its own: the
+  session loop hands every key, paste and mouse event to it first, and it
+  passes back what is the editor's. Signals, autosave and resizes go on as
+  before.
+- It names the keys as `input::handle_key` does (`input::key_press`: Ctrl+ы,
+  Caps Lock).
+- `search::Query` runs over the joined buffer once per change of the query
+  and never for a frame. The matches are kept as (line, byte) positions; a
+  row finds its own with a binary search.
+- The current match is the ordinary selection. The place the line was opened
+  at (cursor, selection, view) is kept and put back when nothing matches.
+- With the line open the view follows the start of the match instead of the
+  cursor at its end (`view::settle_on_match`): the end of a match on a soft
+  wrap or a line break is on a later row, and a low window would show that
+  row alone.
 
 **The date on the first line.**
 

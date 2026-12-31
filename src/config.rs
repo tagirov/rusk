@@ -220,7 +220,7 @@ theme_keys! {
     done_marker => ColorValue::Dim,           // a done task's ✔, id, date and dependencies: faint, like its text
     priority_marker => ColorValue::Rgb(255, 165, 0),
     task_id => ColorValue::Default,           // bold only
-    search_match => ColorValue::Named(3),     // yellow `rusk search` highlight
+    search_match => ColorValue::Named(3),     // yellow: what a search found
     keyword => ColorValue::Named(3),          // yellow TEMP / INFO tokens
     date_overdue => ColorValue::Named(1),     // red
     date_upcoming => ColorValue::Named(6),    // cyan

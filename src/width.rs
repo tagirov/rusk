@@ -57,6 +57,22 @@ pub fn prefix_within(s: &str, max: usize) -> usize {
     end
 }
 
+/// Byte index where the longest suffix of `s` that fits into `max` cells
+/// starts. Unlike [`prefix_within`] it may be empty: it is for the end of a
+/// text that is shown, not for a text cut into rows.
+pub fn suffix_within(s: &str, max: usize) -> usize {
+    let mut used = 0usize;
+    let mut start = s.len();
+    for (offset, g) in s.grapheme_indices(true).rev() {
+        used += cluster_width(g);
+        if used > max {
+            break;
+        }
+        start = offset;
+    }
+    start
+}
+
 /// Byte index of the cluster boundary at cell column `cell`, clamped to the
 /// end of `s`. A column inside a wide cluster maps to that cluster's start,
 /// so a click anywhere on a CJK character puts the cursor in front of it.
@@ -114,6 +130,23 @@ mod tests {
         assert_eq!(prefix_within(s, 6), s.len());
         let fam = "👨\u{200d}👩\u{200d}👧x";
         assert_eq!(prefix_within(fam, 2), fam.len() - 1);
+    }
+
+    #[test]
+    fn suffixes_start_on_cluster_boundaries() {
+        let s = "a日本語";
+        assert_eq!(&s[suffix_within(s, 0)..], "");
+        assert_eq!(&s[suffix_within(s, 1)..], ""); // half a cell does not fit
+        assert_eq!(&s[suffix_within(s, 2)..], "語");
+        assert_eq!(&s[suffix_within(s, 5)..], "本語");
+        assert_eq!(&s[suffix_within(s, 6)..], "日本語");
+        assert_eq!(&s[suffix_within(s, 7)..], s);
+        assert_eq!(suffix_within("", 5), 0);
+        let fam = "x👨\u{200d}👩\u{200d}👧";
+        assert_eq!(suffix_within(fam, 1), fam.len());
+        assert_eq!(suffix_within(fam, 2), 1);
+        let accents = "e\u{301}e\u{301}";
+        assert_eq!(&accents[suffix_within(accents, 1)..], "e\u{301}");
     }
 
     #[test]

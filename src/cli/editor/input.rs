@@ -69,7 +69,7 @@ fn edit(
 /// type the bare letter (REVIEW №46). Windows reports AltGr as Ctrl+Alt along
 /// with the character it made (`@`, `€`), so there that pair types; a unix
 /// terminal sends such a character without modifiers.
-fn types_text(modifiers: KeyModifiers) -> bool {
+pub(super) fn types_text(modifiers: KeyModifiers) -> bool {
     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
     let alt = modifiers.contains(KeyModifiers::ALT);
     let other = modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
@@ -96,27 +96,30 @@ fn selectable_move(
     history.break_run();
 }
 
-pub(super) fn handle_key(
-    ev: KeyEvent,
-    state: &mut EditorState,
-    history: &mut History,
-    clipboard: &mut EditorClipboard,
-    ctx: &EditorContext<'_>,
-) -> Result<Action> {
+/// A key press by the name the shortcuts know it by.
+pub(super) struct KeyPress {
+    pub code: KeyCode,
+    pub modifiers: KeyModifiers,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// The press `ev` is, for the shortcuts of the text and of the find line
+/// alike; `None` for the release of a key.
+pub(super) fn key_press(ev: KeyEvent) -> Option<KeyPress> {
     if ev.kind != KeyEventKind::Press {
-        return Ok(Action::Continue);
+        return None;
     }
-    // A key is about the text at the cursor: the view goes back to it.
-    state.follow_cursor = true;
     let KeyEvent {
         code, modifiers, ..
     } = ev;
     let shift = modifiers.contains(KeyModifiers::SHIFT);
     let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+    let alt = modifiers.contains(KeyModifiers::ALT);
     // Under Ctrl a letter is its key, whatever its case: Windows puts Caps
     // Lock in the case (Ctrl+S arrives as `S`), and a terminal that reports
     // Ctrl+Shift+K may send the capital along with the Shift.
-    let alt = modifiers.contains(KeyModifiers::ALT);
     // Under Ctrl a Cyrillic letter that sits on one key in every layout is
     // that key: Ctrl+ы is Ctrl+S, the save — where the terminal reports the
     // Ctrl with the letter at all (REVIEW section 4; see EDITOR.md). Not
@@ -126,6 +129,21 @@ pub(super) fn handle_key(
         KeyCode::Char(c) if ctrl && !alt => KeyCode::Char(latin_key(c).unwrap_or(c)),
         code => code,
     };
+    Some(KeyPress { code, modifiers, shift, ctrl, alt })
+}
+
+pub(super) fn handle_key(
+    ev: KeyEvent,
+    state: &mut EditorState,
+    history: &mut History,
+    clipboard: &mut EditorClipboard,
+    ctx: &EditorContext<'_>,
+) -> Result<Action> {
+    let Some(KeyPress { code, modifiers, shift, ctrl, alt }) = key_press(ev) else {
+        return Ok(Action::Continue);
+    };
+    // A key is about the text at the cursor: the view goes back to it.
+    state.follow_cursor = true;
     let vw = view::editor_text_layout(ctx.cols as usize, ctx.prompt_width).0;
 
     // Set by arms that create a selection without shift (Ctrl+A) so the

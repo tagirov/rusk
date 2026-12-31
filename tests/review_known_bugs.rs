@@ -45,6 +45,8 @@ use rusk::{Backend, StaleDatabase, Task, TaskManager};
 
 mod common;
 use common::Sandbox;
+#[cfg(all(unix, feature = "interactive"))]
+use common::{CTRL_S, EDITOR_UP, in_editor};
 
 fn task(id: u32, text: &str) -> Task {
     Task {
@@ -5222,21 +5224,6 @@ fn r19_compact_view_marks_a_task_it_shortened() {
 // the screen, and what counts is what it saved. The pure parts are
 // unit-tested in `src/cli/editor/` (`text_ops`, `state`, `input`) and in
 // `src/cli/handlers.rs` (the prefill and the first-line date).
-
-/// The editor has the screen (alternate screen entered).
-#[cfg(all(unix, feature = "interactive"))]
-const EDITOR_UP: &[u8] = b"\x1b[?1049h";
-#[cfg(all(unix, feature = "interactive"))]
-const CTRL_S: &[u8] = b"\x13";
-
-/// `rusk <args>` in a pty, keys typed 150 ms apart once the editor is up.
-#[cfg(all(unix, feature = "interactive"))]
-fn in_editor(sb: &Sandbox, args: &[&str], keys: &[&[u8]], kitty: bool) -> Option<common::PtyRun> {
-    let steps: Vec<(u64, &[u8])> = keys.iter().map(|k| (150, *k)).collect();
-    let run = sb.in_pty(args, EDITOR_UP, &steps, kitty)?;
-    assert!(run.code.is_some(), "the editor did not exit: {}", String::from_utf8_lossy(&run.screen));
-    Some(run)
-}
 
 /// REVIEW №9: Ctrl+W and Ctrl+← went back two words.
 #[test]

@@ -1,5 +1,6 @@
-//! Rendering of the alternate-screen editor: soft-wrap visuals, selection
-//! and date-header coloring, footer with scroll indicators and dirty marker.
+//! Rendering of the alternate-screen editor: soft-wrap visuals, selection,
+//! search match and date-header coloring, footer with scroll indicators and
+//! dirty marker, the find line in its place.
 
 use anyhow::Result;
 use colored::*;
@@ -11,6 +12,7 @@ use crossterm::{
 };
 use std::io::{self, Write};
 
+use super::find::{self, FindLine, Span};
 use super::text_ops;
 use crate::config::theme;
 
@@ -31,7 +33,8 @@ fn fallback_size(size: Option<(u16, u16)>) -> (u16, u16) {
 
 /// The hotkey hint, longest first: the footer shows the first one that fits
 /// next to the dirty glyph.
-const ML_FOOTER_VARIANTS: [&str; 3] = [
+const ML_FOOTER_VARIANTS: [&str; 4] = [
+    "^S save · ^F find · ^G help · Esc cancel",
     "^S save  ·  ^G help  ·  Esc cancel",
     "^S save · ^G help · Esc cancel",
     "^S · ^G · Esc",
@@ -327,8 +330,9 @@ fn print_selected(stdout: &mut io::Stdout, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Print one visual chunk with the selection and a bold date highlight
-/// (green, or red if the leading date is before today) on the first line.
+/// Print one visual chunk with the selection, the search matches (`found`,
+/// as byte ranges of the chunk) and a bold date highlight (green, or red if
+/// the leading date is before today) on the first line.
 #[allow(clippy::too_many_arguments)]
 fn print_visual_chunk(
     stdout: &mut io::Stdout,
@@ -336,7 +340,8 @@ fn print_visual_chunk(
     buf_idx: usize,
     start_byte: usize,
     content: &str,
-    sel: Option<((usize, usize), (usize, usize))>,
+    sel: Option<Span>,
+    found: &[std::ops::Range<usize>],
     date_len: usize,
     date_past: bool,
 ) -> Result<()> {
@@ -386,42 +391,49 @@ fn print_visual_chunk(
     };
     let date_past = buf_idx == 0 && date_past;
 
-    let emit = |stdout: &mut io::Stdout, text: &str, selected: bool, is_date: bool| -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        if selected {
-            print_selected(stdout, text)?;
-        } else if is_date {
-            if date_past {
+    for (range, paint) in chunk_runs(content.len(), sel_in_chunk, found, date_end_in_chunk) {
+        let text = &content[range];
+        match paint {
+            Paint::Selected => print_selected(stdout, text)?,
+            Paint::Found => {
+                stdout.queue(Print(theme().search_match.paint(text).bold()))?;
+            }
+            Paint::Date if date_past => {
                 stdout.queue(Print(theme().date_overdue.paint(text).bold()))?;
-            } else {
+            }
+            Paint::Date => {
                 stdout.queue(Print(theme().editor_date.paint(text).bold()))?;
             }
-        } else {
-            stdout.queue(Print(theme().editor_text.paint(text)))?;
+            Paint::Plain => {
+                stdout.queue(Print(theme().editor_text.paint(text)))?;
+            }
         }
-        Ok(())
-    };
-
-    for (range, selected, is_date) in
-        chunk_runs(content.len(), sel_in_chunk, date_end_in_chunk)
-    {
-        emit(stdout, &content[range], selected, is_date)?;
     }
     Ok(())
 }
 
-/// Break a visual row at the date / selection boundaries so each run is
-/// homogeneous and can be printed with a single color: `(byte range in the
-/// row, selected, is date)`. Every boundary the caller hands in is a char
-/// boundary, so slicing the row by these ranges is always valid.
+/// How a stretch of a row is painted. Where several hold, the first one here
+/// wins: the current match is the selection, and shows over the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paint {
+    Selected,
+    Found,
+    Date,
+    Plain,
+}
+
+/// Break a visual row at the date / match / selection boundaries so each run
+/// is homogeneous and can be printed with a single color. `found` is in the
+/// order of the row and does not overlap. Every boundary the caller hands in
+/// is a char boundary, so slicing the row by these ranges is always valid.
 fn chunk_runs(
     chunk_len: usize,
     sel_in_chunk: Option<(usize, usize)>,
+    found: &[std::ops::Range<usize>],
     date_end_in_chunk: usize,
-) -> Vec<(std::ops::Range<usize>, bool, bool)> {
+) -> Vec<(std::ops::Range<usize>, Paint)> {
     let mut stops: Vec<usize> = vec![0, chunk_len];
+    stops.extend(found.iter().flat_map(|range| [range.start, range.end]));
     if date_end_in_chunk > 0 && date_end_in_chunk < chunk_len {
         stops.push(date_end_in_chunk);
     }
@@ -437,17 +449,23 @@ fn chunk_runs(
     stops.dedup();
 
     let mut runs = Vec::new();
+    let mut found = found.iter().peekable();
     for i in 1..stops.len() {
         let (a, b) = (stops[i - 1], stops[i]);
         if a == b {
             continue;
         }
-        let selected = match sel_in_chunk {
-            Some((ss, se)) => a >= ss && b <= se,
-            None => false,
+        while found.next_if(|range| range.end <= a).is_some() {}
+        let paint = if sel_in_chunk.is_some_and(|(ss, se)| a >= ss && b <= se) {
+            Paint::Selected
+        } else if found.peek().is_some_and(|range| range.start <= a) {
+            Paint::Found
+        } else if b <= date_end_in_chunk {
+            Paint::Date
+        } else {
+            Paint::Plain
         };
-        let is_date = date_end_in_chunk > 0 && b <= date_end_in_chunk;
-        runs.push((a..b, selected, is_date));
+        runs.push((a..b, paint));
     }
     runs
 }
@@ -512,12 +530,64 @@ fn render_footer(
         }
     }
 
-    stdout.queue(MoveTo(status_x as u16, footer_row))?;
+    print_dirty_glyph(stdout, status_x, footer_row, dirty)
+}
+
+fn print_dirty_glyph(stdout: &mut io::Stdout, x: usize, row: u16, dirty: bool) -> Result<()> {
+    stdout.queue(MoveTo(x as u16, row))?;
     if dirty {
         stdout.queue(Print(theme().editor_dirty.paint("●")))?;
     } else {
         stdout.queue(Print(theme().editor_clean.paint("○")))?;
     }
+    Ok(())
+}
+
+/// Paint the find line in the place of the footer and leave the cursor
+/// behind its query. The line is as wide as the text column and starts where
+/// it does: centered like the hint it would move with every letter. The
+/// dirty glyph keeps to the margin on its right.
+fn render_find_line(
+    stdout: &mut io::Stdout,
+    row: u16,
+    term_cols: usize,
+    text_left: usize,
+    text_width: usize,
+    line: &FindLine,
+    dirty: bool,
+) -> Result<()> {
+    // In a window too narrow for the margins the text column may begin past
+    // its edge.
+    let left = text_left.min(term_cols.saturating_sub(1));
+    let room = text_width.min(term_cols - left);
+    let layout = line.layout(room);
+    let gap = " ".repeat(find::GAP);
+
+    stdout.queue(MoveTo(left as u16, row))?;
+    stdout.queue(Print(theme().editor_footer.paint(layout.label)))?;
+    if line.is_suggested() {
+        // As a selected text: typing replaces it.
+        print_selected(stdout, layout.query)?;
+    } else {
+        stdout.queue(Print(theme().editor_text.paint(layout.query)))?;
+    }
+    if !layout.status.is_empty() {
+        let color = if layout.status == find::NO_MATCHES { theme().warning } else { theme().editor_footer };
+        stdout.queue(Print(&gap))?;
+        stdout.queue(Print(color.paint(&layout.status)))?;
+    }
+    if !layout.hints.is_empty() {
+        stdout.queue(Print(&gap))?;
+        stdout.queue(Print(theme().editor_footer.paint(layout.hints)))?;
+    }
+
+    let glyph_x = left + room + STATUS_GLYPH_W - 1;
+    if glyph_x < term_cols {
+        print_dirty_glyph(stdout, glyph_x, row, dirty)?;
+    }
+    let cursor_x = (left + layout.cursor()).min(term_cols.saturating_sub(1));
+    stdout.queue(MoveTo(cursor_x as u16, row))?;
+    stdout.queue(Show)?;
     Ok(())
 }
 
@@ -562,6 +632,24 @@ pub(super) fn settle_view_top(
     top.min(visuals_len.saturating_sub(available_text))
 }
 
+/// [`settle_view_top`] for a match: its start is brought into view, and its
+/// end with it when the window has room for both.
+pub(super) fn settle_on_match(
+    view_top: usize,
+    visuals: &[VisualRow],
+    lines: &[String],
+    (start, end): Span,
+    available_text: usize,
+) -> usize {
+    // The row of its last character: a match that ends on a soft wrap has
+    // its end, the cursor's place, on the row after it.
+    let last = text_ops::prev_char_boundary(&lines[end.0], end.1);
+    [(end.0, last), start].iter().fold(view_top, |top, &(row, col)| {
+        let vis_row = visual_pos(visuals, lines, row, col).0;
+        settle_view_top(top, vis_row, true, available_text, visuals.len())
+    })
+}
+
 pub(super) struct RenderInput<'a> {
     pub prompt: &'a str,
     pub prompt_width: usize,
@@ -572,7 +660,9 @@ pub(super) struct RenderInput<'a> {
     pub cursor_col: usize,
     pub view_top: &'a mut usize,
     pub follow_cursor: bool,
-    pub selection: Option<((usize, usize), (usize, usize))>,
+    pub selection: Option<Span>,
+    /// The find line, when it is open: it takes the footer's place.
+    pub find: Option<&'a FindLine>,
     pub dirty: bool,
     pub relative_date_base: Option<chrono::NaiveDate>,
 }
@@ -589,13 +679,19 @@ pub(super) fn render(stdout: &mut io::Stdout, r: RenderInput<'_>) -> Result<()> 
     let (cursor_vis_row, cursor_vis_col) =
         visual_pos(&visuals, r.lines, r.cursor_row, r.cursor_col);
 
-    *r.view_top = settle_view_top(
-        *r.view_top,
-        cursor_vis_row,
-        r.follow_cursor,
-        available_text,
-        visuals.len(),
-    );
+    // With the find line open it is the match that is looked at, not the
+    // cursor at its end.
+    let current_match = r.find.and_then(FindLine::current).filter(|_| r.follow_cursor);
+    *r.view_top = match current_match {
+        Some(found) => settle_on_match(*r.view_top, &visuals, r.lines, found, available_text),
+        None => settle_view_top(
+            *r.view_top,
+            cursor_vis_row,
+            r.follow_cursor,
+            available_text,
+            visuals.len(),
+        ),
+    };
 
     // Clear from the top; text starts at `editor_row` (vertically centered when width allows).
     stdout.queue(MoveTo(0, 0))?;
@@ -614,7 +710,14 @@ pub(super) fn render(stdout: &mut io::Stdout, r: RenderInput<'_>) -> Result<()> 
     let date_len = ld.map_or(0, |(n, _)| n);
     let date_past = ld.is_some_and(|(_, d)| d < chrono::Local::now().date_naive());
 
-    let visible_count = available_text.min(visuals.len().saturating_sub(*r.view_top));
+    // A one-row window has room for the text or the line below it, not both.
+    let one_row = term_rows_u16 < 2;
+    let visible_count = if one_row && r.find.is_some() {
+        0
+    } else {
+        available_text.min(visuals.len().saturating_sub(*r.view_top))
+    };
+    let matches = r.find.map_or(&[][..], FindLine::matches);
     let pad: String = " ".repeat(r.prompt_width);
     for v_i in 0..visible_count {
         let (buf_idx, range) = &visuals[*r.view_top + v_i];
@@ -637,6 +740,7 @@ pub(super) fn render(stdout: &mut io::Stdout, r: RenderInput<'_>) -> Result<()> 
             range.start,
             content,
             sel_range,
+            &find::matches_in_row(matches, *buf_idx, range),
             date_len,
             date_past,
         )?;
@@ -656,8 +760,13 @@ pub(super) fn render(stdout: &mut io::Stdout, r: RenderInput<'_>) -> Result<()> 
     let text_right_excl = content_left + r.prompt_width + visible_width;
     let has_up = *r.view_top > 0;
     let has_down = *r.view_top + available_text < visuals.len();
-    // A one-row window has room for the text or the footer, not both.
-    if term_rows_u16 >= 2 {
+    if let Some(line) = r.find {
+        let text_left = content_left + r.prompt_width;
+        render_find_line(stdout, footer_row, term_cols, text_left, visible_width, line, r.dirty)?;
+        stdout.flush().ok();
+        return Ok(());
+    }
+    if !one_row {
         render_footer(
             stdout,
             footer_row,
@@ -751,9 +860,11 @@ mod tests {
     /// dirty glyph was then drawn over one of its letters.
     #[test]
     fn the_footer_hint_shortens_to_fit_beside_the_glyph() {
-        assert_eq!(footer_hint(80), ML_FOOTER_VARIANTS[0]);
-        assert_eq!(footer_hint(36), ML_FOOTER_VARIANTS[0]);
-        assert_eq!(footer_hint(35), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(footer_hint(80), "^S save · ^F find · ^G help · Esc cancel");
+        assert_eq!(footer_hint(42), ML_FOOTER_VARIANTS[0]);
+        assert_eq!(footer_hint(41), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(footer_hint(36), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(footer_hint(35), ML_FOOTER_VARIANTS[2]);
         assert_eq!(footer_hint(30), "^S · ^G · Esc");
         assert_eq!(footer_hint(12), "^S · ^G");
         assert_eq!(footer_hint(6), "^S");
@@ -878,34 +989,94 @@ mod tests {
 
     #[test]
     fn colored_runs_follow_byte_offsets() {
+        use Paint::*;
         // Row "日本語 text": a selection over the three wide chars and a
         // date of the same byte length must not be confused with each other
         // - both are byte offsets into the row now, not char counts.
         let nine = "日本語".len();
         assert_eq!(
-            chunk_runs(14, Some((0, nine)), 0),
-            vec![(0..nine, true, false), (nine..14, false, false)]
+            chunk_runs(14, Some((0, nine)), &[], 0),
+            vec![(0..nine, Selected), (nine..14, Plain)]
         );
         // A date shorter than the row colors only its own bytes.
         assert_eq!(
-            chunk_runs(14, None, nine),
-            vec![(0..nine, false, true), (nine..14, false, false)]
+            chunk_runs(14, None, &[], nine),
+            vec![(0..nine, Date), (nine..14, Plain)]
         );
         // Selection inside the date: the date splits around it, the tail
         // after the date stays plain.
         assert_eq!(
-            chunk_runs(14, Some((3, 6)), nine),
-            vec![
-                (0..3, false, true),
-                (3..6, true, true),
-                (6..nine, false, true),
-                (nine..14, false, false)
-            ]
+            chunk_runs(14, Some((3, 6)), &[], nine),
+            vec![(0..3, Date), (3..6, Selected), (6..nine, Date), (nine..14, Plain)]
         );
         // A whole row that is date, and a row with neither.
-        assert_eq!(chunk_runs(9, None, 9), vec![(0..9, false, true)]);
-        assert_eq!(chunk_runs(9, None, 0), vec![(0..9, false, false)]);
-        assert_eq!(chunk_runs(0, None, 0), vec![]);
+        assert_eq!(chunk_runs(9, None, &[], 9), vec![(0..9, Date)]);
+        assert_eq!(chunk_runs(9, None, &[], 0), vec![(0..9, Plain)]);
+        assert_eq!(chunk_runs(0, None, &[], 0), vec![]);
+    }
+
+    /// The selection (the current match) shows over the other matches, a
+    /// match over the date, the date over plain text.
+    #[test]
+    fn a_match_is_painted_over_the_date_and_under_the_selection() {
+        use Paint::*;
+        let runs = |len, sel, found: &[(usize, usize)], date| {
+            let found: Vec<_> = found.iter().map(|&(from, to)| from..to).collect();
+            chunk_runs(len, sel, &found, date)
+        };
+        assert_eq!(
+            runs(20, Some((12, 15)), &[(2, 5), (8, 11), (12, 15), (17, 20)], 10),
+            vec![
+                (0..2, Date),
+                (2..5, Found),
+                (5..8, Date),
+                (8..10, Found),
+                (10..11, Found),
+                (11..12, Plain),
+                (12..15, Selected),
+                (15..17, Plain),
+                (17..20, Found)
+            ]
+        );
+        // Matches side by side, and one that is the whole row.
+        assert_eq!(runs(4, None, &[(0, 2), (2, 4)], 0), vec![(0..2, Found), (2..4, Found)]);
+        assert_eq!(runs(4, None, &[(0, 4)], 4), vec![(0..4, Found)]);
+        // A selection of the user's own over part of a match.
+        assert_eq!(runs(6, Some((2, 6)), &[(0, 4)], 0), vec![(0..2, Found), (2..4, Selected), (4..6, Selected)]);
+    }
+
+    /// The view goes to the start of a match, and shows its end too when it
+    /// has the rows for both.
+    #[test]
+    fn the_view_settles_on_a_match() {
+        // Ten lines of one row, "aaa bbbb" / " x" (width 8), ten more.
+        let mut text = vec!["one"; 10];
+        text.push("aaa bbbb x");
+        text.extend(vec!["two"; 10]);
+        let l = lines(&text);
+        let visuals = compute_visuals(&l, 8);
+        assert_eq!(visuals.len(), 22);
+        let settle = |top, span, av| settle_on_match(top, &visuals, &l, span, av);
+
+        // "bbbb" ends on the wrap: its cursor is a row further down, the
+        // match is not.
+        let bbbb = ((10, 4), (10, 8));
+        assert_eq!(visual_pos(&visuals, &l, 10, 8).0, 11);
+        assert_eq!(settle(0, bbbb, 1), 10);
+        assert_eq!(settle(21, bbbb, 1), 10);
+        assert_eq!(settle(0, bbbb, 5), 6);
+
+        // Over a line break, from below: the start is not left above.
+        let over = ((9, 0), (10, 8));
+        assert_eq!(settle(17, over, 5), 9);
+        assert_eq!(settle(0, over, 5), 6);
+        // In view already: nothing moves.
+        assert_eq!(settle(8, over, 5), 8);
+        // No room for both ends: the start, from either side.
+        let long = ((3, 0), (15, 2));
+        for top in [0, 3, 8, 17] {
+            assert_eq!(settle(top, long, 5), 3, "from {top}");
+        }
     }
 
     #[test]

@@ -36,6 +36,7 @@ tests/
 ├── id_list_tests.rs                # Task id lists on the command line (parse_id_list, split_leading_ids, parse_id_args, parse_edit_args)
 ├── persistence_tests.rs            # Data persistence and save/load tests
 ├── restore_tests.rs                # Backup restore functionality tests
+├── find_tests.rs                   # Search in the interactive editor (Ctrl+F, F3), in a pty
 ├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
 ├── review_urgent_tests.rs          # Regression tests for the urgent REVIEW.md fixes (№1, №6, №7, №154, №161)
@@ -130,6 +131,14 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   marking done, unmarking, already-marked tasks, not-found tasks, return
   values.
 
+### The interactive editor
+
+- **`find_tests.rs`**: the search in the editor, driven in a pty like the R24
+  tests below: what the keys do to the saved text, and what is on the screen
+  (`frames` reads the drawn frames back into rows, colors and the cursor).
+  The rules are unit-tested in `src/cli/editor/find.rs` and `view.rs`. Most
+  other tests of the editor are in `review_known_bugs.rs` (R24, R30).
+
 ### Review regressions and the web
 
 - **`review_urgent_tests.rs`**: regression tests for the urgent REVIEW.md
@@ -161,6 +170,8 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   pseudo-terminal through `common/pty_driver.py` (see R24 and R30 below);
   `PtyStep::Run` lets a second `rusk` at the database while the first one
   waits for a key.
+  `in_editor` types keys into the editor and expects it to exit; it waits a
+  second after a lone Esc, which would be Alt with the key after it.
 
 Every test that runs the binary must go through a `Sandbox`:
 

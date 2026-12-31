@@ -6,6 +6,7 @@
 //! * [`state`]     — [`state::EditorState`] with movement / editing methods.
 //! * [`history`]   — undo / redo ring buffers.
 //! * [`clipboard`] — system-clipboard wrapper with a process-local fallback.
+//! * [`find`]      — search in the text: the find line and F3.
 //! * [`mouse`]     — click tracker and screen → buffer coordinate mapping.
 //! * [`view`]      — soft-wrapping, rendering, footer / scroll / dirty glyphs.
 //! * [`terminal`]  — alt-screen / raw-mode control, help, confirm-discard.
@@ -22,6 +23,8 @@ pub(crate) mod text_ops;
 mod clipboard;
 #[cfg(feature = "interactive")]
 pub(crate) mod draft;
+#[cfg(feature = "interactive")]
+mod find;
 #[cfg(feature = "interactive")]
 mod history;
 #[cfg(feature = "interactive")]
@@ -95,12 +98,14 @@ pub(crate) fn run_editor(
     let mut history = history::History::new();
     let mut clipboard = clipboard::EditorClipboard::new();
     let mut click_tracker = mouse::ClickTracker::default();
+    let mut find = find::Find::default();
     let mut autosave = draft::Autosave::default();
 
     let first_line_colored = extras.first_line_colored.clone();
 
     let render = |stdout: &mut io::Stdout,
                   state: &mut state::EditorState,
+                  find: &find::Find,
                   term_size: (u16, u16)|
      -> Result<()> {
         let selection = state.selection_range();
@@ -118,13 +123,14 @@ pub(crate) fn run_editor(
                 view_top: &mut state.view_top,
                 follow_cursor: state.follow_cursor,
                 selection,
+                find: find.line(),
                 dirty,
                 relative_date_base: extras.relative_date_base,
             },
         )
     };
 
-    render(&mut stdout, &mut state, init_size)?;
+    render(&mut stdout, &mut state, &find, init_size)?;
 
     'events: loop {
         draft::tick(&extras, &state.lines, &baseline, &mut autosave);
@@ -159,16 +165,26 @@ pub(crate) fn run_editor(
                 stdout.flush().ok();
                 Action::Continue
             }
-            Event::Key(k) => input::handle_key(k, &mut state, &mut history, &mut clipboard, &ctx)?,
-            Event::Mouse(m) => input::handle_mouse(
-                m,
-                &mut state,
-                &mut history,
-                &mut clipboard,
-                &mut click_tracker,
-                &ctx,
-            )?,
-            Event::Paste(s) => input::handle_paste(s, &mut state, &mut history, &ctx)?,
+            // An open find line has the first word on each of them.
+            Event::Key(k) => match find.handle_key(k, &mut state, &mut history, &mut clipboard, &ctx) {
+                Some(action) => action,
+                None => input::handle_key(k, &mut state, &mut history, &mut clipboard, &ctx)?,
+            },
+            Event::Mouse(m) => match find.handle_mouse(&m, &mut state, &mut clipboard, &ctx) {
+                Some(action) => action,
+                None => input::handle_mouse(
+                    m,
+                    &mut state,
+                    &mut history,
+                    &mut clipboard,
+                    &mut click_tracker,
+                    &ctx,
+                )?,
+            },
+            Event::Paste(s) => match find.handle_paste(&s, &mut state, &ctx) {
+                Some(action) => action,
+                None => input::handle_paste(s, &mut state, &mut history, &ctx)?,
+            },
             _ => Action::Continue,
         };
 
@@ -202,7 +218,7 @@ pub(crate) fn run_editor(
                     match terminal::confirm_discard(&mut stdout, dr)? {
                         terminal::Discard::No => {
                             term_size = view::term_size();
-                            render(&mut stdout, &mut state, term_size)?;
+                            render(&mut stdout, &mut state, &find, term_size)?;
                             continue 'events;
                         }
                         terminal::Discard::Abort => {
@@ -211,7 +227,7 @@ pub(crate) fn run_editor(
                         terminal::Discard::Resized => {
                             term_size = view::term_size();
                             stdout.queue(Clear(ClearType::All))?;
-                            render(&mut stdout, &mut state, term_size)?;
+                            render(&mut stdout, &mut state, &find, term_size)?;
                         }
                         terminal::Discard::Yes => break,
                     }
@@ -233,7 +249,7 @@ pub(crate) fn run_editor(
             }
         }
 
-        render(&mut stdout, &mut state, term_size)?;
+        render(&mut stdout, &mut state, &find, term_size)?;
     }
 }
 

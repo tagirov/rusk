@@ -333,6 +333,35 @@ impl PtyRun {
     }
 }
 
+/// The editor has the screen (alternate screen entered).
+#[cfg(unix)]
+#[allow(dead_code)]
+pub const EDITOR_UP: &[u8] = b"\x1b[?1049h";
+#[cfg(unix)]
+#[allow(dead_code)]
+pub const CTRL_S: &[u8] = b"\x13";
+
+/// The pauses in milliseconds before each of `keys`. A long one after a lone
+/// Esc: read in one go with the key after it, it would be that key with Alt.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn typed<'a>(keys: &[&'a [u8]]) -> Vec<(u64, &'a [u8])> {
+    let mut pause = 150;
+    keys.iter()
+        .map(|&key| (std::mem::replace(&mut pause, if key == b"\x1b" { 1000 } else { 150 }), key))
+        .collect()
+}
+
+/// `rusk <args>` in a pty, `keys` typed one by one once the editor is up.
+/// `None` without a pty to be had (see [`Sandbox::in_pty`]).
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn in_editor(sb: &Sandbox, args: &[&str], keys: &[&[u8]], kitty: bool) -> Option<PtyRun> {
+    let run = sb.in_pty(args, EDITOR_UP, &typed(keys), kitty)?;
+    assert!(run.code.is_some(), "the editor did not exit: {}", String::from_utf8_lossy(&run.screen));
+    Some(run)
+}
+
 /// Drives a program in a pseudo-terminal: answers the queries a terminal
 /// answers (device attributes; the kitty keyboard flags when asked to act
 /// as kitty), waits for a marker on the screen, then types step by step.

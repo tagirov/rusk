@@ -15,7 +15,8 @@
 
 - One binary for Linux, macOS and Windows.
 - Due dates, priorities, dependencies between tasks and a phrase search.
-- An interactive multi-line editor with undo, clipboard and crash-safe drafts.
+- An interactive multi-line editor with search, undo, clipboard and crash-safe
+  drafts.
 - A mobile-first web UI, a static HTML export and sync over SSH or HTTPS.
 - The database is a file in the format you pick: JSON, CSV, Markdown,
   todo.txt, NDJSON, iCalendar or SQLite. Or a remote one, or a git repository.
@@ -318,8 +319,9 @@ rusk rm 1,2,3
 ### Interactive editor
 
 The interactive multi-line editor supports selection, the system clipboard,
-undo/redo, word navigation, the mouse, crash-safe autosave and a colored date
-header on the first line. The full reference is [EDITOR.md](EDITOR.md).
+undo/redo, search (`Ctrl+F`), word navigation, the mouse, crash-safe autosave
+and a colored date header on the first line. The full reference is
+[EDITOR.md](EDITOR.md).
 
 ```bash
 rusk add            # create a task in the editor

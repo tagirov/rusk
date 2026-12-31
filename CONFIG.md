@@ -161,7 +161,7 @@ elements in the terminal's own foreground color until set; their style
 |---|---|---|
 | `error` | `red` | Error messages, the argument errors of the command line included |
 | `success` | `green` | What was done: "Added", "Edited", "Marked done", "Priority set" and the like; confirmation checkmarks; a valid value in an argument error |
-| `warning` | `yellow` | Warnings, "No tasks", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about |
+| `warning` | `yellow` | Warnings, "No tasks", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about; "no matches" in the editor's find line |
 | `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question |
 | `info` | `cyan` | The setup instructions of `rusk completions`, the section titles of the editor help (bold there) |
 | `emphasis` | terminal default | IDs and counts in reports and questions (always bold, like the ids of the list) |
@@ -170,21 +170,21 @@ elements in the terminal's own foreground color until set; their style
 | `done_marker` | `dim` | A done task in the list: its `✔`, id, date and dependencies (never bold); the date and the dependencies in a report on one. On the web page the `✔` and the date, in the page's own gray (`web_muted`) by default |
 | `priority_marker` | `#ffa500` | The `p` in the list, and the id of an open priority task that is not overdue (always bold) |
 | `task_id` | terminal default | The other ids of open tasks in the list (always bold) |
-| `search_match` | `yellow` | Matched text in `rusk search` output (always bold) |
+| `search_match` | `yellow` | Matched text in `rusk search` output and in the editor's search (always bold) |
 | `keyword` | `yellow` | `TEMP` / `INFO` keyword tokens in the text of open tasks |
 | `date_overdue` | `red` | The dates and, in the list, the ids of open tasks that are overdue |
 | `date_today` | `cyan` | Dates due today (same as upcoming by default) |
 | `date_upcoming` | `cyan` | The later dates of open tasks |
 | `editor_date` | `green` | Valid date token on the editor's first line |
-| `editor_footer` | `#808080` | Editor footer and scroll arrows |
+| `editor_footer` | `#808080` | Editor footer and scroll arrows, the find line around its query |
 | `editor_dirty` | `#b9b9be` | Editor unsaved-changes dot `●` |
 | `editor_clean` | `#646464` | Editor saved dot `○` |
 | `hint` | terminal default | `[y/N]` prompt hints; the editor help's notes, rule and hint line (always dim) |
 | `editor_help` | terminal default | The editor help's title and key names (always bold) |
-| `editor_selection` | terminal default | The editor's selection: reverse video by default; a set color is its background |
+| `editor_selection` | terminal default | The editor's selection, the current match of a search included: reverse video by default; a set color is its background |
 | `task_text` | terminal default | Task text in the list, the delete question and the reports of `add`, `edit` and `mark`; the text of the web page's tasks |
 | `task_done_text` | `dim` | The text of done tasks: faint in the terminal, as the web page fades it; `task_done_text = task_text` gives it the color of the open ones |
-| `editor_text` | terminal default | The text in the editor |
+| `editor_text` | terminal default | The text in the editor, and the query in its find line |
 | `web_bg`, `web_card`, `web_text`, `web_muted`, `web_border` | the page's own | The web page's surfaces: background, cards and inputs, text, secondary text, borders. Unset, the page keeps its own dark and light colors; set, a key colors both schemes. See [Web mapping](#web-mapping) |
 | `web_bg_light`, `web_card_light`, `web_text_light`, `web_muted_light`, `web_border_light` | the page's own | The same for the light scheme alone, over the key without `_light` |
 | `web_accent_text` | `#14140a` | Text on the web page's accent buttons |

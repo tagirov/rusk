@@ -10,6 +10,7 @@
   - [Save, cancel, help](#save-cancel-help)
   - [Navigation](#navigation)
   - [Selection](#selection)
+  - [Search](#search)
   - [Editing](#editing)
   - [Clipboard and undo](#clipboard-and-undo)
   - [Mouse](#mouse)
@@ -25,8 +26,8 @@
 
 `rusk edit <id>` opens the interactive multi-line editor with the task's
 current text preloaded. The editor renders inside an alternate screen and
-offers selection, clipboard, undo/redo, word navigation, and crash-safe
-autosave.
+offers selection, clipboard, undo/redo, search, word navigation, and
+crash-safe autosave.
 
 ## Launching
 
@@ -51,7 +52,7 @@ rusk edit 1,2,3
 second line of the task text
 third line …
 
-                              ^S save · ^G help · Esc cancel    ●
+                    ^S save · ^F find · ^G help · Esc cancel    ●
 ```
 
 **Text rows**
@@ -91,6 +92,7 @@ third line …
 - The footer is a hotkey hint that adapts to the terminal width: shorter
   wordings on narrow terminals, never overlapped by the status glyph. A
   one-row terminal shows the text only.
+- `Ctrl+F` puts the [find line](#search) in the place of the footer.
 - On a wide and tall terminal the footer stays on a fixed row a few rows
   above the bottom. On a narrow or short one it follows the text, a couple of
   rows under its last line, and goes no lower than the last row.
@@ -108,6 +110,9 @@ third line …
 | `Esc` | Cancel / skip task. Prompts when the buffer is dirty. |
 | `Ctrl+G` or `F1` | Show the in-editor help overlay. |
 | `Ctrl+C` | Copy the selection if there is one (the selection stays). Otherwise abort, keeping the buffer as a draft. |
+
+While the [find line](#search) is open, `Esc` and `Ctrl+C` close it and
+nothing else; `Ctrl+S` closes it and saves.
 
 ### Navigation
 
@@ -137,6 +142,64 @@ The selection is drawn in reverse video, or on the background color the
 `editor_selection` theme key sets ([CONFIG.md](CONFIG.md#theme)); with
 colors off (`NO_COLOR`) in reverse video as well. An empty line inside it
 shows one selected cell.
+
+### Search
+
+`Ctrl+F` opens the find line in the place of the footer:
+
+```
+Find: milk   2/5   Enter next · Esc close                          ●
+```
+
+What you type is looked for at once, from the cursor on (from the start of
+the selection, if there is one), and past the end of the text from its
+beginning. Every match on the screen is painted in the `search_match` color.
+The current one is the selection.
+
+| Key | Action |
+|-----|--------|
+| `Ctrl+F` | Open the find line. While it is open: the next match. |
+| `Enter` or `↓` | Next match. |
+| `↑` | Previous match. |
+| `F3` | Next match, with the find line closed too. |
+| `Shift+Enter`, `Shift+F3` | Previous match, where the terminal tells them apart (see below). |
+| `Backspace` | Delete the last character of the query. |
+| `Ctrl+W`, `Ctrl+Backspace` | Delete its last word. |
+| `Ctrl+U` | Delete all of it. |
+| `Ctrl+V`, middle click, the terminal's own paste | Paste into the query, line breaks as spaces. |
+| `Esc` or `Ctrl+C` | Close the find line. |
+| `Ctrl+S` | Close it and save. |
+
+- **Matching** is that of `rusk search`: the words are one phrase, case is
+  ignored, and any run of spaces matches any other. A line break counts as a
+  space, so a phrase is found across it.
+- **After `Esc`** the current match stays selected with the cursor at its
+  end: typing replaces it, `Ctrl+C` copies it. When nothing matches, or the
+  query is empty, the cursor, the selection and the view are where they were
+  before `Ctrl+F`.
+- **Opened again**, the find line starts with the last query, or with the
+  selection if it lies within one line. It is shown selected: the first
+  character typed replaces it, `Backspace` corrects it.
+- **`F3` with the find line closed** goes on from the selection or the cursor
+  and selects the match it comes to. It opens the find line when there is no
+  last query yet, or when it matches nothing.
+- **A paste on Windows** by the terminal itself arrives as typed keys, a line
+  break in it as `Enter`, the next match: the words around it run together.
+  Paste a phrase of one line there.
+- **The mouse**: a click in the text closes the find line and puts the cursor
+  there. A click on the line does nothing. The wheel scrolls the text under
+  the open line.
+- A search changes no text and is no step to undo. A query is at most 1000
+  characters long.
+- In a narrow window the key hints go first, then the counter, then the word
+  `Find:`. A query longer than the line shows its end. In a one-row window
+  the find line stands in for the text while it is open.
+
+**`Shift+Enter`, `Shift+F3` and terminals.** They go back only where the
+terminal reports the `Shift`, as kitty does for `Shift+F3`. Elsewhere
+`Shift+Enter` arrives as `Enter` and goes forward, and `Shift+F3` does
+nothing: what xterm and most others send for it reads as a cursor report.
+`↑` in the find line goes back in every terminal.
 
 ### Editing
 
@@ -172,7 +235,10 @@ save, because `ы` is on the S key in every layout that has it (Russian,
 Belarusian, Mongolian). Other letters sit on different keys in different
 layouts (`с` is on C in the Russian layout and on S in the Serbian one), so
 under `Ctrl` they do nothing. There the Latin layout is the way to the other
-shortcuts.
+shortcuts. Two function keys work in every layout: `F1` is the help, and `F3`
+opens the find line for the first search and goes to the next match after
+that. To look for something else then, switch to the Latin layout for
+`Ctrl+F`.
 
 ### Clipboard and undo
 
@@ -211,7 +277,7 @@ there too.
 | Double-click | Select the word under the cursor. |
 | Triple-click | Select the whole line. |
 | `Shift` + click | Extend the existing selection to the click point, where the terminal passes it on (see below). |
-| Middle click | Paste from the system clipboard at the click point. |
+| Middle click | Paste from the system clipboard at the click point, or into the open find line. |
 | Scroll wheel | Scroll the view by 3 visual rows. The cursor and the selection stay where they are (the cursor is hidden while out of sight); the next key brings the view back to it. |
 
 Most terminals (xterm, VTE, kitty, alacritty, foot, iTerm2) keep `Shift` +

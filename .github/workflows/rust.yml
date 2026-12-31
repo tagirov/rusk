@@ -38,12 +38,17 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Check the builds with features left out
+      env:
+        RUSTFLAGS: -D warnings
       run: |
         cargo test --no-default-features
+        cargo check --no-default-features --features clipboard
         cargo check --no-default-features --features completions
         cargo check --no-default-features --features interactive
         cargo check --no-default-features --features keywords
         cargo check --no-default-features --features plugins
+        cargo check --no-default-features --features sync
+        cargo check --no-default-features --features web
         cargo check --features backend-sqlite
     - name: Check the build for Android
       run: |

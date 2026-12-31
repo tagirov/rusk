@@ -108,7 +108,7 @@ third line …
 |-----|--------|
 | `Ctrl+S` | Save and exit. The draft goes once the database holds the text. |
 | `Esc` | Cancel / skip task. Prompts when the buffer is dirty. |
-| `Ctrl+G` or `F1` | Show the in-editor help overlay. |
+| `Ctrl+G` or `F1` | Show the in-editor help overlay. In a window it does not fit, `↑`/`↓`, `PageUp`/`PageDown`, `Home`/`End` and the mouse wheel scroll it. |
 | `Ctrl+C` | Copy the selection if there is one (the selection stays). Otherwise abort, keeping the buffer as a draft. |
 
 While the [find line](#search) is open, `Esc` and `Ctrl+C` close it and
@@ -169,6 +169,9 @@ The current one is the selection.
 | `Ctrl+V`, middle click, the terminal's own paste | Paste into the query, line breaks as spaces. |
 | `Esc` or `Ctrl+C` | Close the find line. |
 | `Ctrl+S` | Close it and save. |
+
+Other shortcuts do nothing while the find line is open, `F1` and `Ctrl+G`
+included. The query is edited at its end only.
 
 - **Matching** is that of `rusk search`: the words are one phrase, case is
   ignored, and any run of spaces matches any other. A line break counts as a

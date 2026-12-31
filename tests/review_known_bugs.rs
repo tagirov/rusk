@@ -3104,6 +3104,23 @@ fn a_restore_does_not_wait_for_its_own_lock() {
     assert!(!stderr_of(&out).contains("has been holding"), "{}", stderr_of(&out));
 }
 
+/// REVIEW №191: the help said that any key returns where some of them scroll
+/// it, and nothing told that there was more of it.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_help_of_the_editor_says_when_there_is_more_of_it() {
+    use common::PtyStep::{Keys, Resize};
+    for (rows, hint, other) in [(24, "any other key returns", "press any key"), (90, "press any key", "any other key")] {
+        let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+        let steps = [Resize(150, rows, 80), Keys(150, b"\x07"), Keys(300, b"x"), Keys(150, CTRL_S)];
+        let Some(run) = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false) else {
+            return;
+        };
+        assert_eq!(run.code, Some(0), "{rows} rows");
+        assert!(run.saw(hint.as_bytes()) && !run.saw(other.as_bytes()), "{rows} rows");
+    }
+}
+
 /// The window closed, the connection dropped: an editor without a terminal
 /// ran on for ever, a processor to itself, and what had been typed last was
 /// in no draft. With the help up it waits for a key in a loop of its own.

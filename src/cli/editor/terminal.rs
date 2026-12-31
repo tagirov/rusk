@@ -302,6 +302,8 @@ enum HelpRow {
 
 const HELP_TITLE: &str = "Rusk Interactive Editor";
 const HELP_HINT: &str = "press any key to return";
+/// The hint where not all of it fits: these keys do not return.
+const HELP_HINT_SCROLL: &str = "↑ ↓ PageUp PageDown scroll, any other key returns";
 
 const HELP_ROWS: &[HelpRow] = &[
     HelpRow::Section("Navigation"),
@@ -496,9 +498,10 @@ pub(super) fn show_help(stdout: &mut io::Stdout) -> Result<()> {
         };
         // At least one blank line between the last help line and the hint.
         let hint_row = last_body_row + 2;
-        let hint_col = term_cols.saturating_sub(HELP_HINT.chars().count()) / 2;
+        let hint = if overflow { HELP_HINT_SCROLL } else { HELP_HINT };
+        let hint_col = term_cols.saturating_sub(hint.chars().count()) / 2;
         stdout.queue(MoveTo(hint_col as u16, hint_row as u16))?;
-        stdout.queue(Print(theme().hint.paint(HELP_HINT).dimmed().italic()))?;
+        stdout.queue(Print(theme().hint.paint(hint).dimmed().italic()))?;
         stdout.flush().ok();
         Ok(())
     };

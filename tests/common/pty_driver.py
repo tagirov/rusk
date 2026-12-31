@@ -1,11 +1,13 @@
 # Drives one program in a pseudo-terminal for the tests (see
 # `Sandbox::in_pty` in mod.rs). Bytes travel as hex both ways.
-import json, os, pty, select, struct, sys, time, fcntl, termios
+import json, os, pty, select, struct, subprocess, sys, time, fcntl, termios
 
 # argv[1]: {"argv": [...], "steps": [[pause_ms, hex bytes], ...],
 #          "wait_for": hex marker, "kitty": bool, "timeout_ms": int}
 # A step [pause_ms, hex bytes, rows, cols] also resizes the terminal after
-# typing its bytes (the program gets SIGWINCH).
+# typing its bytes (the program gets SIGWINCH). A step
+# [pause_ms, hex bytes, [program, arg, ...]] runs another program to its end,
+# away from the terminal, while the first one waits for the next step.
 spec = json.loads(sys.argv[1])
 argv = spec["argv"]
 steps = [(s[0] / 1000.0, bytes.fromhex(s[1]), s[2:]) for s in spec.get("steps", [])]
@@ -53,10 +55,12 @@ while time.time() < deadline:
     if started and steps and next_at is None:
         next_at = time.time() + steps[0][0]
     if started and steps and next_at is not None and time.time() >= next_at:
-        _, data, size = steps.pop(0)
+        _, data, more = steps.pop(0)
         reply(data)
-        if size:
-            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", size[0], size[1], 0, 0))
+        if len(more) == 2:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", more[0], more[1], 0, 0))
+        elif more:
+            subprocess.run(more[0], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=10)
         next_at = time.time() + steps[0][0] if steps else None
     r, _, _ = select.select([fd], [], [], 0.02)
     if r:

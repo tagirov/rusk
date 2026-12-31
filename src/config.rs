@@ -214,8 +214,8 @@ theme_keys! {
     warning => ColorValue::Named(3),          // yellow
     notice => ColorValue::Dim,                // faint: nothing happened
     info => ColorValue::Named(6),             // cyan
-    emphasis => ColorValue::Default,          // bold only: ids in prompts, like the list
-    accent => ColorValue::Rgb(255, 165, 0),   // prompts, counters
+    emphasis => ColorValue::Default,          // bold only: ids in reports and questions, like the list
+    accent => ColorValue::Rgb(255, 165, 0),   // questions, "Removed"
     list_header => ColorValue::Named(4),      // blue
     done_marker => ColorValue::Dim,           // a done task's ✔, id, date and dependencies: faint, like its text
     priority_marker => ColorValue::Rgb(255, 165, 0),

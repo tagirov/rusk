@@ -163,7 +163,7 @@ elements in the terminal's own foreground color until set; their style
 | `success` | `green` | What was done: "Added", "Edited", "Marked done", "Priority set" and the like; confirmation checkmarks; a valid value in an argument error |
 | `warning` | `yellow` | Warnings, "No tasks", "Not found", "Skipped"; the invalid value in an argument error; the tasks that depend on the one `rusk rm` asks about |
 | `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question |
-| `info` | `cyan` | Date-change details, completions instructions |
+| `info` | `cyan` | The setup instructions of `rusk completions`, the section titles of the editor help (bold there) |
 | `emphasis` | terminal default | IDs and counts in reports and questions (always bold, like the ids of the list) |
 | `accent` | `#ffa500` | The questions of `rusk rm` and of the editor, "Removed" |
 | `list_header` | `blue` | The `id / date / task` header of `rusk list` |

@@ -266,15 +266,15 @@ rusk rm all                        # every task, open or done
 rusk rm all --older 1y             # due a year ago or earlier, done or not
 ```
 
-Every task is asked about on its own, and only `y` deletes it. The question
-names the tasks that depend on it: `Delete: 1 (task 3 depends on it)`. After
+With ids every task is asked about on its own, with `done` and `all` there is
+one question for all of them; only `y` deletes. The question names the tasks
+that depend on the one it is about: `Delete: 1 (task 3 depends on it)`. After
 the last one rusk says what was kept (`Canceled deletion: 2, 5`), how many
-tasks are gone (`Removed 1 task(s)`) and which of the others lost a
-dependency (`Task 3 no longer depends on 1`). `Ctrl+D` or `Ctrl+C` at a
-question deletes nothing, not even what was answered `y` before. Without a
-terminal to ask on (a script,
-a pipe) `rusk rm` refuses instead of guessing: `--yes` is how to delete
-there.
+tasks are gone (`Removed 1 task(s)`) and which of the others lost a dependency
+(`Task 3 no longer depends on 1`). `Ctrl+D` or `Ctrl+C` at a question deletes
+nothing, not even what was answered `y` before. Without a terminal to ask on
+(a script, a pipe) `rusk rm` refuses instead of guessing: `--yes` is how to
+delete there.
 
 `rusk rm done` deletes the completed tasks; `--older` and `--newer` narrow
 it down to the day they were marked done. Each takes an age or a date:

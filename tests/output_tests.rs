@@ -3,6 +3,8 @@
 
 mod common;
 use common::Sandbox;
+#[cfg(all(unix, feature = "interactive"))]
+use common::PtyStep;
 
 fn stdout_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -428,6 +430,30 @@ fn the_answer_to_a_long_question_has_a_line_of_its_own() {
     }
 }
 
+/// Another process was faster with one of the tasks: this command removed
+/// the other one only, and says so.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_task_deleted_behind_the_question_is_not_counted() {
+    let sb = Sandbox::with_db(THREE_DB);
+    let steps = [
+        PtyStep::Run(100, &["rm", "1", "-y"]),
+        PtyStep::Keys(400, b"y"),
+        PtyStep::Keys(400, b"y"),
+    ];
+    let Some(run) = sb.in_pty_steps(&["rm", "1,3"], &[], b"y/N", &steps, false) else {
+        return;
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&run.screen).replace("\r\n", "\n"),
+        "Delete: 1\n    alpha [y/N]: y\n\
+         Delete: 3\n    gamma [y/N]: y\n\
+         Removed 1 task(s)\n\
+         Already removed by another process: 1\n"
+    );
+    assert_eq!(run.code, Some(0));
+}
+
 /// Left at the second question, the first one's yes is not carried out
 /// either: the line names every task that was to be deleted.
 #[test]
@@ -466,7 +492,6 @@ fn the_question_of_rm_all_is_canceled_without_ids() {
 #[test]
 #[cfg(all(unix, feature = "interactive"))]
 fn the_delete_question_is_painted_like_a_report() {
-    use common::PtyStep;
     let sb = Sandbox::with_db(
         r#"[{"id":1,"text":"over","done":true},{"id":2,"text":"b","after":[1]},{"id":3,"text":"c","after":[1]}]"#,
     );
@@ -498,8 +523,13 @@ fn the_delete_question_is_painted_like_a_report() {
 /// apart. With the exit code; `None` without a pty.
 #[cfg(all(unix, feature = "interactive"))]
 fn edited(sb: &Sandbox, ids: &str, keys: &[&[u8]]) -> Option<(String, i32)> {
-    let steps: Vec<(u64, &[u8])> = keys.iter().map(|key| (400, *key)).collect();
-    let run = sb.in_pty(&["edit", ids], b"\x1b[?1049h", &steps, false)?;
+    let steps: Vec<PtyStep> = keys.iter().map(|key| PtyStep::Keys(400, key)).collect();
+    edited_in_steps(sb, ids, &steps)
+}
+
+#[cfg(all(unix, feature = "interactive"))]
+fn edited_in_steps(sb: &Sandbox, ids: &str, steps: &[PtyStep]) -> Option<(String, i32)> {
+    let run = sb.in_pty_steps(&["edit", ids], &[], b"\x1b[?1049h", steps, false)?;
     let screen = String::from_utf8_lossy(&run.screen).replace("\r\n", "\n");
     let code = run.code.unwrap_or_else(|| panic!("rusk edit {ids} did not exit: {screen}"));
     let mut shell = String::new();
@@ -566,6 +596,56 @@ fn the_editor_accounts_for_every_id_of_several() {
         return;
     };
     assert_eq!(String::from_utf8_lossy(&run.screen), "Not found: 8, 9\r\n");
+}
+
+/// A task that goes while an earlier editor is open was there when the
+/// command began: it is not reported as an id no task has.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_task_deleted_behind_the_editor_is_said_to_be_gone() {
+    let sb = Sandbox::with_db(DATED_DB);
+    let steps = [
+        PtyStep::Run(100, &["rm", "2", "-y"]),
+        PtyStep::Keys(400, b"X"),
+        PtyStep::Keys(400, CTRL_S),
+        PtyStep::Keys(400, CTRL_S),
+    ];
+    let Some((screen, code)) = edited_in_steps(&sb, "1,2,3", &steps) else {
+        return;
+    };
+    assert_eq!(screen, "Edited: 1\n    Xalpha\nAlready removed by another process: 2\nUnchanged: 3\n");
+    assert_eq!(code, 0);
+}
+
+/// The next editor opens on the database as it is then, whatever became of
+/// the task before: a save is not the only thing that reads it again.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_next_editor_opens_on_what_the_database_holds_by_then() {
+    for (key, first) in [(CTRL_S, "Unchanged: 1\n"), (ESC, "Skipped: 1\n")] {
+        let sb = Sandbox::with_db(DATED_DB);
+        let steps = [PtyStep::Run(100, &["rm", "2", "-y"]), PtyStep::Keys(400, key), PtyStep::Keys(400, CTRL_S)];
+        let Some((screen, code)) = edited_in_steps(&sb, "1,2,3", &steps) else {
+            return;
+        };
+        assert_eq!(screen, format!("{first}Already removed by another process: 2\nUnchanged: 3\n"));
+        assert_eq!(code, 0);
+
+        // Another task has the id by now.
+        let sb = Sandbox::with_db(DATED_DB);
+        let steps = [
+            PtyStep::Run(100, &["rm", "2", "-y"]),
+            PtyStep::Run(100, &["add", "brand new"]),
+            PtyStep::Keys(400, key),
+            PtyStep::Keys(400, b"X"),
+            PtyStep::Keys(400, CTRL_S),
+        ];
+        let Some((screen, code)) = edited_in_steps(&sb, "1,2", &steps) else {
+            return;
+        };
+        assert_eq!(screen, format!("{first}Edited: 2\n    Xbrand new\n"));
+        assert_eq!(code, 0);
+    }
 }
 
 /// A buffer that differs from the task by nothing that is stored leaves no

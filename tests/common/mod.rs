@@ -293,12 +293,14 @@ impl Sandbox {
 }
 
 /// One step of a pty run (see [`Sandbox::in_pty_steps`]): after a pause in
-/// milliseconds, keys typed, or the terminal resized to rows × columns.
+/// milliseconds, keys typed, the terminal resized to rows × columns, or
+/// `rusk <args>` run to its end by a second process with the same database.
 #[cfg(unix)]
 #[allow(dead_code)]
 pub enum PtyStep<'a> {
     Keys(u64, &'a [u8]),
     Resize(u64, u16, u16),
+    Run(u64, &'a [&'a str]),
 }
 
 /// What `rusk` did in a pseudo-terminal (see [`Sandbox::in_pty`]).
@@ -390,6 +392,11 @@ impl Sandbox {
                 .map(|step| match step {
                     PtyStep::Keys(ms, bytes) => serde_json::json!([ms, hex(bytes)]),
                     PtyStep::Resize(ms, rows, cols) => serde_json::json!([ms, "", rows, cols]),
+                    PtyStep::Run(ms, args) => {
+                        let mut argv = vec![rusk_bin_path().display().to_string()];
+                        argv.extend(args.iter().map(|arg| arg.to_string()));
+                        serde_json::json!([ms, "", argv])
+                    }
                 })
                 .collect::<Vec<_>>(),
             "wait_for": hex(wait_for),

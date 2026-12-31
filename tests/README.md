@@ -124,7 +124,8 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   which colors (forced with `CLICOLOR_FORCE=1`, compared as escape codes):
   the rows of the list for open, done, overdue and priority tasks, the
   reports of `add`, `edit`, `rm` and `mark`, and in a pty the questions of
-  `rm` with every way to answer them.
+  `rm` with every way to answer them, and what `edit` says of each task once
+  its editor is closed.
 - **`mark_success_tests.rs`**: mark command success/failure reporting:
   marking done, unmarking, already-marked tasks, not-found tasks, return
   values.
@@ -157,7 +158,9 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   `sb.cmd_with_fake_ssh()` (unix) puts a local `ssh` shim first in PATH, so
   ssh locations can be tested without sshd or network.
 - `Sandbox::in_pty` and `Sandbox::in_pty_steps` run the binary in a
-  pseudo-terminal through `common/pty_driver.py` (see R24 and R30 below).
+  pseudo-terminal through `common/pty_driver.py` (see R24 and R30 below);
+  `PtyStep::Run` lets a second `rusk` at the database while the first one
+  waits for a key.
 
 Every test that runs the binary must go through a `Sandbox`:
 

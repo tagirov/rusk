@@ -117,7 +117,7 @@ cli/formatter
 
 cli/editor
   ├── crossterm (raw mode, cursor) [feature = "interactive"]
-  ├── arboard   (system clipboard) [feature = "interactive"]
+  ├── arboard   (system clipboard) [feature = "clipboard"]
   └── error     (AppError::SkipTask)
 
 cli/dialogs
@@ -160,7 +160,8 @@ Nearly every module also reads `config::theme()` for output colors.
 | Feature          | Default | Gates                                                        |
 |------------------|---------|--------------------------------------------------------------|
 | `completions`    | yes     | `completions` module, `Completions` CLI command              |
-| `interactive`    | yes     | `crossterm` + `arboard` deps, editor (clipboard), dialogs      |
+| `interactive`    | yes     | `crossterm` dep, editor, dialogs                             |
+| `clipboard`      | yes     | `arboard` dep, the system clipboard in the editor; implies `interactive` |
 | `web`            | yes     | `tiny_http` dep, `web` module, `gen` + `serve` CLI commands  |
 | `sync`           | yes     | `sync` module + CLI command; implies `backend-ssh` + `backend-http` |
 | `fmt-markdown`   | yes     | `.md` database format (GitHub task list)                     |
@@ -180,6 +181,10 @@ Builds without a feature:
   (`rusk edit 1 new text`); `rusk add` and `rusk edit <id>` without text name
   the missing feature; delete skips confirmation; the terminal width falls
   back to 80 columns.
+- Without `clipboard`, and on Android, for which `arboard` has no code: a
+  copy in the editor goes to the terminal (OSC 52) and to the editor's own
+  clipboard, `Ctrl+V` pastes the editor's own. The terminal's own paste
+  brings in the system clipboard as before.
 - The help names only what the build has (`args::root_after_long_help`, the
   add/edit texts): no editor, SQLite, ssh or sync variables where they are
   compiled out.
@@ -300,7 +305,7 @@ control character from it reaches the terminal.
 | `anyhow`     | Error handling                         |
 | `tiny_http`  | HTTP server for `rusk serve` (feature `web`) |
 | `crossterm`  | Terminal raw mode, cursor, key events  |
-| `arboard`    | System clipboard (editor copy/paste)   |
+| `arboard`    | System clipboard (editor copy/paste, feature `clipboard`) |
 | `dirs`       | Config/home directory detection        |
 | `unicode-width` | Display width of a character in terminal cells |
 | `unicode-segmentation` | Grapheme clusters (the smallest unit a cut may fall between) |

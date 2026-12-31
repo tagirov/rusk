@@ -1,24 +1,77 @@
 //! System clipboard wrapper with a process-local fallback.
 //!
 //! Copy goes to three places: the process-local buffer (always works), the
-//! system clipboard via `arboard`, and the terminal via an OSC 52 escape.
-//! The `arboard` handle is kept alive for the editor's lifetime because on
-//! X11/Wayland the copied text is served by the owning process and would be
-//! lost the moment the handle is dropped. OSC 52 makes the terminal itself
-//! store the text, so it survives process exit and works over SSH.
+//! system clipboard, and the terminal via an OSC 52 escape. OSC 52 makes the
+//! terminal itself store the text, so it survives process exit and works
+//! over SSH.
 
 use std::io::Write;
 
+/// The system clipboard via `arboard`. The handle is kept alive for the
+/// editor's lifetime because on X11/Wayland the copied text is served by the
+/// owning process and would be lost the moment the handle is dropped.
+#[cfg(all(feature = "clipboard", not(target_os = "android")))]
+mod system {
+    #[derive(Default)]
+    pub struct System(Option<arboard::Clipboard>);
+
+    impl System {
+        fn handle(&mut self) -> Option<&mut arboard::Clipboard> {
+            if self.0.is_none() {
+                self.0 = arboard::Clipboard::new().ok();
+            }
+            self.0.as_mut()
+        }
+
+        /// Reaches for the clipboard before anything is copied or pasted.
+        pub fn connect(&mut self) {
+            self.handle();
+        }
+
+        pub fn copy(&mut self, text: &str) {
+            if let Some(c) = self.handle()
+                && c.set_text(text.to_string()).is_err()
+            {
+                // A stale handle (e.g. the display server restarted) is
+                // retried from scratch on the next call.
+                self.0 = None;
+            }
+        }
+
+        pub fn paste(&mut self) -> Option<String> {
+            self.handle()?.get_text().ok()
+        }
+    }
+}
+
+/// A build without `arboard`, and Android, for which it has no code: a copy
+/// still reaches the terminal, a paste takes what the editor itself copied.
+#[cfg(not(all(feature = "clipboard", not(target_os = "android"))))]
+mod system {
+    #[derive(Default)]
+    pub struct System(());
+
+    impl System {
+        pub fn connect(&mut self) {}
+        pub fn copy(&mut self, _text: &str) {}
+        pub fn paste(&mut self) -> Option<String> {
+            None
+        }
+    }
+}
+
 pub(super) struct EditorClipboard {
     internal: String,
-    system: Option<arboard::Clipboard>,
+    system: system::System,
 }
 
 impl EditorClipboard {
     pub fn new() -> Self {
+        let mut system = system::System::default();
+        system.connect();
         Self {
             internal: String::new(),
-            system: arboard::Clipboard::new().ok(),
+            system,
         }
     }
 
@@ -27,36 +80,18 @@ impl EditorClipboard {
     pub fn detached() -> Self {
         Self {
             internal: String::new(),
-            system: None,
+            system: system::System::default(),
         }
-    }
-
-    fn system(&mut self) -> Option<&mut arboard::Clipboard> {
-        if self.system.is_none() {
-            self.system = arboard::Clipboard::new().ok();
-        }
-        self.system.as_mut()
     }
 
     pub fn copy(&mut self, text: &str) {
         self.internal = text.to_string();
-        if let Some(c) = self.system()
-            && c.set_text(text.to_string()).is_err()
-        {
-            // A stale handle (e.g. the display server restarted) is retried
-            // from scratch on the next call.
-            self.system = None;
-        }
+        self.system.copy(text);
         osc52_copy(text);
     }
 
     pub fn paste(&mut self) -> String {
-        if let Some(c) = self.system()
-            && let Ok(t) = c.get_text()
-        {
-            return t;
-        }
-        self.internal.clone()
+        self.system.paste().unwrap_or_else(|| self.internal.clone())
     }
 }
 

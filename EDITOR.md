@@ -188,7 +188,7 @@ Where a copy goes:
 
 - To the system clipboard through
   [`arboard`](https://crates.io/crates/arboard) (X11, Wayland, Windows,
-  macOS).
+  macOS), in a build with the `clipboard` feature, which is on by default.
 - Additionally as an OSC 52 escape, so the terminal stores the text itself
   where it supports that (in tmux, with `set-clipboard on`). This keeps the
   copy alive after rusk exits and works over SSH.
@@ -196,6 +196,11 @@ Where a copy goes:
   terminals drop an OSC 52 sequence much longer than that.
 - A process-local fallback covers environments where neither is available
   (headless terminals, for one).
+
+Without the system clipboard (a build without the feature, Android, a
+headless machine) `Ctrl+V` pastes what was copied in the editor. The
+terminal's own paste (`Ctrl+Shift+V` in most) brings in the system clipboard
+there too.
 
 ### Mouse
 

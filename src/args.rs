@@ -426,8 +426,8 @@ pub enum Command {
         visible_alias = "m",
         about = "Mark tasks as done/undone, or toggle priority with -p",
         long_about = "Toggle task completion by ID, or priority with -p (a `p` instead of `•`, in the \
-`priority_marker` color of the config: orange by default). It says what it changed: done, undone, \
-priority or priority removed.\n\n\
+`priority_marker` color of the config: orange by default). It says what it changed (`Marked done`, \
+`Marked undone`, `Priority set`, `Priority removed`), with the ID and the text.\n\n\
 Examples:\n  \
 rusk mark 3\n  \
 rusk mark 1,2,3\n  \

@@ -109,13 +109,19 @@ fn a_done_task_is_gray_throughout() {
     assert_eq!(found, long.replace(&dim("TEMP call mom"), &text));
 }
 
+/// `word`, a keyword at the start of an open task's text, in a build that
+/// has them.
+fn keyword(word: &str) -> String {
+    if cfg!(feature = "keywords") { sgr("33", word) } else { word.to_string() }
+}
+
 /// An open task's keyword and dependencies look as they did.
 #[test]
 fn an_open_task_keeps_its_keyword_and_its_bold_dependencies() {
     let sb = Sandbox::with_db(r#"[{"id":1,"text":"TEMP flag","after":[2,3]},{"id":2,"text":"a"},{"id":3,"text":"b"}]"#);
     for args in [&["list"][..], &["list", "-c"], &["1"]] {
         let row = row_of(&colored_out(&sb, args), "1");
-        assert!(row.ends_with(&format!("{} flag ({})", sgr("33", "TEMP"), sgr("1", "2,3"))), "{args:?}: {row:?}");
+        assert!(row.ends_with(&format!("{} flag ({})", keyword("TEMP"), sgr("1", "2,3"))), "{args:?}: {row:?}");
     }
 }
 
@@ -183,7 +189,7 @@ fn add_reports_the_id_the_date_and_the_text() {
     assert_eq!(colored_out(&sb, &["add", "buy milk"]), format!("{}\n    buy milk\n", added("1")));
     assert_eq!(
         colored_out(&sb, &["add", "TEMP call", "-d", "1-1-2099", "-a", "1"]),
-        format!("{} ({})\n    {} call ({})\n", added("2"), sgr(CYAN, "1-jan-99"), sgr(YELLOW, "TEMP"), bold("1"))
+        format!("{} ({})\n    {} call ({})\n", added("2"), sgr(CYAN, "1-jan-99"), keyword("TEMP"), bold("1"))
     );
     assert_eq!(
         colored_out(&sb, &["add", "late", "-d", "1-1-2020"]),
@@ -368,7 +374,7 @@ fn the_new_text_is_gray_when_every_task_of_the_line_is_done() {
     );
     assert_eq!(
         colored_out(&sb, &["edit", "1,3", "TEMP y"]),
-        format!("{edited} {}, {}\n    {} y\n", bold("1"), bold("3"), sgr(YELLOW, "TEMP"))
+        format!("{edited} {}, {}\n    {} y\n", bold("1"), bold("3"), keyword("TEMP"))
     );
 }
 

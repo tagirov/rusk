@@ -29,8 +29,8 @@ jobs:
     - name: Run the vendored tiny_http tests
       run: cargo test -p tiny_http --lib --verbose
 
-  # The builds the tests are not run in: with features left out, and for
-  # Android (Termux), which arboard has no code for.
+  # The builds with features left out, the smallest one with its tests, and
+  # the one for Android (Termux), which arboard has no code for.
   features:
 
     runs-on: ubuntu-latest
@@ -39,7 +39,7 @@ jobs:
     - uses: actions/checkout@v7
     - name: Check the builds with features left out
       run: |
-        cargo check --no-default-features
+        cargo test --no-default-features
         cargo check --no-default-features --features completions
         cargo check --no-default-features --features interactive
         cargo check --no-default-features --features keywords

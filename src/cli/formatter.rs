@@ -867,7 +867,10 @@ mod tests {
     #[test]
     fn a_text_block_is_painted_as_the_list_paints_it() {
         let _colors = crate::cli::tests::force_colors();
-        let keyword = theme().keyword.paint("TEMP").to_string();
+        let keyword = match cfg!(feature = "keywords") {
+            true => theme().keyword.paint("TEMP").to_string(),
+            false => "TEMP".to_string(),
+        };
         assert_eq!(HandlerCLI::text_block("TEMP a\x1bb", Some(" (2)"), false, 80), format!("    {keyword} a\\x1bb (2)\n"));
         assert_eq!(HandlerCLI::text_block("TEMP a\nb", None, true, 80), "    \x1b[2mTEMP a\x1b[0m\n    \x1b[2mb\x1b[0m\n");
     }

@@ -123,6 +123,17 @@ pub(crate) fn until<T>(deadline: Instant, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// What is left until the deadline of [`until`], and nothing once it is
+/// past; `None` where there is none. For the backends that wait for
+/// something else than this lock.
+#[cfg_attr(
+    not(any(feature = "backend-sqlite", feature = "backend-http", feature = "backend-ssh")),
+    allow(dead_code)
+)]
+pub(crate) fn time_left() -> Option<Duration> {
+    DEADLINE.get().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
 fn is_past(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }

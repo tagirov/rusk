@@ -356,7 +356,10 @@ obeyed.
   `server::TURN_WITHIN` (20 s) in all: for the requests before it, then for
   the writers of other processes (`lock::until`). After that it is answered
   503 and has changed nothing. The page and curl give up after 30 s, and a
-  change made after that would be made twice.
+  change made after that would be made twice. Every backend keeps to that
+  deadline: SQLite's busy handler looks at it; http and ssh begin nothing
+  past it, and what they began has `transport::FOR_THE_WORK` (10 s) more. A
+  server behind this one gets what is left of the time in `X-Rusk-Wait`.
 - Limits (`ServeOptions::timeout`, `web_timeout` in the config, a minute by
   default): a connection may wait the timeout, idle, for the rest of a
   request's head, or for a body or an answer to move. Past that a body or

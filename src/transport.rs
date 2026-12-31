@@ -3,9 +3,12 @@
 //! so the user's keys, agent, `~/.ssh/config` and proxy setup just work and
 //! rusk needs no TLS or ssh dependencies.
 
+use crate::backend::NotBegun;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -38,7 +41,8 @@ const CURL_TOO_LARGE: i32 = 63;
 /// curl's exit statuses for an answer that did not come, or not whole: cut
 /// short, timed out (while connecting, too), empty, a failure to send, a
 /// failure to receive. The server may have done what it was asked to.
-const CURL_LEFT_UNANSWERED: [i32; 5] = [18, 28, 52, 55, 56];
+const CURL_LEFT_UNANSWERED: [i32; 5] = [18, CURL_TIMED_OUT, 52, 55, 56];
+const CURL_TIMED_OUT: i32 = 28;
 
 /// The tool's stderr for a message, trimmed, and cut down to its head and
 /// tail when it goes on for longer than anyone reads.
@@ -142,15 +146,53 @@ fn remote_says_lines(reader: &mut impl Read) -> Vec<u8> {
     kept
 }
 
+/// What the work itself may take, once it was begun in time: `rusk serve`
+/// waits for its database for so long only (`lock::until`), and whoever
+/// sent it the request gives up this much later.
+pub(crate) const FOR_THE_WORK: Duration = Duration::from_secs(10);
+
+/// How long a tool may take that is started now, where there is a deadline
+/// (see `lock::until`). An error once that is past: nobody waits for the
+/// answer any more, and a change made now would be made again.
+fn time_for_the_work() -> Result<Option<Duration>> {
+    match crate::lock::time_left() {
+        Some(left) if left.is_zero() => Err(NotBegun::busy(
+            "there was no more time for it; nothing was changed — try again".to_string(),
+        )),
+        left => Ok(left.map(|left| left + FOR_THE_WORK)),
+    }
+}
+
+/// For a change that was sent and not answered. As the page says it: taken
+/// for a failure, the change is made twice.
+const MAY_HAVE_BEEN_MADE: &str =
+    "; the change may still have gone through — check the list before repeating it";
+
+/// A tool was stopped because it took longer than it had.
+#[derive(Debug)]
+struct TookTooLong {
+    tool: String,
+}
+
+impl std::fmt::Display for TookTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} took too long and was stopped", self.tool)
+    }
+}
+
+impl std::error::Error for TookTooLong {}
+
 /// Runs the tool to completion and hands back what it said, up to
-/// [`MAX_REPLY_BYTES`] of it.
+/// [`MAX_REPLY_BYTES`] of it. One that takes longer than `time` is stopped,
+/// and that is a [`TookTooLong`].
 fn spawn_tool(
     cmd: Command,
     stdin_data: Option<&[u8]>,
     tool: &str,
     answer: Answer,
+    time: Option<Duration>,
 ) -> Result<Output> {
-    spawn_tool_within(cmd, stdin_data, tool, answer, MAX_REPLY_BYTES)
+    spawn_tool_within(cmd, stdin_data, tool, answer, MAX_REPLY_BYTES, time)
 }
 
 /// [`spawn_tool`] with the limit of its own: a tool that brings back more
@@ -158,11 +200,10 @@ fn spawn_tool(
 /// error — no answer that long is a task list, and holding it whole would
 /// cost the memory (SECURITY.md L1).
 ///
-/// The data goes into its stdin from a thread of its own, and its stderr is
-/// read from another, while this one reads stdout. Writing from here
-/// instead would deadlock against a tool that fills the pipe back before it
-/// has read its input (`ssh -v` on a database of a few megabytes), and it
-/// would also hide the ordinary failure: a tool that dies early — ssh that
+/// The data goes into its stdin from a thread of its own, and its stdout and
+/// stderr are read by one each. Writing from here instead would deadlock
+/// against a tool that fills the pipe back before it has read its input
+/// (`ssh -v` on a database of a few megabytes), and it would also hide the ordinary failure: a tool that dies early — ssh that
 /// cannot connect, a remote shell that cannot create the file — leaves the
 /// write with a broken pipe, and reporting *that* buries the tool's own
 /// words about why it died. So the write error is only worth raising when
@@ -172,13 +213,15 @@ fn spawn_tool(
 /// A tool that is stopped is not waited for beyond its own end: what it
 /// started and left behind — the real ssh under a wrapper script, a
 /// `ProxyCommand` — may hold its pipes for a while, and its stderr is of
-/// no use to the error that stops it.
+/// no use to the error that stops it. So the threads are nobody's to wait
+/// for, and have the data to themselves.
 fn spawn_tool_within(
     mut cmd: Command,
     stdin_data: Option<&[u8]>,
     tool: &str,
     answer: Answer,
     limit: u64,
+    time: Option<Duration>,
 ) -> Result<Output> {
     cmd.stdin(if stdin_data.is_some() {
         Stdio::piped()
@@ -198,63 +241,64 @@ fn spawn_tool_within(
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
 
-    std::thread::scope(|scope| {
-        let writer = stdin_data.map(|data| {
-            let mut pipe = pipe.take().expect("stdin piped");
-            // Dropping the pipe at the end of the closure is the EOF the
-            // remote `cat` waits for.
-            scope.spawn(move || pipe.write_all(data).and_then(|()| pipe.flush()))
-        });
-        // What it complains about, as it comes: the first part is kept,
-        // of the rest only what rusk asked the remote to say. A thread of
-        // its own, not of the scope, so that a stopped tool's leftovers
-        // holding the pipe do not hold this function.
-        let complaints = std::thread::spawn(move || {
-            let (mut kept, more) = read_at_most(&mut stderr, KEPT_STDERR_BYTES).unwrap_or_default();
-            if more {
-                kept.extend(remote_says_lines(&mut stderr));
-            }
-            kept
-        });
-        let read = read_at_most(&mut stdout, limit);
-        let too_much = matches!(read, Ok((_, true)));
-        if too_much || read.is_err() {
-            // The rest is not wanted, and neither is the tool: it goes,
-            // and with it whatever it was still sending or reading (a
-            // tool left to fill a pipe nobody reads would never end).
-            let _ = child.kill();
+    let writer = stdin_data.map(|data| {
+        let mut pipe = pipe.take().expect("stdin piped");
+        let data = data.to_vec();
+        // Dropping the pipe at the end of the closure is the EOF the
+        // remote `cat` waits for.
+        std::thread::spawn(move || pipe.write_all(&data).and_then(|()| pipe.flush()))
+    });
+    // What it complains about, as it comes: the first part is kept, of the
+    // rest only what rusk asked the remote to say.
+    let complaints = std::thread::spawn(move || {
+        let (mut kept, more) = read_at_most(&mut stderr, KEPT_STDERR_BYTES).unwrap_or_default();
+        if more {
+            kept.extend(remote_says_lines(&mut stderr));
         }
+        kept
+    });
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let read = read_at_most(&mut stdout, limit);
         // Nothing more is read from it: whatever still writes to it — the
-        // real ssh under a wrapper script, which the kill of the wrapper
-        // did not reach — meets a broken pipe and ends, instead of waiting
+        // real ssh under a wrapper script, which a kill of the wrapper
+        // does not reach — meets a broken pipe and ends, instead of waiting
         // for a reader with the pipes of the tool held open (black-box of
         // R32: `rusk list` over the fake ssh of the tests never came back).
         drop(stdout);
-        let status = child
-            .wait()
-            .with_context(|| format!("failed to wait for {tool}"))?;
-        if too_much {
-            return Err(brought_back_too_much(tool, limit, answer));
+        let _ = tell.send(read);
+    });
+    let read = match time {
+        Some(time) => told.recv_timeout(time),
+        None => told.recv().map_err(Into::into),
+    };
+    let too_much = matches!(read, Ok(Ok((_, true))));
+    if too_much || !matches!(read, Ok(Ok(_))) {
+        // The rest is not wanted, and neither is the tool: it goes, and
+        // with it whatever it was still sending or reading (a tool left to
+        // fill a pipe nobody reads would never end).
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("failed to wait for {tool}"))?;
+    if too_much {
+        return Err(brought_back_too_much(tool, limit, answer));
+    }
+    let read = read.map_err(|_| TookTooLong { tool: tool.to_string() })?;
+    let (stdout, _) = read.with_context(|| format!("failed to read what {tool} said"))?;
+    let stderr = complaints.join().unwrap_or_default();
+    let wrote = writer.map(|handle| handle.join());
+    match wrote {
+        // Only when the tool itself was happy: one that died has already
+        // said why on its stderr, and the write that then hit a closed pipe
+        // would bury it.
+        Some(Ok(Err(e))) if status.success() => {
+            Err(anyhow::Error::new(e).context(format!("failed to stream data to {tool}")))
         }
-        let (stdout, _) = read.with_context(|| format!("failed to read what {tool} said"))?;
-        let stderr = complaints.join().unwrap_or_default();
-        let wrote = writer.map(|handle| handle.join());
-        match wrote {
-            // Only when the tool itself was happy: one that died has
-            // already said why on its stderr, and the write that then hit
-            // a closed pipe would bury it.
-            Some(Ok(Err(e))) if status.success() => Err(anyhow::Error::new(e)
-                .context(format!("failed to stream data to {tool}"))),
-            Some(Err(_)) if status.success() => {
-                bail!("failed to stream data to {tool}")
-            }
-            _ => Ok(Output {
-                status,
-                stdout,
-                stderr,
-            }),
-        }
-    })
+        Some(Err(_)) if status.success() => bail!("failed to stream data to {tool}"),
+        _ => Ok(Output { status, stdout, stderr }),
+    }
 }
 
 /// The exit status the remote shell is told to use for "there is no such
@@ -312,11 +356,17 @@ fn preview(raw: &[u8]) -> String {
 /// (permissions, a directory, I/O errors) makes `cat` fail and surfaces as
 /// an error: reading it as an empty database would let the next save
 /// overwrite the real data.
+///
+/// Where there is a deadline (see `lock::until`), a remote that does not
+/// answer in time is an error that says so (`NotBegun`).
 pub fn ssh_read_file(target: &str, path: &str) -> Result<Option<Vec<u8>>> {
+    let time = time_for_the_work()?;
     let fence = fence();
     let mut cmd = Command::new("ssh");
     cmd.arg(target).arg(ssh_read_command(path, &fence));
-    let output = spawn_tool(cmd, None, "ssh", Answer::TaskList)?;
+    let output = spawn_tool(cmd, None, "ssh", Answer::TaskList, time).map_err(|e| {
+        if e.is::<TookTooLong>() { NotBegun::busy(format!("{e}; nothing was changed")) } else { e }
+    })?;
     if output.status.code() == Some(NO_SUCH_PATH) {
         return Ok(None);
     }
@@ -391,11 +441,17 @@ pub enum Written {
 /// remote disk full — leaves the previous database where it was, and the
 /// temp file is removed. (Corruption that keeps the length is ssh's own
 /// business: every byte it carries is under a MAC.)
+///
+/// Past the deadline (see `lock::until`) it is not even begun, and one that
+/// goes on for too long after it is stopped.
 pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Result<Written> {
+    let time = time_for_the_work()?;
     let mut cmd = Command::new("ssh");
     cmd.arg(target)
         .arg(ssh_write_command(path, data.len(), backup));
-    let output = spawn_tool(cmd, Some(data), "ssh", Answer::Nothing)?;
+    let output = spawn_tool(cmd, Some(data), "ssh", Answer::Nothing, time).map_err(|e| {
+        if e.is::<TookTooLong>() { anyhow::anyhow!("{e}{MAY_HAVE_BEEN_MADE}") } else { e }
+    })?;
     if output.status.code() == Some(OVERTAKEN) {
         return Ok(Written::Overtaken);
     }
@@ -691,6 +747,10 @@ const MOST_SECONDS: &str = "600";
 /// transfer when the server announces the length (`--max-filesize`; since
 /// curl 8.4 during it as well), and by rusk as it reads what curl brings
 /// back, whatever the server announced.
+///
+/// Past the deadline (see `lock::until`) nothing is sent. Before it, curl
+/// has as long as there is somebody to wait for the answer, and the server
+/// is told how long the request may wait there (`crate::WAIT_HEADER`).
 pub fn http_request(
     url: &str,
     method: Option<&str>,
@@ -698,6 +758,7 @@ pub fn http_request(
     json_body: Option<&[u8]>,
     if_match: Option<&str>,
 ) -> Result<HttpResponse> {
+    let time = time_for_the_work()?;
     let mut cmd = Command::new("curl");
     // `-q` works only as the first argument. The user's config comes next,
     // so that the options rusk needs, after it, win over it.
@@ -709,7 +770,9 @@ pub fn http_request(
     // the ETag are needed, and `-f` would hide both behind an exit code.
     // `-g`: a URL is an address, never a curl glob pattern (`[…]`, `{…}`).
     cmd.args(["-sS", "-i", "-g", "--connect-timeout", STALL_SECONDS]);
-    cmd.args(["--speed-limit", "1", "--speed-time", STALL_SECONDS, "--max-time", MOST_SECONDS]);
+    cmd.args(["--speed-limit", "1", "--speed-time", STALL_SECONDS]);
+    let most = time.map_or(MOST_SECONDS.to_string(), |time| format!("{:.3}", time.as_secs_f64()));
+    cmd.args(["--max-time", &most]);
     cmd.args(["--max-filesize", &MAX_REPLY_BYTES.to_string()]);
     if let Some(method) = method {
         cmd.args(["-X", method]);
@@ -730,23 +793,28 @@ pub fn http_request(
         let chain = std::iter::once(id.as_str()).chain(via.iter().map(String::as_str));
         cmd.args(["-H", &format!("{}: {}", crate::SERVE_ID_HEADER, chain.collect::<Vec<_>>().join(", "))]);
     }
+    if let Some(left) = crate::lock::time_left() {
+        cmd.args(["-H", &format!("{}: {}", crate::WAIT_HEADER, left.as_millis())]);
+    }
     if let Some(etag) = if_match {
         cmd.args(["-H", &format!("If-Match: \"{etag}\"")]);
     }
     cmd.arg(url);
-    let output = spawn_tool(cmd, json_body, "curl", Answer::TaskList)?;
+    // It stops by itself in time.
+    let output = spawn_tool(cmd, json_body, "curl", Answer::TaskList, None)?;
     if output.status.code() == Some(CURL_TOO_LARGE) {
         return Err(brought_back_too_much("curl", MAX_REPLY_BYTES, Answer::TaskList));
     }
     if !output.status.success() {
         let unanswered = output.status.code().is_some_and(|code| CURL_LEFT_UNANSWERED.contains(&code));
-        // As the page says it: taken for a failure, the change is made twice.
-        let but = if method.is_some() && unanswered {
-            "; the change may still have gone through — check the list before repeating it"
-        } else {
-            ""
-        };
-        bail!("curl failed ({}): {}{but}", output.status, stderr_of(&output));
+        let failed = format!("curl failed ({}): {}", output.status, stderr_of(&output));
+        if method.is_some() && unanswered {
+            bail!("{failed}{MAY_HAVE_BEEN_MADE}");
+        }
+        if time.is_some() && output.status.code() == Some(CURL_TIMED_OUT) {
+            return Err(NotBegun::busy(format!("{failed}; nothing was changed")));
+        }
+        bail!("{failed}");
     }
     parse_http_output(&output.stdout)
 }
@@ -1389,6 +1457,81 @@ mod tests {
         assert!(get.contains("curl failed") && !get.contains("gone through"), "{get}");
     }
 
+    /// A request to `rusk serve` that has had its time sends nothing to the
+    /// database behind it: the client would make the change again.
+    #[test]
+    fn nothing_is_sent_past_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/api/tasks", listener.local_addr().unwrap());
+        crate::lock::until(std::time::Instant::now(), || {
+            let auth = Auth::default();
+            let errors = [
+                http_request(&url, None, &auth, None, None).unwrap_err(),
+                http_request(&url, Some("PUT"), &auth, Some(b"[]"), None).unwrap_err(),
+                ssh_read_file("nobody@host.invalid", "/tasks.json").unwrap_err(),
+                ssh_write_file("nobody@host.invalid", "/tasks.json", b"[]", true).unwrap_err(),
+            ];
+            for error in errors {
+                assert!(error.downcast_ref::<NotBegun>().is_some_and(|e| e.busy), "{error:#}");
+            }
+        });
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// The server behind a `rusk serve` is told what is left of the time.
+    #[test]
+    fn a_request_says_how_long_it_may_wait() {
+        if Command::new("curl").arg("--version").output().is_err() {
+            eprintln!("skipping: no curl");
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/tasks", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            [(); 2].map(|()| {
+                let (mut client, _) = listener.accept().unwrap();
+                let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = client.read(&mut chunk).unwrap();
+                    assert!(n > 0, "a request that ends early");
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").unwrap();
+                String::from_utf8(request).unwrap()
+            })
+        });
+        let get = || http_request(&url, None, &Auth::default(), None, None).unwrap();
+        crate::lock::until(std::time::Instant::now() + Duration::from_secs(15), get);
+        get();
+        let [within, without] = server.join().unwrap();
+        let wait = within.lines().find_map(|line| line.strip_prefix("X-Rusk-Wait: ")).unwrap();
+        assert!((5_000..=15_000).contains(&wait.parse::<u32>().unwrap()), "{wait}");
+        assert!(!without.contains(crate::WAIT_HEADER), "{without}");
+    }
+
+    /// A tool that does not end in the time it has is stopped, and neither
+    /// what it left behind nor data it never took is waited for.
+    #[test]
+    #[cfg(unix)]
+    fn a_tool_that_takes_too_long_is_stopped() {
+        let data = vec![b'x'; 1 << 20];
+        for script in ["exec sleep 30", "sleep 30; true"] {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            let started = std::time::Instant::now();
+            let time = Some(Duration::from_millis(100));
+            let error = spawn_tool(cmd, Some(&data), "ssh", Answer::Nothing, time).unwrap_err();
+            assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+            assert!(error.is::<TookTooLong>(), "{error:#}");
+        }
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("cat; echo done");
+        let time = Some(Duration::from_secs(20));
+        let out = spawn_tool(cmd, Some(b"[1] "), "sh", Answer::TaskList, time).unwrap();
+        assert_eq!(out.stdout, b"[1] done\n");
+    }
+
     #[test]
     fn curl_output_is_split_into_status_etag_and_body() {
         let res = parse_http_output(
@@ -1456,7 +1599,7 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let err =
-            spawn_tool_within(command("cat /dev/zero"), None, "cat", Answer::TaskList, 4096).unwrap_err();
+            spawn_tool_within(command("cat /dev/zero"), None, "cat", Answer::TaskList, 4096, None).unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         assert_eq!(format!("{err:#}"), "cat brought back more than 4096 bytes: that is no task list");
         assert_eq!(
@@ -1470,12 +1613,12 @@ mod tests {
         );
 
         let out =
-            spawn_tool_within(command("head -c 4096 /dev/zero"), None, "head", Answer::TaskList, 4096)
+            spawn_tool_within(command("head -c 4096 /dev/zero"), None, "head", Answer::TaskList, 4096, None)
                 .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout.len(), 4096);
         let err =
-            spawn_tool_within(command("head -c 4097 /dev/zero"), None, "head", Answer::TaskList, 4096)
+            spawn_tool_within(command("head -c 4097 /dev/zero"), None, "head", Answer::TaskList, 4096, None)
                 .unwrap_err();
         assert!(format!("{err:#}").contains("more than 4096 bytes"), "{err:#}");
 
@@ -1486,7 +1629,7 @@ mod tests {
         // wrapper's stderr (black-box of R32: `rusk list` never came back
         // over the fake ssh of the tests).
         let started = std::time::Instant::now();
-        let err = spawn_tool_within(command("cat /dev/zero; true"), None, "wrapped", Answer::Nothing, 4096)
+        let err = spawn_tool_within(command("cat /dev/zero; true"), None, "wrapped", Answer::Nothing, 4096, None)
             .unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         assert!(format!("{err:#}").contains("wrapped brought back more than"), "{err:#}");
@@ -1501,13 +1644,14 @@ mod tests {
             "wrapped",
             Answer::TaskList,
             4096,
+            None,
         )
         .unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         assert!(format!("{err:#}").contains("wrapped brought back more than"), "{err:#}");
 
         // Sent data goes in, and the tool's answer comes back as it did.
-        let out = spawn_tool_within(command("cat"), Some(b"[1]"), "cat", Answer::TaskList, 4096).unwrap();
+        let out = spawn_tool_within(command("cat"), Some(b"[1]"), "cat", Answer::TaskList, 4096, None).unwrap();
         assert_eq!(out.stdout, b"[1]");
     }
 
@@ -1525,7 +1669,7 @@ mod tests {
             "yes complaint | head -c 3000000 >&2; echo 'rusk: the reason' >&2; \
              echo 'not ours' >&2; echo 'rusk: and a warning' >&2; echo answer",
         );
-        let out = spawn_tool_within(cmd, None, "sh", Answer::TaskList, 4096).unwrap();
+        let out = spawn_tool_within(cmd, None, "sh", Answer::TaskList, 4096, None).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"answer\n");
         let kept = b"rusk: the reason\nrusk: and a warning\n";

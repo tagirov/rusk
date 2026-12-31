@@ -53,6 +53,13 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The header in which a request `rusk serve` makes to reach its database
+/// says for how many milliseconds it may wait there before the work begins.
+/// The server asked would take its own time otherwise (`TURN_WITHIN` in
+/// `web::server`), on top of what the request at hand has waited already.
+#[cfg(any(feature = "web", feature = "backend-http", feature = "backend-ssh"))]
+pub(crate) const WAIT_HEADER: &str = "X-Rusk-Wait";
+
 /// Set by the `rusk` command when it starts (see [`is_test_mode`]).
 static COMMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

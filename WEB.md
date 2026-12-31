@@ -347,9 +347,14 @@ until the client is updated.
   the step that failed.
 - `503` means that the request did not get its turn at the database within
   20 seconds, behind other requests or behind other processes that are
-  saving it. Nothing was changed: send it again. The page and the `rusk`
-  client wait 30 seconds for an answer, so a change they give up on is not
-  made after all a moment later.
+  saving it (5 seconds for a SQLite database that is locked). Nothing was
+  changed: send it again. The page and the `rusk` client wait 30 seconds for
+  an answer, so a change they give up on is not made after all a moment
+  later. That holds for a database behind another `rusk serve` or over ssh
+  too: past the 20 seconds nothing is sent there. A request can ask for less
+  time with `X-Rusk-Wait: <milliseconds>`, as a server does that passes one
+  on. Only a change that is already on its way when the connection stalls may
+  or may not be made; the error says that then.
 - An error the server meets with its database goes to the client whole: the
   path of the file, up to three lines of it around the fault, what to do
   about it, or what ssh or curl said. The client either holds the token or

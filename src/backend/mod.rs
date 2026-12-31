@@ -139,7 +139,7 @@ impl std::fmt::Display for StaleDatabase {
 
 impl std::error::Error for StaleDatabase {}
 
-/// A save that failed before it touched the database: its turn did not come
+/// Work that failed before it touched the database: its turn did not come
 /// (see [`crate::lock`]), or there is no room for the new content.
 #[derive(Debug)]
 pub(crate) struct NotBegun {
@@ -153,6 +153,15 @@ impl NotBegun {
     fn because(error: &std::io::Error, message: String) -> anyhow::Error {
         let busy = error.kind() == std::io::ErrorKind::TimedOut;
         anyhow::Error::new(Self { message, busy })
+    }
+
+    /// The turn did not come, for a reason that `message` tells.
+    #[cfg_attr(
+        not(any(feature = "backend-sqlite", feature = "backend-http", feature = "backend-ssh")),
+        allow(dead_code)
+    )]
+    pub(crate) fn busy(message: String) -> anyhow::Error {
+        anyhow::Error::new(Self { message, busy: true })
     }
 }
 

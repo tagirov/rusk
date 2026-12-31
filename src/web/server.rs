@@ -21,6 +21,7 @@ use crate::{TaskId, TaskManager};
 use anyhow::{Result, anyhow, bail};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+use std::cell::Cell;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tiny_http::{ConfigListenAddr, Header, Limits, Method, Request, Response, Server, ServerConfig};
@@ -566,13 +567,29 @@ fn serves_of(request: &Request) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Keeps the servers of the request this thread answers in
-/// `crate::SERVE_VIA` while it is answered, for the requests it makes.
+thread_local! {
+    /// The last moment for the work of the request this thread answers to
+    /// begin, when the request says so (see `crate::WAIT_HEADER`).
+    static BEGIN_BY: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The moment until which the request may wait by its `X-Rusk-Wait` header.
+/// Counted from here on, before the body has come: whoever sent it has been
+/// counting since before that.
+fn may_wait_until(request: &Request) -> Option<Instant> {
+    let wait = header_value(request, crate::WAIT_HEADER)?.trim().parse().ok()?;
+    Instant::now().checked_add(Duration::from_millis(wait))
+}
+
+/// What the request this thread answers says of where it comes from: the
+/// servers in `crate::SERVE_VIA`, for the requests it makes, and
+/// [`BEGIN_BY`]. Kept while it is answered.
 struct Via;
 
 impl Via {
-    fn set(serves: Vec<String>) -> Self {
+    fn set(serves: Vec<String>, begin_by: Option<Instant>) -> Self {
         crate::SERVE_VIA.with(|via| *via.borrow_mut() = serves);
+        BEGIN_BY.set(begin_by);
         Via
     }
 }
@@ -580,6 +597,7 @@ impl Via {
 impl Drop for Via {
     fn drop(&mut self) {
         crate::SERVE_VIA.with(|via| via.borrow_mut().clear());
+        BEGIN_BY.set(None);
     }
 }
 
@@ -598,7 +616,7 @@ fn route(request: &mut Request, opts: &ServeOptions) -> Reply {
              file instead",
         );
     }
-    let _via = Via::set(serves);
+    let _via = Via::set(serves, may_wait_until(request));
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((url.as_str(), ""));
     // HEAD is GET without the body (tiny_http leaves it out): uptime checks
@@ -777,11 +795,14 @@ fn route(request: &mut Request, opts: &ServeOptions) -> Reply {
 /// Works on the tasks, read afresh, as the one request doing so (see
 /// [`DATABASE`]).
 fn with_tasks(work: impl FnOnce(&mut TaskManager) -> Reply) -> Reply {
-    with_tasks_by(Instant::now() + TURN_WITHIN, work)
+    let deadline = Instant::now() + TURN_WITHIN;
+    with_tasks_by(BEGIN_BY.get().map_or(deadline, |by| by.min(deadline)), work)
 }
 
 fn with_tasks_by(deadline: Instant, work: impl FnOnce(&mut TaskManager) -> Reply) -> Reply {
-    let Some(_alone) = DATABASE.take(deadline) else {
+    let alone = DATABASE.take(deadline);
+    // (Past it already when the body took long to come, see `BEGIN_BY`.)
+    let Some(_alone) = alone.filter(|_| Instant::now() < deadline) else {
         return Reply::json_error(
             503,
             "the requests before this one took too long; nothing was changed — try again",
@@ -1379,6 +1400,55 @@ mod tests {
         assert_eq!(create(Instant::now() + TURN_WITHIN).status, 201);
     }
 
+    /// So it is with a SQLite database, which has a lock of its own.
+    #[test]
+    #[cfg(feature = "backend-sqlite")]
+    fn a_request_does_not_wait_longer_for_sqlite() {
+        let _turns = with_turns_to_itself();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let mut tm = TaskManager::new_empty_with_path(path.clone());
+        let mut create = |deadline| {
+            with_tasks_by(deadline, |_| {
+                Reply::from_api(api::create_task(&mut tm, r#"{"text":"buy milk"}"#, None))
+            })
+        };
+        assert_eq!(create(Instant::now() + TURN_WITHIN).status, 201);
+        let other_process = rusqlite::Connection::open(&path).unwrap();
+        other_process.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let started = Instant::now();
+        let reply = create(started + Duration::from_millis(100));
+        assert!(started.elapsed() < TURN_WITHIN / 8, "{:?}", started.elapsed());
+        assert_eq!(reply.status, 503, "{}", reply.body);
+        assert!(reply.body.contains("nothing was saved"), "{}", reply.body);
+
+        other_process.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(create(Instant::now() + TURN_WITHIN).status, 201);
+    }
+
+    /// A `rusk serve` whose database this one is has waited already, and
+    /// says how long this request may.
+    #[test]
+    fn a_request_may_say_how_long_it_waits() {
+        let _turns = with_turns_to_itself();
+        let saying = |wait: &str| {
+            TestRequest::new().with_path("/api/tasks").with_header(header(crate::WAIT_HEADER, wait))
+        };
+        let reply = reply_to(saying("0"), &with_token(None));
+        assert_eq!(reply.status, 503, "{}", reply.body);
+        assert!(BEGIN_BY.get().is_none(), "kept for the next request");
+
+        let until = |wait: &str| may_wait_until(&saying(wait).into());
+        let by = until("5000").unwrap();
+        assert!(by <= Instant::now() + Duration::from_secs(5));
+        assert!(by > Instant::now() + Duration::from_secs(1));
+        for nonsense in ["", "-1", "soon", "99999999999999999999999"] {
+            assert!(until(nonsense).is_none(), "{nonsense}");
+        }
+        assert!(may_wait_until(&TestRequest::new().into()).is_none());
+    }
+
     /// Both kinds of clients wait for longer than a request waits for its
     /// turn, by enough for the work itself.
     #[test]
@@ -1392,6 +1462,7 @@ mod tests {
         {
             let of_curl = crate::transport::STALL_SECONDS.parse().unwrap();
             assert!(enough <= Duration::from_secs(of_curl));
+            assert_eq!(enough, TURN_WITHIN + crate::transport::FOR_THE_WORK);
         }
     }
 

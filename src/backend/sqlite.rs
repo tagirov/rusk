@@ -27,15 +27,38 @@
 //! makes of the committed database.
 
 use super::file::Change;
-use super::{ChangeFn, StaleDatabase, Updated};
+use super::{ChangeFn, NotBegun, StaleDatabase, Updated};
 use crate::model::{Task, TaskId};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// How long a command waits for another process that holds the database.
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a step waits for another process that holds the database.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What SQLite asks each time it finds the database held by another process:
+/// whether to look again. For [`BUSY_TIMEOUT`], and never past the deadline
+/// of `lock::until`: a request to `rusk serve` has several steps to wait at.
+/// `looks` counts from 0 for each of them.
+fn keep_waiting(looks: i32) -> bool {
+    thread_local! {
+        static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+    if looks == 0 {
+        SINCE.set(Some(Instant::now()));
+    }
+    let waited = SINCE.get().map_or(Duration::ZERO, |since| since.elapsed());
+    let left = BUSY_TIMEOUT.saturating_sub(waited);
+    let left = crate::lock::time_left().map_or(left, |time| time.min(left));
+    if left.is_zero() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(1 << looks.clamp(0, 5)).min(left));
+    true
+}
 
 const SCHEMA: &str = "CREATE TABLE tasks (
     pos      INTEGER PRIMARY KEY,
@@ -259,21 +282,6 @@ impl std::fmt::Display for Rejected {
 
 impl std::error::Error for Rejected {}
 
-/// SQLite gave up waiting for another process that holds the database.
-/// Nothing was read or written.
-#[derive(Debug)]
-struct Locked {
-    message: String,
-}
-
-impl std::fmt::Display for Locked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Locked {}
-
 /// A rusqlite error as the cause in an error chain. rusqlite hands out
 /// SQLite's message with the bare result code as its `source`, and a printed
 /// chain would say everything twice ("file is not a database: Error code
@@ -341,11 +349,9 @@ fn explain(error: rusqlite::Error, step: &str, at: At<'_>) -> anyhow::Error {
     match error.code() {
         // "try again", not "run the command again": `rusk serve` hands the
         // message to a web page.
-        Some(DatabaseBusy | DatabaseLocked) => anyhow::Error::new(Locked {
-            message: format!(
-                "the {what} '{path}' is locked by another process{nothing_saved} — try again"
-            ),
-        }),
+        Some(DatabaseBusy | DatabaseLocked) => NotBegun::busy(format!(
+            "the {what} '{path}' is locked by another process{nothing_saved} — try again"
+        )),
         Some(NotADatabase | DatabaseCorrupt) => match at.doing {
             // "Restore the last backup" would point at the very file that
             // failed.
@@ -387,6 +393,11 @@ fn columns(conn: &Connection) -> rusqlite::Result<Columns> {
     })
 }
 
+/// A number that moves when another connection commits, and not when this one
+/// does. So a save reads it before its own commit: read after it, it could
+/// have moved with what another process has just saved, or fail because the
+/// database is held again, and a save that was made would pass for one that
+/// was not.
 fn data_version(conn: &Connection, at: At<'_>) -> Result<i64> {
     conn.query_row("PRAGMA data_version", [], |row| row.get(0))
         .map_err(at.failed("Failed to read the database version"))
@@ -484,7 +495,7 @@ fn serialized(conn: &Connection) -> rusqlite::Result<Vec<u8>> {
 /// deleted): VACUUM gives the space back. Best effort — it needs the
 /// database to itself, and a reader of another process makes it fail at
 /// once instead of waiting; the next save tries again.
-fn compact(conn: &Connection) {
+fn compact(conn: &mut Connection) {
     let pages = |pragma: &str| conn.query_row(pragma, [], |row| row.get::<_, i64>(0));
     let (Ok(free), Ok(total)) = (pages("PRAGMA freelist_count"), pages("PRAGMA page_count")) else {
         return;
@@ -492,10 +503,10 @@ fn compact(conn: &Connection) {
     if free == 0 || free * 4 < total {
         return;
     }
-    if conn.busy_timeout(std::time::Duration::ZERO).is_ok() {
+    if conn.busy_timeout(Duration::ZERO).is_ok() {
         let _ = conn.execute_batch("VACUUM");
     }
-    let _ = conn.busy_timeout(BUSY_TIMEOUT);
+    let _ = conn.busy_handler(Some(keep_waiting));
 }
 
 fn replace_rows(tx: &Connection, tasks: &[Task], at: At<'_>) -> Result<()> {
@@ -571,9 +582,9 @@ impl SqliteBackend {
         if doing == Doing::Saving {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let conn = Connection::open_with_flags(&self.path, flags)
+        let mut conn = Connection::open_with_flags(&self.path, flags)
             .map_err(at.failed("Failed to open the file"))?;
-        conn.busy_timeout(BUSY_TIMEOUT)
+        conn.busy_handler(Some(keep_waiting))
             .map_err(at.failed("Failed to set up the connection"))?;
         // Deleted rows are overwritten with zeros: the text of a deleted
         // task stays neither in the file nor in the copies made of it.
@@ -956,11 +967,11 @@ impl SqliteBackend {
             return Err(StaleDatabase::at(self.path.display()));
         }
         self.replace(&tx, tasks, change, &layout)?;
+        let version = data_version(&tx, at)?;
         tx.commit().map_err(at.failed("Failed to commit the save"))?;
+        // The next save on this backend checks against this state.
+        *expected = Expected::Version(version);
         compact(conn);
-        // Our own commit does not move our data_version; re-read it anyway
-        // so the next save on this backend checks against this state.
-        *expected = Expected::Version(data_version(conn, at)?);
         Ok(())
     }
 
@@ -999,11 +1010,12 @@ impl SqliteBackend {
         if changed {
             self.replace(&tx, &tasks, Change::Update, &layout)?;
         }
+        let version = data_version(&tx, at)?;
         tx.commit().map_err(at.failed("Failed to commit the save"))?;
+        *expected = Expected::Version(version);
         if changed {
             compact(conn);
         }
-        *expected = Expected::Version(data_version(conn, at)?);
         Ok(Updated {
             tasks,
             value,
@@ -1143,6 +1155,58 @@ mod tests {
         assert_eq!(backend.load().unwrap().len(), 3);
     }
 
+    /// A request to `rusk serve` waits up to its deadline, whichever step it
+    /// has to wait at, and says then that it has not begun.
+    #[test]
+    fn nothing_waits_for_the_database_past_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let backend = SqliteBackend::new(path.clone());
+        let tasks = [task(1, "seed")];
+        backend.save(&tasks).unwrap();
+        let other = Connection::open(&path).unwrap();
+
+        // Kept from reading, and then only from writing.
+        for hold in ["BEGIN EXCLUSIVE", "BEGIN IMMEDIATE"] {
+            other.execute_batch(hold).unwrap();
+            let started = Instant::now();
+            let time = Duration::from_millis(100);
+            let error = crate::lock::until(started + time, || {
+                let tasks = backend.load()?;
+                backend.update(&tasks, true, &mut |tasks| {
+                    tasks.push(task(2, "late"));
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+            assert!(started.elapsed() >= time, "{hold}: {:?}", started.elapsed());
+            assert!(started.elapsed() < BUSY_TIMEOUT / 2, "{hold}: {:?}", started.elapsed());
+            let not_begun = error.downcast_ref::<NotBegun>().expect("busy");
+            assert!(not_begun.busy, "{hold}: {error:#}");
+            other.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(backend.load().unwrap(), tasks, "{hold}");
+        }
+    }
+
+    /// A save knows its own commit from that of another process, after the
+    /// one that shrinks the file too.
+    #[test]
+    fn a_save_is_checked_against_the_one_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let backend = SqliteBackend::new(path.clone());
+        let many: Vec<Task> = (1..=200).map(|id| task(id, &"long ".repeat(200))).collect();
+        backend.save(&many).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        backend.save(&many[..1]).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() < size / 4, "not compacted");
+        backend.save(&many[..2]).unwrap();
+
+        SqliteBackend::new(path.clone()).save(&many[..3]).unwrap();
+        assert!(backend.save(&many[..1]).unwrap_err().is::<StaleDatabase>());
+        assert_eq!(SqliteBackend::new(path).load().unwrap().len(), 3);
+    }
+
     /// Contention is normal now; the error has to say that it was one.
     #[test]
     fn a_busy_database_is_reported_as_locked() {
@@ -1156,7 +1220,7 @@ mod tests {
         };
         let message = explain(busy, "Failed to start a transaction", saving);
         assert!(message.to_string().contains("locked by another process"), "{message}");
-        assert!(message.is::<Locked>());
+        assert!(message.downcast_ref::<NotBegun>().is_some_and(|not_begun| not_begun.busy));
 
         let other = rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
@@ -1554,19 +1618,19 @@ mod tests {
         let backend = SqliteBackend::new(path.clone());
         let tasks: Vec<Task> = (1..=40).map(|id| task(id, &"x".repeat(900))).collect();
         backend.save(&tasks).unwrap();
-        let conn = Connection::open(&path).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
         conn.execute("DELETE FROM tasks WHERE id > 2", []).unwrap();
         let full = std::fs::metadata(&path).unwrap().len();
 
         let reader = Connection::open(&path).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM tasks;").unwrap();
         let started = std::time::Instant::now();
-        compact(&conn);
+        compact(&mut conn);
         assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), full);
 
         reader.execute_batch("COMMIT").unwrap();
-        compact(&conn);
+        compact(&mut conn);
         assert!(std::fs::metadata(&path).unwrap().len() * 4 < full);
     }
 }

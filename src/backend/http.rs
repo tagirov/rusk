@@ -14,7 +14,7 @@
 //! fetches the list again and applies its change to that. A server from
 //! before the `ETag` sends none, and saves to it stay unconditional.
 
-use super::{ChangeFn, StaleDatabase, Updated};
+use super::{ChangeFn, NotBegun, StaleDatabase, Updated};
 use crate::model::Task;
 use crate::transport::{self, Auth, HttpResponse};
 use anyhow::{Context, Result, bail};
@@ -90,12 +90,14 @@ impl HttpBackend {
     /// The server answered, but not with a success (that includes a
     /// redirect: curl does not follow it, so nothing was loaded or saved).
     fn refused(&self, what: &str, res: &HttpResponse) -> anyhow::Error {
-        anyhow::anyhow!(
+        let message = format!(
             "failed to {what} {}: HTTP {} ({})",
             self.shown,
             res.status,
             res.error_text()
-        )
+        );
+        // It had no time for the request, and has changed nothing.
+        if res.status == 503 { NotBegun::busy(message) } else { anyhow::Error::msg(message) }
     }
 
     /// The list on the server with its revision.
@@ -302,6 +304,24 @@ mod tests {
         let url = split_userinfo("http://alex%3Apw@host");
         assert_eq!(url.shown, "http://alex@host");
         assert_eq!(url.credentials.as_deref(), Some(&b"alex:pw:"[..]));
+    }
+
+    /// The server had no time for the request: that is no failure, and a
+    /// `rusk serve` in front of it answers the same.
+    #[test]
+    fn a_busy_server_is_busy() {
+        let backend = HttpBackend::new("http://h", None);
+        let answer = |status| {
+            let body = br#"{"error":"nothing was changed"}"#.to_vec();
+            backend.refused("save tasks to", &HttpResponse { status, etag: None, body })
+        };
+        let busy = answer(503);
+        assert!(busy.downcast_ref::<NotBegun>().is_some_and(|e| e.busy), "{busy:#}");
+        assert_eq!(
+            busy.to_string(),
+            "failed to save tasks to http://h: HTTP 503 (nothing was changed)"
+        );
+        assert!(!answer(500).is::<NotBegun>());
     }
 
     #[test]

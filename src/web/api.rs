@@ -54,6 +54,13 @@ impl ApiResponse {
         Self::json(status, &serde_json::json!({ "error": message }))
     }
 
+    /// 503: the request did not get its turn, and nothing was changed. A
+    /// proxy in front of the server has a 503 of its own, for a change that
+    /// may have been made: [`crate::NOTHING_CHANGED`] tells them apart.
+    pub fn busy(message: &str) -> Self {
+        Self::json(503, &serde_json::json!({ "error": message, crate::NOTHING_CHANGED: true }))
+    }
+
     fn with_revision_of(mut self, tasks: &[Task]) -> Self {
         self.etag = list_revision(tasks).ok();
         self
@@ -131,13 +138,13 @@ fn finish<T>(result: anyhow::Result<T>, ok: impl FnOnce(T) -> ApiResponse) -> Ap
 /// "Failed to write the database file" alone tells the client nothing, the
 /// cause under it does.
 pub fn failure(error: &anyhow::Error) -> ApiResponse {
-    let status = match error.downcast_ref::<crate::backend::NotBegun>() {
-        _ if error.is::<crate::StaleDatabase>() => 409,
-        // Other processes are at it, and nothing was changed.
-        Some(not_begun) if not_begun.busy => 503,
-        _ => 500,
-    };
-    ApiResponse::error(status, &format!("{error:#}"))
+    let message = format!("{error:#}");
+    match error.downcast_ref::<crate::backend::NotBegun>() {
+        _ if error.is::<crate::StaleDatabase>() => ApiResponse::error(409, &message),
+        // Other processes are at it.
+        Some(not_begun) if not_begun.busy => ApiResponse::busy(&message),
+        _ => ApiResponse::error(500, &message),
+    }
 }
 
 /// A request body as `T`. JSON that does not parse is "invalid JSON";

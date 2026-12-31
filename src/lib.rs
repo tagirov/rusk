@@ -60,6 +60,12 @@ thread_local! {
 #[cfg(any(feature = "web", feature = "backend-http", feature = "backend-ssh"))]
 pub(crate) const WAIT_HEADER: &str = "X-Rusk-Wait";
 
+/// The field, `true`, of an error of `rusk serve` for a request that did not
+/// get its turn: whoever sent it may send it again. The status alone (503)
+/// does not say so, a proxy in front of the server has it too.
+#[cfg(any(feature = "web", feature = "backend-http", feature = "backend-ssh"))]
+pub(crate) const NOTHING_CHANGED: &str = "nothing_changed";
+
 /// Set by the `rusk` command when it starts (see [`is_test_mode`]).
 static COMMAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

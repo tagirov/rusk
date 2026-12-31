@@ -165,7 +165,7 @@ fn time_for_the_work() -> Result<Option<Duration>> {
 
 /// For a change that was sent and not answered. As the page says it: taken
 /// for a failure, the change is made twice.
-const MAY_HAVE_BEEN_MADE: &str =
+pub(crate) const MAY_HAVE_BEEN_MADE: &str =
     "; the change may still have gone through — check the list before repeating it";
 
 /// A tool was stopped because it took longer than it had.
@@ -578,6 +578,14 @@ pub struct HttpResponse {
 impl HttpResponse {
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
+    }
+
+    /// Whether the server says that it has changed nothing, for want of time
+    /// (see [`crate::NOTHING_CHANGED`]).
+    pub fn nothing_changed(&self) -> bool {
+        self.status == 503
+            && serde_json::from_slice::<serde_json::Value>(&self.body)
+                .is_ok_and(|value| value.get(crate::NOTHING_CHANGED) == Some(&true.into()))
     }
 
     /// For error messages: the `error` field of a rusk API reply, or the

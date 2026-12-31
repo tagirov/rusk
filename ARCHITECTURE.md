@@ -355,8 +355,10 @@ obeyed.
   writer lock shared with CLI commands. A request waits for
   `server::TURN_WITHIN` (20 s) in all: for the requests before it, then for
   the writers of other processes (`lock::until`). After that it is answered
-  503 and has changed nothing. The page and curl give up after 30 s, and a
-  change made after that would be made twice. Every backend keeps to that
+  503 and has changed nothing, which the answer says in a field of its own
+  (`NOTHING_CHANGED`): the 503, 502 or 504 of a proxy leaves open whether
+  the change was made, and the http backend says so. The page and curl give
+  up after 30 s, and a change made after that would be made twice. Every backend keeps to that
   deadline: SQLite's busy handler looks at it; http and ssh begin nothing
   past it, and what they began has `transport::FOR_THE_WORK` (10 s) more. A
   server behind this one gets what is left of the time in `X-Rusk-Wait`.

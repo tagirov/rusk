@@ -348,9 +348,12 @@ until the client is updated.
 - `503` means that the request did not get its turn at the database within
   20 seconds, behind other requests or behind other processes that are
   saving it (5 seconds for a SQLite database that is locked). Nothing was
-  changed: send it again. The page and the `rusk` client wait 30 seconds for
-  an answer, so a change they give up on is not made after all a moment
-  later. That holds for a database behind another `rusk serve` or over ssh
+  changed: send it again. Such an answer says so for programs as well:
+  `{"error": "...", "nothing_changed": true}`. A `503` without that is not
+  from rusk but from a proxy in front of it, which has got no answer: the
+  change may have been made. The page and the `rusk` client wait 30
+  seconds for an answer, so a change they give up on is not made after all a
+  moment later. That holds for a database behind another `rusk serve` or over ssh
   too: past the 20 seconds nothing is sent there. A request can ask for less
   time with `X-Rusk-Wait: <milliseconds>`, as a server does that passes one
   on. Only a change that is already on its way when the connection stalls may

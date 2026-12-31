@@ -803,10 +803,9 @@ fn with_tasks_by(deadline: Instant, work: impl FnOnce(&mut TaskManager) -> Reply
     let alone = DATABASE.take(deadline);
     // (Past it already when the body took long to come, see `BEGIN_BY`.)
     let Some(_alone) = alone.filter(|_| Instant::now() < deadline) else {
-        return Reply::json_error(
-            503,
+        return Reply::from_api(ApiResponse::busy(
             "the requests before this one took too long; nothing was changed — try again",
-        );
+        ));
     };
     crate::lock::until(deadline, || match open_tm() {
         Ok(mut tm) => work(&mut tm),
@@ -1366,6 +1365,8 @@ mod tests {
         assert!(started.elapsed() < TURN_WITHIN / 4, "{:?}", started.elapsed());
         assert_eq!(reply.status, 503);
         assert!(reply.body.contains("nothing was changed"), "{}", reply.body);
+        // As a server with this one for a database reads it.
+        assert!(reply.body.contains(r#""nothing_changed":true"#), "{}", reply.body);
 
         // One that still has time gets its turn.
         let next = std::thread::spawn(|| with_tasks(|_| Reply::html(200, "")));
@@ -1394,6 +1395,7 @@ mod tests {
         assert!(started.elapsed() < TURN_WITHIN / 4, "{:?}", started.elapsed());
         assert_eq!(reply.status, 503, "{}", reply.body);
         assert!(reply.body.contains("nothing was saved"), "{}", reply.body);
+        assert!(reply.body.contains(r#""nothing_changed":true"#), "{}", reply.body);
         assert!(!path.exists());
 
         drop(other_process);

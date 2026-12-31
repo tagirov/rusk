@@ -89,15 +89,22 @@ impl HttpBackend {
 
     /// The server answered, but not with a success (that includes a
     /// redirect: curl does not follow it, so nothing was loaded or saved).
-    fn refused(&self, what: &str, res: &HttpResponse) -> anyhow::Error {
+    ///
+    /// `change`: the request was one. A gateway that got no answer from the
+    /// server behind it answers for it, and knows as little as curl whether
+    /// the change was made. Only a server that says so has changed nothing.
+    fn refused(&self, what: &str, res: &HttpResponse, change: bool) -> anyhow::Error {
         let message = format!(
             "failed to {what} {}: HTTP {} ({})",
             self.shown,
             res.status,
             res.error_text()
         );
-        // It had no time for the request, and has changed nothing.
-        if res.status == 503 { NotBegun::busy(message) } else { anyhow::Error::msg(message) }
+        match res.status {
+            503 if !change || res.nothing_changed() => NotBegun::busy(message),
+            502..=504 if change => anyhow::anyhow!("{message}{}", transport::MAY_HAVE_BEEN_MADE),
+            _ => anyhow::Error::msg(message),
+        }
     }
 
     /// The list on the server with its revision.
@@ -106,7 +113,7 @@ impl HttpBackend {
             .request(None, None, None)
             .with_context(|| format!("failed to load tasks from {}", self.shown))?;
         if !res.is_success() {
-            return Err(self.refused("load tasks from", &res));
+            return Err(self.refused("load tasks from", &res, false));
         }
         let tasks =
             serde_json::from_slice(&res.body).context("remote API returned an invalid task list")?;
@@ -131,7 +138,7 @@ impl HttpBackend {
                 Ok((res.etag, held))
             }
             412 => Err(StaleDatabase::at(&self.shown)),
-            _ => Err(self.refused("save tasks to", &res)),
+            _ => Err(self.refused("save tasks to", &res, true)),
         }
     }
 
@@ -307,14 +314,28 @@ mod tests {
     }
 
     /// The server had no time for the request: that is no failure, and a
-    /// `rusk serve` in front of it answers the same.
+    /// `rusk serve` in front of it answers the same. But a proxy in between
+    /// says 503 as well, when the server has made the change and the answer
+    /// got lost.
     #[test]
     fn a_busy_server_is_busy() {
         let backend = HttpBackend::new("http://h", None);
-        let answer = |status| {
-            let body = br#"{"error":"nothing was changed"}"#.to_vec();
-            backend.refused("save tasks to", &HttpResponse { status, etag: None, body })
+        let refused = |status, body: &str, change| {
+            let body = body.as_bytes().to_vec();
+            backend.refused("save tasks to", &HttpResponse { status, etag: None, body }, change)
         };
+        let answer = |status| {
+            refused(status, r#"{"error":"nothing was changed","nothing_changed":true}"#, true)
+        };
+        for body in ["upstream connect error", r#"{"error":"busy"}"#, r#"{"nothing_changed":false}"#] {
+            for status in [502, 503, 504] {
+                let lost = refused(status, body, true);
+                assert!(!lost.is::<NotBegun>(), "{lost:#}");
+                assert!(lost.to_string().contains("may still have gone through"), "{lost:#}");
+            }
+            // A request that only reads has changed nothing, whoever answers.
+            assert!(refused(503, body, false).is::<NotBegun>());
+        }
         let busy = answer(503);
         assert!(busy.downcast_ref::<NotBegun>().is_some_and(|e| e.busy), "{busy:#}");
         assert_eq!(

@@ -62,7 +62,7 @@ function _rusk_quote_text {
 # the word under the cursor is still being typed and is not one of them)
 function _rusk_get_remaining_shells_after_install_show {
     param($tokens, [int]$cursorPosition)
-    $all = @('bash', 'zsh', 'fish', 'nu', 'powershell')
+    $all = @('bash', 'zsh', 'fish', 'nu', 'powershell', 'elvish', 'xonsh')
     $idx = -1
     for ($i = 2; $i -lt $tokens.Count; $i++) {
         $v = $tokens[$i].Value

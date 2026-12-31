@@ -7,28 +7,47 @@ pub mod scripts {
     pub const FISH: &str = include_str!("../completions/rusk.fish");
     pub const NU: &str = include_str!("../completions/rusk.nu");
     pub const POWERSHELL: &str = include_str!("../completions/rusk.ps1");
+    pub const ELVISH: &str = include_str!("../completions/rusk.elv");
+    pub const XONSH: &str = include_str!("../completions/rusk.xsh");
 }
 
-/// Where fish and PowerShell (on Unix) keep their configuration:
+/// The directory the variable `name` holds, when it is an absolute path.
+fn dir_from_env(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os(name).map(std::path::PathBuf::from).filter(|dir| dir.is_absolute())
+}
+
+/// Where fish, xonsh and PowerShell (on Unix) keep their configuration:
 /// `$XDG_CONFIG_HOME` when it is an absolute path, else `~/.config` — on
-/// macOS as well, where neither of them uses `~/Library` (REVIEW №65).
+/// macOS as well, where none of them uses `~/Library` (REVIEW №65).
 fn xdg_config_home(home: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
+    dir_from_env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"))
 }
 
 /// Nushell's configuration directory, as its `$nu.default-config-dir`
 /// says: `$XDG_CONFIG_HOME/nushell` when that is set, else the platform's
 /// own (`~/.config`, `~/Library/Application Support`, `%APPDATA%`).
 fn nu_config_dir(home: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
+    dir_from_env("XDG_CONFIG_HOME")
         .or_else(dirs::config_dir)
         .unwrap_or_else(|| home.join(".config"))
         .join("nushell")
+}
+
+/// Elvish's configuration directory: `$XDG_CONFIG_HOME/elvish` when that is
+/// set, else `%AppData%\elvish` on Windows and `~/.config/elvish` elsewhere,
+/// macOS included.
+fn elvish_config_dir(home: &std::path::Path) -> std::path::PathBuf {
+    dir_from_env("XDG_CONFIG_HOME")
+        .or_else(|| if cfg!(windows) { dirs::config_dir() } else { None })
+        .unwrap_or_else(|| home.join(".config"))
+        .join("elvish")
+}
+
+/// Xonsh's configuration directory: `$XONSH_CONFIG_DIR`, else `xonsh` in
+/// `$XDG_CONFIG_HOME` or `~/.config`, on Windows too. Xonsh 0.15 and older
+/// ignore the first for `rc.d`.
+fn xonsh_config_dir(home: &std::path::Path) -> std::path::PathBuf {
+    dir_from_env("XONSH_CONFIG_DIR").unwrap_or_else(|| xdg_config_home(home).join("xonsh"))
 }
 
 /// `path` as a word of a command in `shell`: as it is when it holds nothing
@@ -48,9 +67,13 @@ fn shell_word(shell: Shell, path: &std::path::Path) -> String {
     match shell {
         Shell::Bash | Shell::Zsh => format!("'{}'", text.replace('\'', r"'\''")),
         Shell::Fish => format!("'{}'", text.replace('\\', r"\\").replace('\'', r"\'")),
-        Shell::PowerShell => format!("'{}'", text.replace('\'', "''")),
+        Shell::PowerShell | Shell::Elvish => format!("'{}'", text.replace('\'', "''")),
         // Nushell: a raw string holds anything but its own closing `'#`.
         Shell::Nu => format!("r#'{text}'#"),
+        // Xonsh expands `$NAME` and `~` in a string that is not raw, and a
+        // raw one cannot hold its own quote: then through Python.
+        Shell::Xonsh if !text.contains('\'') => format!("r'{text}'"),
+        Shell::Xonsh => format!("@('{}')", text.replace('\\', r"\\").replace('\'', r"\'")),
     }
 }
 
@@ -62,6 +85,8 @@ pub enum Shell {
     Nu,
     #[value(name = "powershell")]
     PowerShell,
+    Elvish,
+    Xonsh,
 }
 
 impl Shell {
@@ -73,6 +98,8 @@ impl Shell {
             Shell::Fish => FISH,
             Shell::Nu => NU,
             Shell::PowerShell => POWERSHELL,
+            Shell::Elvish => ELVISH,
+            Shell::Xonsh => XONSH,
         }
     }
 
@@ -120,6 +147,10 @@ impl Shell {
                         .join("rusk-completions.ps1")
                 }
             }
+            // A module: `use rusk` finds it in `lib`.
+            Shell::Elvish => elvish_config_dir(&home).join("lib").join("rusk.elv"),
+            // Every file of `rc.d` is read at the start of xonsh.
+            Shell::Xonsh => xonsh_config_dir(&home).join("rc.d").join("rusk.xsh"),
         };
 
         Ok(path)
@@ -144,7 +175,7 @@ impl Shell {
                     shell_word(*self, path.parent().unwrap())
                 )
             }
-            Shell::Fish => {
+            Shell::Fish | Shell::Xonsh => {
                 format!("Completions installed. Restart your shell or run: source {}", shell_word(*self, path))
             }
             Shell::Nu => {
@@ -169,6 +200,15 @@ impl Shell {
                     profile_path, script, script
                 )
             }
+            Shell::Elvish => {
+                // `<config dir>/lib/rusk.elv`: rc.elv is next to `lib`.
+                let rc_path = path
+                    .parent()
+                    .and_then(|lib| lib.parent())
+                    .map(|dir| dir.join("rc.elv").display().to_string())
+                    .unwrap_or_else(|| "rc.elv".to_string());
+                format!("Add to your rc.elv ({rc_path}):\n  use rusk")
+            }
         }
     }
 }
@@ -182,13 +222,17 @@ mod tests {
     #[test]
     fn a_path_in_a_command_is_one_word() {
         let plain = Path::new("/home/u/.config/fish/completions/rusk.fish");
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell, Shell::Elvish, Shell::Xonsh] {
             assert_eq!(shell_word(shell, plain), plain.display().to_string());
         }
         let spaced = Path::new("/home/u/my config/it's/rusk.fish");
         assert_eq!(shell_word(Shell::Bash, spaced), r"'/home/u/my config/it'\''s/rusk.fish'");
         assert_eq!(shell_word(Shell::Fish, spaced), r"'/home/u/my config/it\'s/rusk.fish'");
         assert_eq!(shell_word(Shell::PowerShell, spaced), "'/home/u/my config/it''s/rusk.fish'");
+        assert_eq!(shell_word(Shell::Elvish, spaced), "'/home/u/my config/it''s/rusk.fish'");
+        assert_eq!(shell_word(Shell::Xonsh, spaced), r"@('/home/u/my config/it\'s/rusk.fish')");
+        assert_eq!(shell_word(Shell::Xonsh, Path::new("/home/u/my $HOME/x")), "r'/home/u/my $HOME/x'");
+        assert_eq!(shell_word(Shell::Xonsh, Path::new(r"C:\Users\u\x")), r"r'C:\Users\u\x'");
         assert_eq!(shell_word(Shell::PowerShell, Path::new(r"C:\Users\u\x.ps1")), r"C:\Users\u\x.ps1");
         assert_eq!(shell_word(Shell::Bash, Path::new(r"C:\Users\u\x")), r"'C:\Users\u\x'");
         let instructions = Shell::Fish.get_instructions(spaced);

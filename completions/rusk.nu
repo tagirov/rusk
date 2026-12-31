@@ -163,6 +163,8 @@ def get-shells [] {
     {value: "fish", description: "Fish shell"}
     {value: "nu", description: "Nu shell"}
     {value: "powershell", description: "PowerShell"}
+    {value: "elvish", description: "Elvish shell"}
+    {value: "xonsh", description: "Xonsh shell"}
   ]
 }
 

@@ -574,8 +574,8 @@ rusk sync pull --force"
     #[cfg(feature = "completions")]
     #[command(
         visible_alias = "c",
-        about = "Manage shell completions (bash, zsh, fish, nu, powershell)",
-        long_about = "Manage shell completions (bash, zsh, fish, nu, powershell).\n\n\
+        about = "Manage shell completions (bash, zsh, fish, nu, powershell, elvish, xonsh)",
+        long_about = "Manage shell completions (bash, zsh, fish, nu, powershell, elvish, xonsh).\n\n\
 Examples:\n  \
 rusk completions install bash\n  \
 rusk completions install fish nu\n  \
@@ -606,7 +606,7 @@ pub enum SyncDirection {
 #[derive(Subcommand)]
 pub enum CompletionAction {
     #[command(
-        about = "Install completions for one or more shells (bash, zsh, fish, nu, powershell)"
+        about = "Install completions for one or more shells (bash, zsh, fish, nu, powershell, elvish, xonsh)"
     )]
     Install {
         #[arg(value_enum, required = true, num_args = 1.., value_name = "SHELL", help = "One or more target shells")]

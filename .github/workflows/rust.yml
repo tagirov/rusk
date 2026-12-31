@@ -19,7 +19,7 @@ jobs:
     # The completion scripts are run in every shell that is there (see
     # tests/completions/README.md); bash and pwsh come with the image.
     - name: Shells for the completion tests
-      run: sudo apt-get update && sudo apt-get install -y zsh fish
+      run: sudo apt-get update && sudo apt-get install -y zsh fish elvish xonsh
     - name: Build
       run: cargo build --verbose
     - name: Run tests
@@ -72,7 +72,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Shells for the completion tests
-      run: brew install fish nushell
+      run: brew install fish nushell elvish xonsh
     - name: Build
       run: cargo build --verbose
     - name: Run tests

@@ -4,14 +4,20 @@
 Tests for the shell completion scripts. They are separate from the
 application tests in `tests/` and focus on completion behavior alone.
 
-What the scripts offer is one table for all five shells: `cases.txt` holds
+What the scripts offer is one table for all seven shells: `cases.txt` holds
 command lines and the candidates for them (a case may name the shells it is
 for, where they differ on purpose). `rust/table_tests.rs` runs every case in
-bash, zsh, fish, nu and PowerShell, whichever are installed, as part of
-`cargo test`, with a home, a config and a one-task database of their own and
-this build's `rusk` first in PATH. A behavior of the scripts is a line of the
-table. The shell suites below keep what the table cannot hold: syntax, and
-stubs for the task text next to an id.
+bash, zsh, fish, nu, PowerShell, Elvish and Xonsh, whichever are installed, as
+part of `cargo test`, with a home, a config and a one-task database of their
+own and this build's `rusk` first in PATH. A behavior of the scripts is a line
+of the table. The shell suites below keep what the table cannot hold: syntax,
+and stubs for the task text next to an id. Elvish and Xonsh have no suite of
+their own: the table and the tests of the installer cover them, and the `r2_*`
+and `r11_*` tests of `tests/review_known_bugs.rs` the text next to an id.
+
+Elvish has `edit:` in an interactive session only, so the table gives the
+module a stand-in for it; that `use rusk` in rc.elv is enough is tested in a
+pseudo-terminal (`rust/completions_install_tests.rs`).
 
 Zsh tests source `completions/rusk.zsh` with `_RUSK_ZSH_SKIP_ENTRY=1`, so
 the file only defines functions and does not run the completer once on load.
@@ -28,7 +34,7 @@ tests/completions/
 ├── rust/                        # Rust unit tests for completion code
 │   ├── completions_install_tests.rs  # Tests for completion installation
 │   ├── nu_completion_tests.rs        # Nu Shell-specific completion tests
-│   └── table_tests.rs                # cases.txt in all five shells
+│   └── table_tests.rs                # cases.txt in all seven shells
 ├── powershell/                  # PowerShell completion tests
 │   ├── run_all.ps1                   # PowerShell test runner
 │   ├── helpers.ps1                   # Helper functions
@@ -91,7 +97,7 @@ Each shell's directory contains:
 ## Test scenarios
 
 What each shell offers is `cases.txt`: every line there is a scenario, the
-same in all five shells unless the line names the shells it is for. In short:
+same in all seven shells unless the line names the shells it is for. In short:
 
 - `rusk <tab>`: the commands and their aliases (a, e, m, d, l, s, r, g, c),
   and `help`. fish and nu also list `-h`, `--help`, `-V`, `--version`, which
@@ -133,10 +139,11 @@ same in all five shells unless the line names the shells it is for. In short:
 
 ## CI
 
-`cargo test` runs the table (`cargo test --test completions`). CI installs
-zsh and fish for it, and the image has bash and PowerShell. Nushell is not
-installed there, so its table is skipped in CI (the test says so on stderr,
-which `cargo test -- --nocapture` shows). The shell suites run with
+`cargo test` runs the table (`cargo test --test completions`). On Linux CI
+installs zsh, fish, Elvish and Xonsh for it, and the image has bash and
+PowerShell; Nushell is not installed there, so its table is skipped (the test
+says so on stderr, which `cargo test -- --nocapture` shows). On macOS all seven
+are there. The shell suites run with
 `./tests/completions/run_all.sh`.
 
 ## Notes

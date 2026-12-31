@@ -809,7 +809,7 @@ end
 # Get available shells, excluding already selected ones
 function __rusk_get_available_shells
     set -l cmdline (__rusk_get_cmdline)
-    set -l all_shells bash zsh fish nu powershell
+    set -l all_shells bash zsh fish nu powershell elvish xonsh
     set -l selected_shells
     
     # Find install or show in command line

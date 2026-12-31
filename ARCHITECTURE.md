@@ -890,12 +890,12 @@ looking at a snapshot:
 
 ## Shell completion
 
-- The five scripts in `completions/` (embedded by `completions.rs`) read
+- The seven scripts in `completions/` (embedded by `completions.rs`) read
   the tasks through the hidden `rusk list --for-completion-lines`: one line
   per task, `<id>\t<text>`, with `\\`, `\n`, `\r` and `\t` escaped in the
   text (`handlers::completion_line`). No line of a text can pass for a
-  task. `printf %b` (bash, zsh, fish), `[regex]::Unescape` (PowerShell) or
-  a split at `\\` (nu) gives the text back. A text with a NUL, which no
+  task. `printf %b` (bash, zsh, fish), `[regex]::Unescape` (PowerShell),
+  a split at `\\` (nu, Elvish) or `re.sub` (Xonsh) gives the text back. A text with a NUL, which no
   argument can carry, is listed empty and offered nowhere.
 - `rusk edit <id><TAB>` puts the text on the line so that running it stores
   the very same text. bash, zsh and PowerShell single-quote it (PowerShell
@@ -908,6 +908,14 @@ looking at a snapshot:
   when needed, and one more Tab for the space fish does not add after a
   `-`). A text with a tab or a leading `~`, which fish cannot insert as it
   is, is not offered.
+- Elvish and Xonsh insert the text raw, next to the id, already quoted.
+  Elvish: `repr` gives a string it reads back as the same text. Xonsh
+  expands `$NAME` and `~` in a string unless it is raw: a text with a `$`, a
+  `~` or a `\` goes as `r'…'`, or as `@('…')` when a raw string cannot hold
+  it.
+- Elvish loads its module by `use rusk` in rc.elv; xonsh reads `rc.d` by
+  itself, for scripts as well, so the script registers its completer in an
+  interactive session only.
 - No script binds keys.
 - The hidden `--for-completion` keeps the listing of rusk 0.7.3 (further
   lines of a text unmarked) byte for byte: scripts installed by an older

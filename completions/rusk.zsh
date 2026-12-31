@@ -455,7 +455,7 @@ _rusk_main() {
                 fi
             done
             if (( saw_inst )); then
-                local -a all_shells=("bash" "zsh" "fish" "nu" "powershell")
+                local -a all_shells=("bash" "zsh" "fish" "nu" "powershell" "elvish" "xonsh")
                 local -a selected_shells=()
                 local install_idx=-1
                 for ((i=1; i<CURRENT; i++)); do

@@ -221,8 +221,8 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
 (in `src/`):
 
 - **R2**: the completion tests drive each installed shell (bash, zsh, fish,
-  nu, pwsh; a missing one is skipped) with a fake `rusk` first on PATH and
-  without the user's shell config.
+  nu, pwsh, elvish, xonsh; a missing one is skipped) with a fake `rusk` first
+  on PATH and in a home of its own, without the user's shell config.
 - **R3**: the rules themselves are unit-tested in `src/model.rs`
   (`normalize`), the CSV rows and lines in `src/codec/csv.rs`.
 - **R4**: the measuring in `src/width.rs`, its editor half in
@@ -314,8 +314,8 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
   in `src/model.rs` (`normalize`, `parse_iso_date`). The `r25_*` tests run
   the binary with a config file of their own.
 - **R26**: the completion table (`tests/completions/cases.txt`) runs in
-  bash, zsh, fish, nu and PowerShell, whichever are installed, through
-  `tests/completions/rust/table_tests.rs`, in a `Sandbox`. A script that
+  bash, zsh, fish, nu, PowerShell, Elvish and Xonsh, whichever are
+  installed, through `tests/completions/rust/table_tests.rs`, in a `Sandbox`. A script that
   prints anything while completing fails it (see
   [completions/README.md](completions/README.md)).
   `r26_rusk_db_names_a_served_database` runs under `cargo test --release`

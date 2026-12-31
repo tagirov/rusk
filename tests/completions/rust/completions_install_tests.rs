@@ -6,6 +6,8 @@ use std::process::Command;
 use tempfile::TempDir;
 
 use crate::common;
+#[cfg(unix)]
+use crate::table_tests::installed;
 
 /// `bash` as the tests run it: on Windows the one of Git for Windows when it
 /// is there, since the `bash.exe` of System32 is the WSL launcher, which
@@ -32,6 +34,7 @@ fn with_isolated_home(cmd: &mut Command, home: &Path) {
     // The shells' configuration directory follows it (REVIEW №65); the
     // developer's own must not be written to.
     cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+    cmd.env_remove("XONSH_CONFIG_DIR");
     // Never read or auto-create the developer's real config file.
     cmd.env("RUSK_CONFIG", "");
     #[cfg(windows)]
@@ -65,6 +68,8 @@ fn test_completion_install(shell: Shell, expected_filename: &str) -> Result<()> 
             .join("Documents")
             .join("PowerShell")
             .join("rusk-completions.ps1"),
+        Shell::Elvish => test_home.join(".config").join("elvish").join("lib").join("rusk.elv"),
+        Shell::Xonsh => test_home.join(".config").join("xonsh").join("rc.d").join("rusk.xsh"),
     };
 
     // Verify parent directory doesn't exist yet
@@ -140,6 +145,16 @@ fn test_powershell_completion_install() -> Result<()> {
 }
 
 #[test]
+fn test_elvish_completion_install() -> Result<()> {
+    test_completion_install(Shell::Elvish, "rusk.elv")
+}
+
+#[test]
+fn test_xonsh_completion_install() -> Result<()> {
+    test_completion_install(Shell::Xonsh, "rusk.xsh")
+}
+
+#[test]
 fn test_all_shells_have_scripts() {
     for shell in [
         Shell::Bash,
@@ -147,6 +162,8 @@ fn test_all_shells_have_scripts() {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let script = shell.get_script();
         assert!(
@@ -169,6 +186,8 @@ fn test_completion_scripts_are_different() {
     let fish = Shell::Fish.get_script();
     let nu = Shell::Nu.get_script();
     let powershell = Shell::PowerShell.get_script();
+    let elvish = Shell::Elvish.get_script();
+    let xonsh = Shell::Xonsh.get_script();
 
     // Each script should be unique
     assert_ne!(bash, zsh, "Bash and Zsh scripts should differ");
@@ -187,6 +206,11 @@ fn test_completion_scripts_are_different() {
         "Fish and PowerShell scripts should differ"
     );
     assert_ne!(nu, powershell, "Nu and PowerShell scripts should differ");
+    for (name, other) in [("Bash", bash), ("Zsh", zsh), ("Fish", fish), ("Nu", nu), ("PowerShell", powershell)] {
+        assert_ne!(other, elvish, "{name} and Elvish scripts should differ");
+        assert_ne!(other, xonsh, "{name} and Xonsh scripts should differ");
+    }
+    assert_ne!(elvish, xonsh, "Elvish and Xonsh scripts should differ");
 }
 
 #[test]
@@ -197,6 +221,8 @@ fn test_completion_scripts_contain_rusk() {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let script = shell.get_script();
         // Each script should mention "rusk" somewhere
@@ -219,6 +245,8 @@ fn test_completion_paths_are_in_home_directory() -> Result<()> {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let path = shell.get_default_path()?;
 
@@ -243,6 +271,14 @@ fn test_completion_paths_are_in_home_directory() -> Result<()> {
                 path_str.contains("PowerShell") || path_str.contains("powershell"),
                 "PowerShell path should contain PowerShell"
             ),
+            Shell::Elvish => assert!(
+                path.ends_with(Path::new("elvish").join("lib").join("rusk.elv")),
+                "Elvish path should be a module of Elvish's lib"
+            ),
+            Shell::Xonsh => assert!(
+                path.ends_with(Path::new("rc.d").join("rusk.xsh")),
+                "Xonsh path should be a file of xonsh's rc.d"
+            ),
         }
     }
 
@@ -260,6 +296,8 @@ fn test_completion_instructions_are_provided() {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let instructions = shell.get_instructions(&test_path);
         assert!(
@@ -284,6 +322,8 @@ fn test_completion_show_output() {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let script = shell.get_script();
         assert!(!script.is_empty());
@@ -312,6 +352,14 @@ fn test_completion_show_output() {
                     || script.contains("function"),
                 "PowerShell script should contain Register-ArgumentCompleter or function definitions"
             ),
+            Shell::Elvish => assert!(
+                script.contains("set edit:completion:arg-completer[rusk] ="),
+                "Elvish script should set the completer of rusk"
+            ),
+            Shell::Xonsh => assert!(
+                script.contains("add_one_completer(\"rusk\""),
+                "Xonsh script should add the completer of rusk"
+            ),
         }
     }
 }
@@ -326,6 +374,8 @@ fn test_completion_paths_use_correct_filenames() {
         (Shell::Fish, "rusk.fish"),
         (Shell::Nu, "rusk.nu"),
         (Shell::PowerShell, "rusk-completions.ps1"),
+        (Shell::Elvish, "rusk.elv"),
+        (Shell::Xonsh, "rusk.xsh"),
     ];
 
     for (shell, expected_name) in test_cases {
@@ -398,7 +448,7 @@ fn test_cli_completions_show() -> Result<()> {
 
     let rusk_bin = common::require_rusk_bin()?;
 
-    for shell_name in ["bash", "zsh", "fish", "nu", "powershell"] {
+    for shell_name in ["bash", "zsh", "fish", "nu", "powershell", "elvish", "xonsh"] {
         let output = Command::new(&rusk_bin)
             .env("RUSK_CONFIG", "")
             .args(["completions", "show", shell_name])
@@ -667,6 +717,8 @@ fn test_completion_install_all_shells_to_temp() -> Result<()> {
         Shell::Fish,
         Shell::Nu,
         Shell::PowerShell,
+        Shell::Elvish,
+        Shell::Xonsh,
     ] {
         let test_path = temp_dir.path().join(format!("test_{:?}.completion", shell));
 
@@ -698,6 +750,8 @@ fn test_completion_scripts_match_source_files() -> Result<()> {
     let source_fish = fs::read_to_string("completions/rusk.fish")?;
     let source_nu = fs::read_to_string("completions/rusk.nu")?;
     let source_powershell = fs::read_to_string("completions/rusk.ps1")?;
+    let source_elvish = fs::read_to_string("completions/rusk.elv")?;
+    let source_xonsh = fs::read_to_string("completions/rusk.xsh")?;
 
     assert_eq!(
         Shell::Bash.get_script(),
@@ -723,6 +777,16 @@ fn test_completion_scripts_match_source_files() -> Result<()> {
         Shell::PowerShell.get_script(),
         source_powershell,
         "PowerShell script should match source"
+    );
+    assert_eq!(
+        Shell::Elvish.get_script(),
+        source_elvish,
+        "Elvish script should match source"
+    );
+    assert_eq!(
+        Shell::Xonsh.get_script(),
+        source_xonsh,
+        "Xonsh script should match source"
     );
 
     Ok(())
@@ -1144,13 +1208,15 @@ fn test_cli_completions_install_follows_xdg_config_home() -> Result<()> {
     let mut cmd = Command::new(&rusk_bin);
     with_isolated_home(&mut cmd, &home);
     cmd.env("XDG_CONFIG_HOME", &xdg);
-    let output = cmd.args(["completions", "install", "fish", "nu", "powershell"]).output()?;
+    let output = cmd.args(["completions", "install", "fish", "nu", "powershell", "elvish", "xonsh"]).output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 
     for file in [
         xdg.join("fish").join("completions").join("rusk.fish"),
         xdg.join("nushell").join("completions").join("rusk.nu"),
         xdg.join("powershell").join("rusk-completions.ps1"),
+        xdg.join("elvish").join("lib").join("rusk.elv"),
+        xdg.join("xonsh").join("rc.d").join("rusk.xsh"),
     ] {
         assert!(file.is_file(), "{} is missing", file.display());
     }
@@ -1162,6 +1228,123 @@ fn test_cli_completions_install_follows_xdg_config_home() -> Result<()> {
         stdout.contains(&xdg.join("powershell").join("Microsoft.PowerShell_profile.ps1").display().to_string()),
         "{stdout}"
     );
+    let rc_elv = xdg.join("elvish").join("rc.elv");
+    assert!(stdout.contains(&format!("Add to your rc.elv ({}):\n  use rusk\n", rc_elv.display())), "{stdout}");
+    let rusk_xsh = xdg.join("xonsh").join("rc.d").join("rusk.xsh");
+    assert!(stdout.contains(&format!("source {}\n", rusk_xsh.display())), "{stdout}");
     assert!(!stdout.contains("~/.config"), "{stdout}");
+    Ok(())
+}
+
+/// A sandbox with the completions of `shell` installed by rusk itself, a
+/// task `1 buy milk`, and the PATH that has this build's rusk first.
+#[cfg(unix)]
+fn sandbox_with_completions_of(shell: &str) -> (common::Sandbox, String) {
+    let sb = common::Sandbox::with_db(r#"[{"id":1,"text":"buy milk"}]"#);
+    let output = sb.cmd().env_remove("XONSH_CONFIG_DIR").args(["completions", "install", shell]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let rusk = common::require_rusk_bin().unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let path = format!("{}:{path}", rusk.parent().unwrap().display());
+    (sb, path)
+}
+
+/// What the instructions say is enough: `use rusk` in rc.elv, and Tab puts
+/// the text of the task on the line. The module compiles in an interactive
+/// Elvish only, so this takes a terminal.
+#[cfg(unix)]
+#[test]
+fn elvish_completes_rusk_after_use_rusk_in_rc_elv() {
+    use common::PtyStep::Keys;
+    if !installed("elvish", "-version") {
+        eprintln!("elvish is not installed: skipped");
+        return;
+    }
+    let (sb, path) = sandbox_with_completions_of("elvish");
+    let home = sb.path().join("home");
+    let prompt = "set edit:prompt = { print 'ready> ' }\nset edit:rprompt = { }\n";
+    fs::write(home.join(".config/elvish/rc.elv"), format!("use rusk\n{prompt}")).unwrap();
+    let state = home.join(".state").display().to_string();
+    let run_dir = sb.path().display().to_string();
+    let env = [("PATH", path.as_str()), ("XDG_STATE_HOME", &state), ("XDG_RUNTIME_DIR", &run_dir)];
+    let steps = [Keys(300, b"rusk edit 1\t"), Keys(2000, b"and bread\r"), Keys(1000, b"exit\r")];
+    let argv = ["/usr/bin/env", "elvish"];
+    let Some(run) = sb.program_in_pty(&argv, &env, b"ready> ", &steps, false) else { return };
+    let screen = String::from_utf8_lossy(&run.screen).into_owned();
+    assert_eq!(run.code, Some(0), "{screen}");
+    assert!(sb.read_db().contains("buy milk and bread"), "{}\n{screen}", sb.read_db());
+}
+
+/// xonsh reads its `rc.d` by itself, for scripts as well: those get no
+/// completer.
+#[cfg(unix)]
+#[test]
+fn xonsh_loads_the_installed_completion_by_itself() {
+    if !installed("xonsh", "--version") {
+        eprintln!("xonsh is not installed: skipped");
+        return;
+    }
+    let (sb, path) = sandbox_with_completions_of("xonsh");
+    let completers = |interactive: &[&str]| {
+        let mut cmd = Command::new("xonsh");
+        for (key, value) in sb.cmd().get_envs() {
+            match value {
+                Some(value) => cmd.env(key, value),
+                None => cmd.env_remove(key),
+            };
+        }
+        common::shell_at_home_in(&mut cmd, &sb.path().join("home"));
+        let output = cmd
+            .env("PATH", &path)
+            .args(interactive)
+            .args(["-c", "print('completers:', *__xonsh__.completers)"])
+            .stdin(std::process::Stdio::null())
+            .current_dir(sb.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        stdout
+            .lines()
+            .find_map(|line| Some(line.split_once("completers: ")?.1.to_string()))
+            .unwrap_or_else(|| panic!("{stdout}{stderr}"))
+    };
+    let interactive = completers(&["-i"]);
+    let position = |name: &str| interactive.split(' ').position(|completer| completer == name);
+    assert!(position("rusk").is_some() && position("rusk") < position("path"), "{interactive}");
+    let script = completers(&[]);
+    assert!(!script.split(' ').any(|completer| completer == "rusk"), "{script}");
+}
+
+/// Without `$XDG_CONFIG_HOME` Elvish and xonsh look below `~/.config`, on
+/// macOS too; xonsh has a variable of its own that comes first.
+#[cfg(unix)]
+#[test]
+fn elvish_and_xonsh_completions_go_where_these_shells_look() -> Result<()> {
+    let rusk_bin = common::require_rusk_bin()?;
+    let temp_dir = TempDir::new()?;
+    let home = temp_dir.path().join("home");
+    let install = |xonsh_config_dir: Option<&Path>| {
+        let mut cmd = Command::new(&rusk_bin);
+        with_isolated_home(&mut cmd, &home);
+        cmd.env_remove("XDG_CONFIG_HOME");
+        if let Some(dir) = xonsh_config_dir {
+            cmd.env("XONSH_CONFIG_DIR", dir);
+        }
+        let output = cmd.args(["completions", "install", "elvish", "xonsh"]).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+
+    install(None);
+    let config = home.join(".config");
+    assert_eq!(fs::read_to_string(config.join("elvish/lib/rusk.elv"))?, Shell::Elvish.get_script());
+    let rc_d = config.join("xonsh/rc.d/rusk.xsh");
+    assert_eq!(fs::read_to_string(&rc_d)?, Shell::Xonsh.get_script());
+
+    fs::remove_file(&rc_d)?;
+    let own = temp_dir.path().join("xonsh-alt");
+    install(Some(&own));
+    assert!(own.join("rc.d/rusk.xsh").is_file());
+    assert!(!rc_d.exists(), "xonsh does not look there when XONSH_CONFIG_DIR is set");
     Ok(())
 }

@@ -1,5 +1,5 @@
 # What each completion script offers for a command line — the same in every
-# shell (bash, zsh, fish, nu, PowerShell), checked by
+# shell (bash, zsh, fish, nu, PowerShell, Elvish, Xonsh), checked by
 # `tests/completions/rust/table_tests.rs`. One case per line:
 #
 #     <command line>|<candidates, in any order>[|<shells>]
@@ -80,16 +80,28 @@ rusk list |-h --help -c --compact --no-compact
 rusk l |-h --help -c --compact --no-compact
 rusk list -|-h --help -c --compact --no-compact
 rusk search -|-h --help --id
+rusk s -|-h --help --id
 rusk restore |-h --help
 rusk r |-h --help
 rusk gen -|-h --help -o --output
+rusk g -|-h --help -o --output
+# A file name goes after `-o`; the directory the table runs in has a
+# `page.html`. The other shells complete file names by means that the table
+# does not have.
+rusk gen -o pag|page.html|bash,fish,elvish,xonsh
+rusk g --output pag|page.html|bash,fish,elvish,xonsh
 rusk serve -|-h --help --host --port
+rusk serve --host |
+rusk serve --port |
+rusk serve --port 8080 |-h --help --host --port
 rusk sync |-h --help push pull
+rusk sync push |-h --help --force
+rusk sync pull |-h --help --force
 rusk completions |-h --help install show
 rusk c |-h --help install show
-rusk completions install |-h --help bash zsh fish nu powershell
-rusk completions show |-h --help bash zsh fish nu powershell
-rusk completions install bash |-h --help zsh fish nu powershell
+rusk completions install |-h --help bash zsh fish nu powershell elvish xonsh
+rusk completions show |-h --help bash zsh fish nu powershell elvish xonsh
+rusk completions install bash |-h --help zsh fish nu powershell elvish xonsh
 # A command typed in full is a command: Tab ends the word, and the next Tab
 # offers what follows it.
 rusk add|add
@@ -122,17 +134,28 @@ rusk add -- -|
 # After a shell, the ones not on the line yet are offered, for `install` and
 # `show` alike, until none is left. The word under the cursor is still being
 # typed: a shell typed in full there is completed, not left out.
-rusk completions show zsh |-h --help bash fish nu powershell
-rusk completions show fish zsh |-h --help bash nu powershell
-rusk completions install fish |-h --help bash zsh nu powershell
-rusk completions install fish zsh |-h --help bash nu powershell
-rusk completions install fish zsh nu |-h --help bash powershell
-rusk completions install fish zsh nu bash |-h --help powershell
-rusk completions install bash zsh fish nu powershell |-h --help
+rusk completions show zsh |-h --help bash fish nu powershell elvish xonsh
+rusk completions show fish zsh |-h --help bash nu powershell elvish xonsh
+rusk completions install fish |-h --help bash zsh nu powershell elvish xonsh
+rusk completions install fish zsh |-h --help bash nu powershell elvish xonsh
+rusk completions install fish zsh nu |-h --help bash powershell elvish xonsh
+rusk completions install fish zsh nu bash |-h --help powershell elvish xonsh
+rusk completions install bash zsh fish nu powershell |-h --help elvish xonsh
+rusk completions install xonsh |-h --help bash zsh fish nu powershell elvish
+rusk completions show xonsh elvish |-h --help bash zsh fish nu powershell
+rusk completions install bash zsh fish nu powershell elvish xonsh |-h --help
 rusk completions install fish zsh p|powershell
 rusk completions install fish zsh z|
 rusk completions install fish|fish
 rusk completions install fish zsh|zsh
 rusk completions install fish f|
+rusk completions install e|elvish
+rusk completions install elvish|elvish
+rusk completions show x|xonsh
+rusk completions install xonsh x|
+# A file name after `>` is xonsh's own to complete, and a quote that is open
+# is the user's to close: the id in it gets no text.
+rusk list > pag|page.html|xonsh
+rusk edit '1||xonsh
 # fish offers the text of the task next to its id after `--` as well.
 rusk edit 1 -- |"buy milk"|fish

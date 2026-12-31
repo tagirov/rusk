@@ -155,6 +155,27 @@ pub fn private_dir_name() -> String {
     format!("rusk-{user}")
 }
 
+/// Gives a shell that a test runs `home` for all it keeps to itself (xonsh
+/// makes its directories and a history even for one command), and none of
+/// the settings of a xonsh that `cargo test` was started from.
+#[allow(dead_code)]
+pub fn shell_at_home_in(command: &mut Command, home: &Path) {
+    command.env("HOME", home);
+    for (var, dir) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        command.env(var, home.join(dir));
+    }
+    for (var, _) in env::vars_os() {
+        if var.to_string_lossy().starts_with("XONSH") {
+            command.env_remove(var);
+        }
+    }
+}
+
 /// Private world for one test that spawns the `rusk` binary: its own temp
 /// dir, database, HOME and config, so tests never share state with each
 /// other, with a developer's debug runs or with a parallel `cargo test`.
@@ -412,8 +433,22 @@ impl Sandbox {
         kitty: bool,
     ) -> Option<PtyRun> {
         let bin = require_rusk_bin().expect("rusk binary not found, run cargo build");
-        let mut argv = vec![bin.display().to_string()];
-        argv.extend(args.iter().map(|a| a.to_string()));
+        let mut argv = vec![bin.to_str().unwrap()];
+        argv.extend(args);
+        self.program_in_pty(&argv, env, wait_for, steps, kitty)
+    }
+
+    /// [`in_pty_steps`](Self::in_pty_steps) for a program that is not
+    /// `rusk` (a shell that completes for it), given by its path, in the
+    /// same environment.
+    pub fn program_in_pty(
+        &self,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        wait_for: &[u8],
+        steps: &[PtyStep],
+        kitty: bool,
+    ) -> Option<PtyRun> {
         let spec = serde_json::json!({
             "argv": argv,
             "steps": steps

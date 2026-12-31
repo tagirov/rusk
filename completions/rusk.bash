@@ -311,7 +311,7 @@ _rusk_complete_serve_flags() {
 
 # Get available shells for completions install/show, excluding already selected ones
 _rusk_get_available_shells() {
-    local all_shells=("bash" "zsh" "fish" "nu" "powershell")
+    local all_shells=("bash" "zsh" "fish" "nu" "powershell" "elvish" "xonsh")
     local selected=()
 
     # Find index of install/show among the words before the cursor

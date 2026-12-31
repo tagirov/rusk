@@ -340,7 +340,7 @@ $test_completions2 = Test-CompletionScenario `
     -Description "rusk completions install <tab> (shell completion)" `
     -Tokens @("rusk", "completions", "install", "") `
     -WordToComplete "" `
-    -ExpectedBehavior "Should suggest shells (bash, zsh, fish, nu, powershell)" `
+    -ExpectedBehavior "Should suggest the shells" `
     -Validation {
         param($Tokens, $WordToComplete, $Prev, $Cur)
         if ($Prev -eq "install") {
@@ -357,7 +357,7 @@ $test_completions3 = Test-CompletionScenario `
     -Description "rusk completions show <tab> (shell completion)" `
     -Tokens @("rusk", "completions", "show", "") `
     -WordToComplete "" `
-    -ExpectedBehavior "Should suggest shells (bash, zsh, fish, nu, powershell)" `
+    -ExpectedBehavior "Should suggest the shells" `
     -Validation {
         param($Tokens, $WordToComplete, $Prev, $Cur)
         if ($Prev -eq "show") {

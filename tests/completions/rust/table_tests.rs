@@ -1,4 +1,4 @@
-//! The completion scripts of all five shells against one table of cases
+//! The completion scripts of all seven shells against one table of cases
 //! (`tests/completions/cases.txt`, REVIEW №145): the shell suites next to
 //! it checked little more than that a function exists. A shell that is not
 //! installed is skipped (said on stderr: `--nocapture` shows it). The
@@ -15,10 +15,14 @@ use std::time::{Duration, Instant};
 use crate::common;
 
 /// The shells of the table, by the name a case uses for them.
-const SHELLS: &[&str] = &["bash", "zsh", "fish", "nu", "pwsh"];
+const SHELLS: &[&str] = &["bash", "zsh", "fish", "nu", "pwsh", "elvish", "xonsh"];
 
 /// How long one shell may take for the whole table.
 const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Printed on stderr by a batch script whose shell may have complained there
+/// itself by then: only what follows counts.
+const BEGINS: &str = "-- the batch script begins --";
 
 /// One line of the table.
 struct Case {
@@ -92,7 +96,7 @@ fn cases_for(shell: &str) -> Vec<Case> {
 }
 
 /// Whether `program` runs here at all.
-fn installed(program: &str, arg: &str) -> bool {
+pub(crate) fn installed(program: &str, arg: &str) -> bool {
     Command::new(program)
         .arg(arg)
         .stdout(Stdio::null())
@@ -207,6 +211,47 @@ fn batch_script(shell: &str, script: &Path, cases: &[Case]) -> String {
                 ));
             }
         }
+        "elvish" => {
+            // `edit:` is there in an interactive session only: the script
+            // is evaluated with a stand-in, which keeps the completer it
+            // sets. Elvish matches what a completer gives against the word
+            // under the cursor; so does `row`.
+            out.push_str(&format!(
+                "use str\n\
+                 var completion: = (ns [&arg-completer=[&]])\n\
+                 var edit: = (ns [&completion:=$completion: &complete-filename~={{|cur| put $cur*[nomatch-ok]}} \
+                   &complex-candidate~={{|stem &code-suffix='' &display=''| put $stem}}])\n\
+                 eval (slurp < '{script}') &ns=(ns [&edit:=$edit:])\n\
+                 fn row {{|i @line| print $i\"\\t\"; $completion:arg-completer[rusk] $@line | \
+                   each {{|c| if (str:has-prefix $c $line[-1]) {{ print $c\"\\x1f\" }} }}; echo }}\n",
+            ));
+            for (i, case) in cases.iter().enumerate() {
+                let quoted: Vec<String> =
+                    words(&case.line).iter().map(|w| format!("'{}'", w.replace('\'', "''"))).collect();
+                out.push_str(&format!("row {i} {}\n", quoted.join(" ")));
+            }
+        }
+        "xonsh" => {
+            // Through all of xonsh's completers, so that a case fails when
+            // the script leaves the word to them (they know file names).
+            // A finished word comes with the space after it. An older xonsh
+            // on a newer Python warns that what it uses itself will be gone,
+            // when it starts and whenever it parses.
+            out.push_str(&format!(
+                "import sys, warnings\n\
+                 warnings.filterwarnings('ignore', message='.*removed in Python')\n\
+                 print('{BEGINS}', file=sys.stderr)\n\
+                 source r'{script}'\n\
+                 _rusk_register()\n\
+                 from xonsh.completer import Completer\n\
+                 def row(i, line):\n    \
+                     found, _ = Completer().complete_line(line)\n    \
+                     print(str(i) + '\\t' + ''.join(str(c).rstrip(' ') + '\\x1f' for c in found))\n\n"
+            ));
+            for (i, case) in cases.iter().enumerate() {
+                out.push_str(&format!("row({i}, {})\n", serde_json::to_string(&case.line).unwrap()));
+            }
+        }
         _ => unreachable!(),
     }
     out
@@ -272,6 +317,8 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
     // `pwsh -File` takes a file only by its extension on Windows.
     let file = sb.path().join(format!("cases.{}", if shell == "pwsh" { "ps1" } else { shell }));
     std::fs::write(&file, batch).unwrap();
+    // For the cases that take a file name.
+    std::fs::write(sb.path().join("page.html"), "").unwrap();
 
     let template = sb.cmd();
     let mut command = Command::new(program);
@@ -281,6 +328,7 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
             None => command.env_remove(key),
         };
     }
+    common::shell_at_home_in(&mut command, &sb.path().join("home"));
     command.args(args).arg(&file).env("PATH", path).current_dir(sb.path());
     let Some(output) = output_within(command) else {
         return vec![format!("{shell}: the table did not finish within {TIMEOUT:?}")];
@@ -288,6 +336,7 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.split_once(BEGINS).map_or(&*stderr, |(_, after)| after);
     let mut wrong = Vec::new();
     if !stderr.trim().is_empty() {
         wrong.push(format!("{shell}: printed on stderr: {}", stderr.trim()));
@@ -347,5 +396,17 @@ fn nu_completes_every_case_of_the_table() {
 #[test]
 fn powershell_completes_every_case_of_the_table() {
     let wrong = run_table("pwsh", "pwsh", "-Version", &["-NoProfile", "-NonInteractive", "-File"], "rusk.ps1");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn elvish_completes_every_case_of_the_table() {
+    let wrong = run_table("elvish", "elvish", "-version", &[], "rusk.elv");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn xonsh_completes_every_case_of_the_table() {
+    let wrong = run_table("xonsh", "xonsh", "--version", &["--no-rc"], "rusk.xsh");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

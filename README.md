@@ -21,7 +21,7 @@
 - The database is a file in the format you pick: JSON, CSV, Markdown,
   todo.txt, NDJSON, iCalendar or SQLite. Or a remote one, or a git repository.
 - Atomic saves, a backup on every save and commands that can run at the same time.
-- Tab completion for bash, zsh, fish, nu and PowerShell.
+- Tab completion for bash, zsh, fish, nu, PowerShell, Elvish and Xonsh.
 
 <br />
 
@@ -552,7 +552,7 @@ location; an empty `RUSK_CONFIG` disables the config entirely.
 ### Shell completion
 
 ```bash
-rusk completions install zsh      # bash, zsh, fish, nu, powershell; several at once
+rusk completions install zsh      # or bash, fish, nu, powershell, elvish, xonsh; several at once
 rusk completions show zsh         # print the script for a manual install
 ```
 

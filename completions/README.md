@@ -12,6 +12,9 @@
   - [Fish](#fish)
   - [Nu Shell](#nu-shell)
   - [PowerShell](#powershell)
+  - [Elvish](#elvish)
+  - [Xonsh](#xonsh)
+- [Other shells](#other-shells)
 
 ## Quick install (recommended)
 
@@ -24,6 +27,8 @@ rusk completions install zsh
 rusk completions install fish
 rusk completions install nu
 rusk completions install powershell
+rusk completions install elvish
+rusk completions install xonsh
 
 # Install for several shells at once
 rusk completions install bash zsh
@@ -50,6 +55,8 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
     options.
   - In fish the id completes first and the next `<tab>` inserts the text,
     escaped by fish itself (see [Fish](#fish)).
+  - Elvish and Xonsh have strings of their own for what single quotes cannot
+    hold (see [Elvish](#elvish) and [Xonsh](#xonsh)).
 
 ## Windows
 
@@ -57,6 +64,10 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
 - **WSL**: works with the `bash`, `zsh`, `fish` and `nu` completions.
 - **Nu Shell**: works natively (`%APPDATA%\nushell\completions\`).
 - **PowerShell**: works natively (`Documents\PowerShell\rusk-completions.ps1`).
+- **Elvish**: `%APPDATA%\elvish\lib\rusk.elv`, where Elvish looks for modules
+  on Windows.
+- **Xonsh**: `%USERPROFILE%\.config\xonsh\rc.d\rusk.xsh`, as on the other
+  systems.
 - **CMD**: the basic commands work (add, list, mark, rm, edit with text).
   Due dates go on the first line of the interactive editor (`rusk edit`
   without text) or in `rusk edit <id> -d <date>`. Interactive editing
@@ -196,6 +207,57 @@ mkdir -p ~/.config/powershell
 rusk completions show powershell > ~/.config/powershell/rusk-completions.ps1
 Add-Content $PROFILE ". ~/.config/powershell/rusk-completions.ps1"
 ```
+
+### Elvish
+
+```bash
+# Get the module from rusk and save it. When XDG_CONFIG_HOME is set, use
+# $XDG_CONFIG_HOME/elvish/lib instead. On Windows it is %APPDATA%\elvish\lib.
+mkdir -p ~/.config/elvish/lib
+rusk completions show elvish > ~/.config/elvish/lib/rusk.elv
+```
+
+Then add this to your `rc.elv`, next to that `lib` directory:
+
+```elvish
+use rusk
+```
+
+- A text with a line break, a tab or another character that is not printable
+  is put on the line as `"…"` with escapes (`"milk\nbread"`), any other one
+  that needs quotes as `'…'`.
+- Which words fit what is typed is decided by Elvish
+  (`$edit:completion:matcher`): by the beginning, unless you changed it.
+
+### Xonsh
+
+```bash
+# Get the script from rusk and save it. When XDG_CONFIG_HOME is set, use
+# $XDG_CONFIG_HOME/xonsh/rc.d instead, and $XONSH_CONFIG_DIR/rc.d when that
+# is set (xonsh 0.15 and older ignore that variable for rc.d).
+mkdir -p ~/.config/xonsh/rc.d
+rusk completions show xonsh > ~/.config/xonsh/rc.d/rusk.xsh
+```
+
+Xonsh reads the files of `rc.d` by itself when it starts.
+
+- A text that needs quotes is put on the line as a Python string. Xonsh
+  expands `$NAME` and `~` in one, so a text with a `$`, a `~` or a `\`
+  becomes a raw string, `r'…'`, or `@('…')` when a raw one cannot hold it (it
+  has a line break or both kinds of quotes too, or ends with a `\`).
+- Variables set for the one command are honored:
+  `$RUSK_DB='other.json' rusk edit 1<TAB>` gives the text from that database.
+  The value is a bare word, `'…'` or `r'…'`; with another kind of string
+  (`p'…'`, `@('…')`) nothing is offered.
+- Up to version 0.15 xonsh takes a quoted argument that is nothing but `>`
+  or `2>1` for a redirection, for any command. A task with such a text is
+  edited in the editor there.
+
+## Other shells
+
+- **tcsh** has a `complete` command, but it cannot put a quoted text of
+  several lines on the command line, which `rusk edit <id><tab>` needs.
+- **ksh**, **mksh** and **cmd.exe** have no programmable completion.
 
 <br />
 <p align="center"><a href="#rusk-shell-completions">Back to top</a></p>

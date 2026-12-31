@@ -577,6 +577,8 @@ fn shell_name(shell: &Shell) -> String {
         Shell::Fish => "Fish",
         Shell::Nu => "Nu Shell",
         Shell::PowerShell => "PowerShell",
+        Shell::Elvish => "Elvish",
+        Shell::Xonsh => "Xonsh",
     }
     .to_string()
 }

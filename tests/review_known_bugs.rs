@@ -740,10 +740,15 @@ fn fake_rusk_on_path() -> (tempfile::TempDir, String) {
     (dir, path)
 }
 
-/// Runs `shell` with `args`; `None` when the shell is not installed.
+/// Runs `shell` with `args`, in a home of its own; `None` when the shell is
+/// not installed.
 #[cfg(unix)]
 fn run_shell(shell: &str, args: &[&str], path: &str) -> Option<String> {
-    match std::process::Command::new(shell).args(args).env("PATH", path).output() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(shell);
+    command.args(args).env("PATH", path);
+    common::shell_at_home_in(&mut command, home.path());
+    match command.output() {
         Ok(out) => {
             assert!(out.status.success(), "{shell} failed: {}", stderr_of(&out));
             Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -862,6 +867,83 @@ foreach ($line in @('rusk edit 1', 'rusk edit 2', 'rusk rm ', 'rusk rm 1 ')) {{
     );
     let out = run_shell("pwsh", &["-NoProfile", "-NonInteractive", "-Command", &script], &path);
     assert_r2_completions("pwsh", out);
+}
+
+/// The Elvish module outside of an interactive session, where there is no
+/// `edit:`: evaluated with a stand-in, whose candidates are what they put on
+/// the line. `$complete` is the completer.
+#[cfg(unix)]
+fn elvish_prelude() -> String {
+    format!(
+        r#"var completion: = (ns [&arg-completer=[&]])
+var edit: = (ns [&completion:=$completion: &complete-filename~=$nop~ &complex-candidate~={{|stem &code-suffix='' &display=''| put (repr $stem)$code-suffix }}])
+eval (slurp < '{COMPLETIONS}/rusk.elv') &ns=(ns [&edit:=$edit:])
+var complete = $completion:arg-completer[rusk]
+"#
+    )
+}
+
+/// Loads the xonsh script; `complete(line)` gives what goes on the line.
+#[cfg(unix)]
+fn xonsh_prelude() -> String {
+    format!(
+        r#"source '{COMPLETIONS}/rusk.xsh'
+_rusk_register()
+from xonsh.completer import Completer
+def complete(line):
+    return [str(found) for found in Completer().complete_line(line)[0]]
+
+"#
+    )
+}
+
+#[test]
+#[cfg(unix)]
+fn r2_elvish_completion_puts_a_dash_text_after_double_dash() {
+    let (_dir, path) = fake_rusk_on_path();
+    let script = elvish_prelude()
+        + r#"use str
+for words [[edit 1] [edit 2] [rm ''] [rm 1 '']] {
+    echo (str:join '|' [($complete rusk $@words | each {|word| str:trim-right $word ' ' })])
+}
+"#;
+    let out = run_shell("elvish", &["-norc", "-c", &script], &path);
+    assert_r2_completions("elvish", out);
+}
+
+#[test]
+#[cfg(unix)]
+fn r2_xonsh_completion_puts_a_dash_text_after_double_dash() {
+    let (_dir, path) = fake_rusk_on_path();
+    let script = xonsh_prelude()
+        + r#"for line in ["rusk edit 1", "rusk edit 2", "rusk rm ", "rusk rm 1 "]:
+    print("|".join(found.rstrip(" ") for found in complete(line)))
+
+"#;
+    let out = run_shell("xonsh", &["--no-rc", "-c", &script], &path);
+    assert_r2_completions("xonsh", out);
+}
+
+/// Variables set for the one command reach the `rusk` that is asked for the
+/// text (`$RUSK_DB='x.json' rusk edit 1`): the fake one answers with the
+/// database it was given.
+#[test]
+#[cfg(unix)]
+fn xonsh_completion_honors_the_variables_of_the_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, path) = fake_rusk_on_path();
+    let rusk = dir.path().join("rusk");
+    fs::write(&rusk, "#!/bin/sh\nprintf '1\\t%s\\n' \"$RUSK_DB\"\n").unwrap();
+    fs::set_permissions(&rusk, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = xonsh_prelude()
+        + r#"$HOME = "/h"
+for value in ["readme", "'other db'", '"$HOME/db"', "r'$HOME db'", "one $RUSK_DB='two'"]:
+    print("|".join(complete(f"$RUSK_DB={value} rusk edit 1")))
+
+"#;
+    if let Some(out) = run_shell("xonsh", &["--no-rc", "-c", &script], &path) {
+        assert_eq!(out, "1 readme \n1 other db \n1 '/h/db' \n1 r'$HOME db' \n1 two \n");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4064,6 +4146,7 @@ const R11_TEXTS: &[&str] = &[
     "  leading and trailing spaces  ",
     // №63
     "-d looks like flag",
+    "a flag inside -d tomorrow",
     // №62
     "it's \"quoted\" $HOME",
     "it's a back\\slash and \"dq\"",
@@ -4074,9 +4157,19 @@ const R11_TEXTS: &[&str] = &[
     // Whitespace PowerShell splits at; a combining mark first (culture-aware
     // `StartsWith` missed the line and the dash); a control character.
     "no-break\u{a0}space and ideographic\u{3000}space",
+    "two no-break\u{a0}\u{a0}spaces, after a backslash\\\u{a0}and a literal \\xa0",
     "\u{301}combining first",
     "-\u{301}x dash and a combining mark",
     "bell\u{7} inside",
+    // Words that are operators of xonsh, digits it cannot read, letters of
+    // another alphabet.
+    "cats and dogs or mice",
+    "5 m\u{b2} of 1\u{ff12}",
+    "купить 5кг муки \u{2014} срочно",
+    // What a xonsh string would expand, next to what a raw one cannot hold.
+    "$HOME\n~ and 'both' \"quotes\"",
+    "a trailing back\\slash and $HOME\\",
+    "~",
 ];
 
 /// A fake `rusk` first on PATH: `list --for-completion-lines` prints what the
@@ -4131,6 +4224,8 @@ impl FakeRusk {
             Some(&"--") => &args[3..],
             _ => &args[2..],
         };
+        let is_text = args.get(2) == Some(&"--") || !words.iter().any(|word| word.starts_with('-'));
+        assert!(is_text, "rusk reads an option in {args:?}");
         Some(words.join(" "))
     }
 
@@ -4305,6 +4400,35 @@ foreach ($id in 1..{n}) {{
     );
     if run_shell("pwsh", &["-NoProfile", "-NonInteractive", "-Command", &script], &fake.path).is_some() {
         fake.assert_round_trips("pwsh", never);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r11_elvish_completion_round_trips_every_text() {
+    let fake = FakeRusk::new();
+    let script = elvish_prelude()
+        + &format!(
+            "range 1 {} | each {{|id| $complete rusk edit (to-string $id) | each {{|word| eval 'rusk edit '$word }} }}\n",
+            R11_TEXTS.len() + 1
+        );
+    if run_shell("elvish", &["-norc", "-c", &script], &fake.path).is_some() {
+        fake.assert_round_trips("elvish", never);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn r11_xonsh_completion_round_trips_every_text() {
+    let fake = FakeRusk::new();
+    let script = xonsh_prelude()
+        + &format!(
+            "for task in range(1, {}):\n    for found in complete(f\"rusk edit {{task}}\"):\n        \
+             execx(f\"rusk edit {{found}}\", \"single\", {{}})\n\n",
+            R11_TEXTS.len() + 1
+        );
+    if run_shell("xonsh", &["--no-rc", "-c", &script], &fake.path).is_some() {
+        fake.assert_round_trips("xonsh", never);
     }
 }
 
@@ -6962,7 +7086,7 @@ fn r23_icalendar_keeps_identities_and_reads_what_clients_write() {
 // ---------------------------------------------------------------------------
 //
 // The completion scripts are checked in `tests/completions/` (one table of
-// cases for all five shells, the installer); here, the areas REVIEW №147
+// cases for all seven shells, the installer); here, the areas REVIEW №147
 // found without a test that no other cluster covered since.
 
 /// REVIEW №147: nothing read `keywords` from a config file.

@@ -932,8 +932,13 @@ fn same_content(a: &Path, b: &Path) -> bool {
         }
 }
 
+/// When the file was written last, if that can be told: some filesystems
+/// keep a time that is in no calendar (`touch -d @99999999999999`).
 fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    const SOME_MILLENNIA: Duration = Duration::from_secs(5_000 * 365 * 86_400);
+    let time = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let from_1970 = time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_else(|e| e.duration());
+    (from_1970 < SOME_MILLENNIA).then_some(time)
 }
 
 /// A device or a FIFO counts: it has no length, and must not be read as a
@@ -1278,6 +1283,24 @@ mod tests {
                 panic!("{name}");
             };
             assert_eq!(tasks, [], "{name}");
+        }
+    }
+
+    /// `rusk last` and `rusk restore` panicked on it.
+    #[test]
+    fn a_time_that_is_in_no_calendar_is_not_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        std::fs::write(&path, "[]").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        for seconds in [99_999_999_999_999, 8_300_000_000_000, i64::MAX as u64] {
+            let Some(time) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)) else {
+                continue;
+            };
+            // Some filesystems refuse it, others keep the nearest they have.
+            let kept = file.set_modified(time).is_ok() && file.metadata().unwrap().modified().unwrap() == time;
+            let told = modified(&path).map(local_time);
+            assert!(!kept || told.is_none(), "{told:?}");
         }
     }
 

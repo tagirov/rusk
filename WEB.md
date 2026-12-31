@@ -449,6 +449,11 @@ and sends them to the remote, unless the remote has changed too.
   private, on its way there too). In its owner's directory it keeps the
   owner and the group as well, as far as the login may give a file away:
   root can save a user's list without taking it from them.
+- A link that somebody plants in that directory, in place of the temp file or
+  the `.backup`, is not written through, and what it points at keeps its mode
+  and owner. Linux has a safe way to do all this in any directory. Elsewhere
+  the mode is kept only in a directory nobody but the login can write to; in
+  another one the new file is for the login alone, and rusk says so.
 - A remote symlink is followed, not replaced. A directory in place of the
   database is named instead of being filled.
 - A `.csv` remote path is written in CSV, and a path ending in `/` means

@@ -655,7 +655,9 @@ Check and write are one step:
   before the write. Its temp file on the remote has the name of a claim,
   so that a rusk running there waits for it; a save that one went ahead of
   is a `StaleDatabase` like any other. It gets the mode and the owner of the
-  database as a local one does, from what `ls -n` says about that.
+  database as a local one does, from what `ls -n` says about that. The
+  script goes by the open file (`/proc/self/fd`) for it, never by a name
+  that whoever owns the directory could make a link.
 - The `.backup` rotation and the git commit happen inside that step, after
   the staleness check, so a refused save leaves the backup alone.
 

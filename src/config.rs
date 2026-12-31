@@ -645,7 +645,15 @@ pub fn parse_bytes(bytes: &[u8]) -> LoadOutcome {
 
 /// Template written on first run. The two active lines reproduce the built-in
 /// defaults exactly (and demonstrate referencing another theme key).
-const DEFAULT_CONFIG: &str = "\
+const DEFAULT_CONFIG: &str = concat!(
+    r"#  ____  _   _ ____  _  __
+# |  _ \| | | / ___|| |/ /
+# | |_) | | | \___ \| ' /
+# |  _ <| |_| |___) | . \
+# |_| \_\\___/|____/|_|\_\
+#
+",
+    "\
 # rusk configuration file (auto-created; safe to edit or delete).
 # Docs: CONFIG.md — https://github.com/tagirov/rusk/blob/main/CONFIG.md
 #
@@ -741,7 +749,8 @@ priority_marker = accent     # the `p` of a priority task, and its id
 # web_accent_text = default  # text on accent buttons
 # web_error_text = default   # text on the error banner
 # web_backdrop = default     # the dialog backdrop, shown at 55%
-";
+"
+);
 
 /// Default config path: `<config_dir>/rusk/cfg`
 /// (`~/.config/rusk/cfg` on Linux).

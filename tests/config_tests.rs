@@ -37,7 +37,16 @@ fn test_config_auto_created_and_parses_cleanly() {
     assert!(cfg_path.exists(), "config file should be auto-created");
 
     let content = fs::read_to_string(&cfg_path).unwrap();
-    assert!(content.contains("rusk configuration file"));
+    let banner = [
+        r"#  ____  _   _ ____  _  __",
+        r"# |  _ \| | | / ___|| |/ /",
+        r"# | |_) | | | \___ \| ' /",
+        r"# |  _ <| |_| |___) | . \",
+        r"# |_| \_\\___/|____/|_|\_\",
+        "#",
+        "# rusk configuration file (auto-created; safe to edit or delete).",
+    ];
+    assert_eq!(content.lines().take(banner.len()).collect::<Vec<_>>(), banner);
     assert!(content.contains("priority_marker = accent"));
 
     // The shipped template must parse without warnings on the next run.

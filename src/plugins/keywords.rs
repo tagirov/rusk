@@ -35,7 +35,7 @@ impl Plugin for Keywords {
 /// the first line, in that case only (`todo` and `TEMPO` are no keywords).
 /// Punctuation after it does not count, `TODO: buy milk` is a TODO, unless
 /// the list has the word with it.
-pub fn find<'a>(text: &str, keywords: &'a [String]) -> Option<(Range<usize>, &'a str)> {
+fn find<'a>(text: &str, keywords: &'a [String]) -> Option<(Range<usize>, &'a str)> {
     let line = text.split('\n').next().unwrap_or("");
     let start = line.len() - line.trim_start().len();
     let word = line[start..].split(char::is_whitespace).next().unwrap_or("");

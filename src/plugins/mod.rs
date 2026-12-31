@@ -7,7 +7,7 @@
 //! the command line before clap reads it, and nothing is asked of it.
 
 #[cfg(feature = "keywords")]
-pub mod keywords;
+mod keywords;
 #[cfg(feature = "plugins")]
 pub mod program;
 

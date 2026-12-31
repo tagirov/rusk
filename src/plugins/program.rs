@@ -97,7 +97,7 @@ fn wanted(cmd: &clap::Command, args: &[OsString]) -> Wanted {
 /// first: only those rusk does not hide by a command of its own, or by a flag
 /// of `rusk list` that `is_taken` (asked in lower case, see
 /// [`is_own_command`]).
-pub fn wanted_by(args: &[OsString], cmd: &clap::Command, is_taken: impl Fn(&str) -> bool) -> Vec<Program> {
+pub(super) fn wanted_by(args: &[OsString], cmd: &clap::Command, is_taken: impl Fn(&str) -> bool) -> Vec<Program> {
     let wanted = wanted(cmd, args);
     let names: BTreeSet<(Kind, String)> = match &wanted {
         Wanted::Named(words) => words.iter().map(|word| (Kind::ListFlag, word.clone())).collect(),

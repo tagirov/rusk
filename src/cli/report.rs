@@ -77,7 +77,7 @@ pub(crate) fn line(what: What, ids: &[TaskId], note: Option<&str>) -> String {
     format!("{} {}{note}", color.paint(&format!("{label}:")), id_list(ids))
 }
 
-/// The [`line`] on any number of tasks: it names so many and says how many
+/// The [`line()`] on any number of tasks: it names so many and says how many
 /// there are.
 pub(crate) fn short_line(what: What, ids: &[TaskId]) -> String {
     const NAMED: usize = 20;
@@ -96,7 +96,7 @@ pub(crate) fn bare(what: What) -> String {
     color.paint(label).to_string()
 }
 
-/// Prints the [`line`] on `ids`; on none, nothing.
+/// Prints the [`line()`] on `ids`; on none, nothing.
 pub(crate) fn print(what: What, ids: &[TaskId]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -104,7 +104,7 @@ pub(crate) fn print(what: What, ids: &[TaskId]) -> Result<()> {
     outln!("{}", line(what, ids, None))
 }
 
-/// Prints the [`line`] on one task and its text below, as the list shows it:
+/// Prints the [`line()`] on one task and its text below, as the list shows it:
 /// with its dependencies after it.
 pub(crate) fn print_task(what: What, task: &Task, note: Option<&str>) -> Result<()> {
     out!("{}\n{}", line(what, &[task.id], note), text_below(task, true))
@@ -118,7 +118,7 @@ pub(crate) fn text_below(task: &Task, with_dependencies: bool) -> String {
     HandlerCLI::text_block(&task.text, after.as_deref(), task.done, width)
 }
 
-/// Prints the [`line`] on tasks that have one text now, and that text below;
+/// Prints the [`line()`] on tasks that have one text now, and that text below;
 /// as a done one when all of them are done.
 pub(crate) fn print_text(what: What, tasks: &[&Task]) -> Result<()> {
     let Some(task) = tasks.first() else {

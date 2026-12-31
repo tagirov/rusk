@@ -45,6 +45,7 @@ def get-commands [] {
     {value: "mark", aliases: ["m"], description: "Mark tasks as done/undone"}
     {value: "rm", aliases: [], description: "Delete tasks by id, the completed ones (rm done) or every task (rm all)"}
     {value: "list", aliases: ["l"], description: "List all tasks"}
+    {value: "last", aliases: [], description: "Show the last change of the database"}
     {value: "search", aliases: ["s"], description: "Search tasks by text"}
     {value: "restore", aliases: ["r"], description: "Restore from backup"}
     {value: "gen", aliases: ["g"], description: "Generate a read-only HTML page"}
@@ -68,6 +69,13 @@ def get-version-flags [] {
   [
     {value: "--version", description: "Show version"}
     {value: "-V", description: "Show version"}
+  ]
+}
+
+# --json in place of the command, and for list
+def get-json-flags [] {
+  [
+    {value: "--json", description: "Print the tasks as JSON lines"}
   ]
 }
 
@@ -108,13 +116,21 @@ def get-older-flags [] {
   ]
 }
 
-# list subcommand: compact view
-def get-list-flags [] {
+# list subcommand: its own flags, and the ones rusk names, of keywords and of
+# programs (an older rusk answers with an error, and names none)
+def get-list-flags [spans: list<string>] {
   [
     {value: "--compact", description: "Compact view: one row per task, … when it goes on"}
     {value: "-c", description: "Compact view: one row per task, … when it goes on"}
     {value: "--no-compact", description: "Full view for this run, even with compact = true"}
   ]
+  | append (get-json-flags)
+  | append (ask-rusk-list "--for-completion-flags" $spans | lines | each {|flag|
+    {
+      value: $flag
+      description: (if $flag in ["--only" "-o"] { "Only the tasks these flags pick" } else { "Put the tasks it picks first" })
+    }
+  })
 }
 
 # search subcommand: IDs-only output
@@ -180,20 +196,8 @@ def get-completions-subcommands [] {
 # Utility Functions
 # ============================================================================
 
-# Find rusk binary path
-def get-rusk-cmd [] {
-  try {
-    (^which rusk | str trim)
-  } catch {
-    try {
-      (^where rusk | str trim | lines | first)
-    } catch {
-      "rusk"
-    }
-  }
-}
-
-# Extract RUSK_DB from spans if present, or from environment
+# Extract RUSK_DB from spans if present, or from environment. (nu 0.112 gives a
+# completer the words from `rusk` on, without the variables in front of it.)
 def get-rusk-db-from-env [spans: list<string>] {
   # First check spans for RUSK_DB=
   for $span in $spans {
@@ -210,30 +214,33 @@ def get-rusk-db-from-env [spans: list<string>] {
   null
 }
 
+# What `rusk list <flag>` prints, with the RUSK_DB of the line; "" when there is
+# no rusk, or it fails: an older one does not know the flag
+def ask-rusk-list [flag: string, spans: list<string>] {
+  try {
+    let rusk_db = (get-rusk-db-from-env $spans)
+    let output = if ($rusk_db != null) {
+      with-env {RUSK_DB: $rusk_db} { ^rusk list $flag | complete }
+    } else {
+      ^rusk list $flag | complete
+    }
+    if $output.exit_code == 0 { $output.stdout } else { "" }
+  } catch {
+    ""
+  }
+}
+
 # The text of a task from `rusk list --for-completion-lines`. Each task is one line,
 # `<id><TAB><text>`, with backslash, line feed, carriage return and tab
 # escaped in the text as \\, \n, \r and \t
 def get-task-text [task_id: int, spans: list<string>] {
   try {
-    let rusk_cmd = (get-rusk-cmd)
-    let task_id_str = ($task_id | into string)
-    let rusk_db = (get-rusk-db-from-env $spans)
-    
-    let output = if ($rusk_db != null) {
-      with-env {RUSK_DB: $rusk_db} { ^$rusk_cmd list --for-completion-lines | complete }
-    } else {
-      ^$rusk_cmd list --for-completion-lines | complete
-    }
-    
-    if ($output.exit_code == 0) {
-      let prefix = $task_id_str + (char tab)
-      let line = ($output.stdout | split row (char newline) | where {|l| $l | str starts-with $prefix } | get 0?)
-      if ($line == null) { return null }
-      let text = (decode-listed-text ($line | split row -n 2 (char tab) | get 1))
-      if $text != "" { $text } else { null }
-    } else {
-      null
-    }
+    let prefix = ($task_id | into string) + (char tab)
+    let listing = (ask-rusk-list "--for-completion-lines" $spans)
+    let line = ($listing | split row (char newline) | where {|l| $l | str starts-with $prefix } | get 0?)
+    if ($line == null) { return null }
+    let text = (decode-listed-text ($line | split row -n 2 (char tab) | get 1))
+    if $text != "" { $text } else { null }
   } catch {
     null
   }
@@ -477,7 +484,7 @@ def complete-show [before: list<string>, cur: string] {
     let flags = if ("--json" in $before) {
       (get-common-flags)
     } else {
-      [{value: "--json", description: "Print the tasks as JSON lines"}] | append (get-common-flags)
+      (get-json-flags) | append (get-common-flags)
     }
     return (complete-flags $flags $cur)
   }
@@ -606,12 +613,45 @@ def complete-rm [spans: list<string>, cur: string, prev: string] {
   []
 }
 
-# Complete list/restore commands (list adds -c/--compact)
-def complete-list-restore [cur: string, subcommand: string] {
-  if ($cur == "") or ($cur | str starts-with "-") {
-    if $subcommand == "list" or $subcommand == "l" {
-      return (complete-flags ((get-list-flags) | append (get-common-flags)) $cur)
+# What a finished word of `rusk list` takes away from the flags still to be
+# given, in the long spelling: itself, and --json and the views each other
+def list-flags-gone-with [word: string] {
+  if $word == "--json" {
+    ["--json" "--compact" "--no-compact"]
+  } else if $word in ["--compact" "--no-compact"] {
+    [$word "--json"]
+  } else if ($word | str starts-with "--") {
+    [$word]
+  } else if ($word | str starts-with "-") {
+    # Short flags may share one dash: -co
+    (if ($word | str contains "c") { ["--compact" "--json"] } else { [] })
+    | append (if ($word | str contains "o") { ["--only"] } else { [] })
+    | append (if ($word | str contains "h") { ["--help"] } else { [] })
+  } else {
+    []
+  }
+}
+
+# Complete list
+def complete-list [spans: list<string>, before: list<string>, cur: string] {
+  if ($cur != "") and not ($cur | str starts-with "-") {
+    return []
+  }
+  let gone = ($before | each {|word| list-flags-gone-with $word } | flatten)
+  (get-list-flags $spans) | append (get-common-flags) | where {|flag|
+    let long = match $flag.value {
+      "-c" => "--compact"
+      "-o" => "--only"
+      "-h" => "--help"
+      _ => $flag.value
     }
+    ($flag.value | str starts-with $cur) and ($long not-in $gone)
+  }
+}
+
+# Complete last and restore, which take the help flags only
+def complete-last-restore [cur: string] {
+  if ($cur == "") or ($cur | str starts-with "-") {
     return (complete-flags (get-common-flags) $cur)
   }
   []
@@ -877,7 +917,7 @@ def parse-spans [spans: list<string>] {
 def complete-root [ctx: record] {
   # Complete flags when typing "rusk -"
   if ($ctx.word_count <= 1) and ($ctx.cur | str starts-with "-") {
-    let all_flags = ((get-common-flags) | append (get-version-flags))
+    let all_flags = ((get-common-flags) | append (get-version-flags) | append (get-json-flags))
     return (complete-flags $all_flags $ctx.cur)
   }
 
@@ -896,7 +936,7 @@ def complete-root [ctx: record] {
       [{value: $cmd.value, description: $cmd.description}]
       | append ($cmd.aliases | each {|alias| {value: $alias, description: $"Alias for ($cmd.value)"}})
     } | flatten)
-    let all_options = ($all_options | append (get-common-flags) | append (get-version-flags))
+    let all_options = ($all_options | append (get-common-flags) | append (get-version-flags) | append (get-json-flags))
     
     # If cur is empty or equals "rusk", return all options without filtering
     if ($ctx.cur == "") or ($ctx.cur == "rusk") {
@@ -950,8 +990,12 @@ export def rusk-completions-main [spans: list<string>] {
       complete-rm $spans $cur_n $ctx.prev
     }
 
-    "list" | "l" | "restore" | "r" => {
-      complete-list-restore $cur_n $ctx.command
+    "list" | "l" => {
+      complete-list $spans $before $cur_n
+    }
+
+    "last" | "restore" | "r" => {
+      complete-last-restore $cur_n
     }
 
     "search" | "s" => {

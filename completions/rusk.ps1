@@ -25,9 +25,9 @@
 #   Set-PSReadLineKeyHandler -Key Tab -Function Complete
 #   Set-PSReadLineKeyHandler -Chord 'Ctrl+Spacebar' -Function MenuComplete
 
-# Find rusk binary
+# Find rusk binary: the program, also when a function or an alias has its name
 function _rusk_get_cmd {
-    $cmd = Get-Command rusk -ErrorAction SilentlyContinue
+    $cmd = Get-Command rusk -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
     if ($cmd) {
         return $cmd.Source
     }
@@ -146,19 +146,70 @@ function _rusk_emit_flag_completions {
             '--newer' { 'Only the tasks completed this long ago or later, or on this date or later; with --older, a range' }
             '--yes' { 'Delete without asking' }
             '-y' { 'Delete without asking' }
+            '--compact' { 'Compact view: one row per task' }
+            '-c' { 'Compact view: one row per task' }
             '--no-compact' { 'Full view for this run' }
+            '--only' { 'Only the tasks these flags pick' }
             '--output' { 'Output file path' }
-            '-o' { 'Output file path' }
+            '-o' { if ($command -in 'list', 'l') { 'Only the tasks these flags pick' } else { 'Output file path' } }
             '--host' { 'Bind address' }
             '--port' { 'Port' }
             '--force' { 'Overwrite changes on the other side' }
             '--json' { if ($command -in 'add', 'a') { 'Add the tasks read from standard input as JSON lines' } else { 'Print the tasks as JSON lines' } }
             '--help' { 'Show help' }
             '-h' { 'Show help' }
-            default { $t }
+            # A flag of a keyword or of a program
+            default { if ($command -in 'list', 'l') { 'Put the tasks it picks first' } else { $t } }
         }
         [System.Management.Automation.CompletionResult]::new($t, $t, [System.Management.Automation.CompletionResultType]::ParameterName, $desc)
     }
+}
+
+# What `rusk list <flag>` prints, line by line; nothing when there is no rusk,
+# or it fails: an older one does not know the flag. rusk writes UTF-8, and
+# PowerShell reads what the console is set to, on Windows a code page of its
+# own. Afterwards the encoding and $LASTEXITCODE are what they were.
+function _rusk_ask_list {
+    param([string]$flag)
+    $exitCode = Get-Variable -Name LASTEXITCODE -Scope Global -ValueOnly -ErrorAction Ignore
+    # Windows PowerShell takes a line on stderr for an error, and with 'Stop'
+    # in the profile it would end the call.
+    $ErrorActionPreference = 'Continue'
+    $encoding = $null
+    try {
+        # Without a console there is no encoding to set.
+        try {
+            $encoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        } catch { $encoding = $null }
+        & (_rusk_get_cmd) list $flag 2>$null
+    } catch {
+        # No rusk in PATH
+    } finally {
+        if ($encoding) { [Console]::OutputEncoding = $encoding }
+        $global:LASTEXITCODE = $exitCode
+    }
+}
+
+# The flags of list that can still be given: its own, and the ones rusk names,
+# of keywords and of programs. Not the ones in front of the cursor, $given, in
+# either spelling; --json and the views rule each other out.
+function _rusk_list_flags {
+    param([string[]]$given)
+    $gone = foreach ($word in $given) {
+        switch -Regex -CaseSensitive ($word) {
+            '^--json$' { '--json', '--compact', '--no-compact'; break }
+            '^--(no-)?compact$' { $word, '--json'; break }
+            '^--' { $word; break }
+            # Short flags may share one dash: -co
+            '^-.*c' { '--compact', '--json' }
+            '^-.*o' { '--only' }
+            '^-.*h' { '--help' }
+        }
+    }
+    $long = @{ '-c' = '--compact'; '-o' = '--only'; '-h' = '--help' }
+    $flags = @('--compact', '-c', '--no-compact', '--json') + @(_rusk_ask_list '--for-completion-flags') + @('--help', '-h')
+    $flags | Where-Object { $gone -cnotcontains $(if ($long.ContainsKey($_)) { $long[$_] } else { $_ }) }
 }
 
 # The text of a task from `rusk list --for-completion-lines`. Each task is one line,
@@ -166,20 +217,15 @@ function _rusk_emit_flag_completions {
 # backslash sequence occurs, so [regex]::Unescape gives the text back.
 function _rusk_get_task_text {
     param([string]$taskId)
-    $rusk_cmd = _rusk_get_cmd
-    try {
-        foreach ($line in @(& $rusk_cmd list --for-completion-lines 2>$null)) {
-            $lineStr = [string]$line
-            if ($lineStr.StartsWith("$taskId`t", [System.StringComparison]::Ordinal)) {
-                $text = [regex]::Unescape($lineStr.Substring($taskId.Length + 1))
-                if ($text) {
-                    return $text
-                }
-                return $null
+    foreach ($line in @(_rusk_ask_list '--for-completion-lines')) {
+        $lineStr = [string]$line
+        if ($lineStr.StartsWith("$taskId`t", [System.StringComparison]::Ordinal)) {
+            $text = [regex]::Unescape($lineStr.Substring($taskId.Length + 1))
+            if ($text) {
+                return $text
             }
+            return $null
         }
-    } catch {
-        return $null
     }
     return $null
 }
@@ -334,7 +380,7 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
 
     # Complete commands (when only "rusk" is typed)
     if ($tokens.Count -eq 1) {
-        $commands = @('add', 'a', 'edit', 'e', 'mark', 'm', 'rm', 'list', 'l', 'search', 's', 'restore', 'r', 'gen', 'g', 'serve', 'sync', 'completions', 'c', 'help')
+        $commands = @('add', 'a', 'edit', 'e', 'mark', 'm', 'rm', 'list', 'l', 'last', 'search', 's', 'restore', 'r', 'gen', 'g', 'serve', 'sync', 'completions', 'c', 'help')
         if ([string]::IsNullOrEmpty($wordToComplete)) {
             $filtered = $commands
         } else {
@@ -351,12 +397,12 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
     # The first word after rusk is a command (or a flag of rusk itself), a
     # command typed in full too: Tab ends the word, the next Tab offers what
     # follows it (`rusk e ` + Tab: the flags of edit).
-    $allSubcommands = @('add', 'a', 'edit', 'e', 'mark', 'm', 'rm', 'list', 'l', 'search', 's', 'restore', 'r', 'gen', 'g', 'serve', 'sync', 'completions', 'c', 'help')
+    $allSubcommands = @('add', 'a', 'edit', 'e', 'mark', 'm', 'rm', 'list', 'l', 'last', 'search', 's', 'restore', 'r', 'gen', 'g', 'serve', 'sync', 'completions', 'c', 'help')
     $afterSpace = _rusk_cursor_after_whitespace $commandAst $cursorPosition
     if ($tokens.Count -eq 2 -and -not $afterSpace) {
         $first = _rusk_token_text $tokens[1]
         if ($first.StartsWith('-')) {
-            return @('-h', '--help', '-V', '--version') | Where-Object { $_ -like "$first*" } | ForEach-Object {
+            return @('-h', '--help', '-V', '--version', '--json') | Where-Object { $_ -like "$first*" } | ForEach-Object {
                 [System.Management.Automation.CompletionResult]::new($_, $_, [System.Management.Automation.CompletionResultType]::ParameterName, $_)
             }
         }
@@ -511,7 +557,8 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
 
         { $_ -in 'list', 'l' } {
             if ($cur -like '-*' -or [string]::IsNullOrEmpty($cur)) {
-                return _rusk_emit_flag_completions @('--compact', '-c', '--no-compact', '--help', '-h') $wordToComplete $tokens $command $cur
+                $given = @(for ($i = 2; $i -lt $last; $i++) { _rusk_token_text $tokens[$i] })
+                return _rusk_emit_flag_completions @(_rusk_list_flags $given) $wordToComplete $tokens $command $cur
             }
             return @()
         }
@@ -523,7 +570,7 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
             return @()
         }
 
-        { $_ -in 'restore', 'r' } {
+        { $_ -in 'last', 'restore', 'r' } {
             if ($cur -like '-*' -or [string]::IsNullOrEmpty($cur)) {
                 return _rusk_emit_flag_completions @('--help', '-h') $wordToComplete $tokens $command $cur
             }
@@ -606,7 +653,7 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
         { $_ -in 'help' } {
             # `rusk help <command> [<subcommand>]`, nothing more.
             $topics = switch ($last) {
-                2 { @('add', 'edit', 'mark', 'rm', 'list', 'search', 'restore', 'gen', 'serve', 'sync', 'completions') }
+                2 { @('add', 'edit', 'mark', 'rm', 'list', 'last', 'search', 'restore', 'gen', 'serve', 'sync', 'completions') }
                 3 {
                     switch (_rusk_token_text $tokens[2]) {
                         'sync' { @('push', 'pull') }

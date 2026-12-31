@@ -15,9 +15,9 @@
 #      fpath=(~/.zsh/completions $fpath)
 #      autoload -U compinit && compinit
 
-# Find rusk binary
+# Find rusk binary: the program, also when an alias has its name
 _rusk_cmd() {
-    command -v rusk 2>/dev/null || echo "rusk"
+    whence -p rusk || echo "rusk"
 }
 
 # True if the text would not come back as it is when put on the command line
@@ -55,30 +55,33 @@ _rusk_quote_text() {
     print -r -- "'$escaped'"
 }
 
+# What `rusk list $1` prints, with the RUSK_DB and the RUSK_CONFIG set in front
+# of the command. Its messages are not for the command line: a mistake in the
+# config, or a $1 that an older rusk does not know.
+_rusk_ask_list() {
+    local rusk_cmd=$(_rusk_cmd) word config
+    local -a assigned
+    for word in ${(z)LBUFFER}; do
+        case "$word" in
+            RUSK_DB=?*) assigned+=("$word") ;;
+            RUSK_CONFIG=*)
+                config="${word#*=}"
+                [[ "$config" == "~/"* ]] && config="$HOME/${config:2}"
+                # rusk writes a config that is missing: that is not for a Tab to do
+                [[ -z "$config" || -e "$config" ]] && assigned+=("RUSK_CONFIG=$config")
+                ;;
+        esac
+    done
+    env "${assigned[@]}" "$rusk_cmd" list "$1" 2>/dev/null
+}
+
 # Sets REPLY to the text of task $1 from `rusk list --for-completion-lines`; fails
 # when there is none. Each task is one line, `<id><TAB><text>`, with `\\`,
 # `\n`, `\r` and `\t` escaped in the text: `printf %b` gives it back. REPLY
 # rather than output: a command substitution would drop trailing newlines.
 _rusk_get_task_text_raw() {
     local task_id="$1"
-    local rusk_cmd=$(_rusk_cmd)
-    local rusk_db=""
-    local -a buffer_words
-    buffer_words=(${(z)LBUFFER})
-    for word in "${buffer_words[@]}"; do
-        if [[ "$word" =~ ^RUSK_DB=(.+)$ ]]; then
-            rusk_db="${match[1]}"
-            break
-        fi
-    done
-    
-    local output
-    if [ -n "$rusk_db" ]; then
-        output=$(env RUSK_DB="$rusk_db" "$rusk_cmd" list --for-completion-lines 2>/dev/null)
-    else
-        output=$("$rusk_cmd" list --for-completion-lines 2>/dev/null)
-    fi
-    
+    local output=$(_rusk_ask_list --for-completion-lines)
     local line
     REPLY=""
     for line in "${(@f)output}"; do
@@ -248,6 +251,34 @@ _rusk_zsh_compadd_edit_flags() {
     fi
 }
 
+# Offers the flags of list that can still be given: its own, and the ones rusk
+# names, of keywords and of programs. Not the ones in front of the cursor, in
+# either spelling; --json and the views rule each other out.
+_rusk_zsh_compadd_list_flags() {
+    local j word flag
+    local -a gone offered
+    local -A long
+    long=(-c --compact -o --only -h --help)
+    for ((j=rusk_idx+2; j<CURRENT; j++)); do
+        word="${words[j]}"
+        case "$word" in
+            --json) gone+=(--json --compact --no-compact) ;;
+            --compact|--no-compact) gone+=("$word" --json) ;;
+            --*) gone+=("$word") ;;
+            -*)
+                # Short flags may share one dash: -co
+                [[ "$word" == *c* ]] && gone+=(--compact --json)
+                [[ "$word" == *o* ]] && gone+=(--only)
+                [[ "$word" == *h* ]] && gone+=(--help)
+                ;;
+        esac
+    done
+    for flag in -c --compact --no-compact --json ${(f)"$(_rusk_ask_list --for-completion-flags)"} -h --help; do
+        (( ${gone[(Ie)${long[$flag]:-$flag}]} )) || offered+=("$flag")
+    done
+    (( ${#offered} )) && compadd -- "${offered[@]}"
+}
+
 # Whether a `--` comes before the word under the cursor: every word after
 # it is text, with nothing to offer.
 _rusk_after_double_dash() {
@@ -283,8 +314,8 @@ _rusk_main() {
     # what follows it.
     if [ $rusk_idx -ge 0 ] && [ -n "$CURRENT" ] && [ "$CURRENT" -eq $((rusk_idx + 1)) ] 2>/dev/null; then
         case "${words[CURRENT]}" in
-            -*) compadd -- -h --help -V --version ;;
-            *) compadd add edit mark rm list search restore gen serve sync completions help a e m l s r g c ;;
+            -*) compadd -- -h --help -V --version --json ;;
+            *) compadd add edit mark rm list last search restore gen serve sync completions help a e m l s r g c ;;
         esac
         return
     fi
@@ -393,7 +424,7 @@ _rusk_main() {
 
         list|l)
             if [[ -z "$cur" ]] || [[ "$cur" == -* ]]; then
-                compadd -- -c --compact --no-compact -h --help
+                _rusk_zsh_compadd_list_flags
             fi
             ;;
         search|s)
@@ -401,7 +432,7 @@ _rusk_main() {
                 compadd -- --id -h --help
             fi
             ;;
-        restore|r)
+        last|restore|r)
             if [[ -z "$cur" ]] || [[ "$cur" == -* ]]; then
                 compadd -- -h --help
             fi
@@ -519,7 +550,7 @@ _rusk_main() {
         help)
             # `rusk help <command> [<subcommand>]`, nothing more.
             case $((CURRENT - rusk_idx)) in
-                2) compadd add edit mark rm list search restore gen serve sync completions ;;
+                2) compadd add edit mark rm list last search restore gen serve sync completions ;;
                 3)
                     case "${words[rusk_idx + 2]}" in
                         sync) compadd push pull ;;

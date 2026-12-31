@@ -611,8 +611,10 @@ rusk completions show zsh         # print the script for a manual install
 ```
 
 Tab completes the commands and their aliases, the flags (`--date`,
-`--after`, `--older`, …) and, after `rusk edit <id>`, the task's own text,
-quoted so that running the line stores exactly that text.
+`--after`, `--older`, …), after `rusk list` those of your keywords and plugins
+too (`--todo`), and, after `rusk edit <id>`, the task's own text, quoted so that
+running the line stores exactly that text. After an upgrade of rusk run
+`rusk completions install` again: what it installs is a copy.
 
 In Termux `rusk completions install` works as on Linux, with the files below
 `$HOME`. For bash, put the `source` line it prints into `~/.bashrc`; for zsh,

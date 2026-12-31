@@ -240,39 +240,52 @@ if (-not $test_del3) { $allTestsPassed = $false }
 # ============================================================================
 Write-Host "`n=== LIST Command Tests ===" -ForegroundColor Yellow
 
-# Test: rusk list <tab> (should return empty, no arguments)
+# Stands in for the call of rusk: the flags a keyword gives `rusk list`
+function _rusk_ask_list { '--todo', '--only', '-o' }
+
+# Test: rusk list <tab> (its own flags and the ones rusk names)
 $test_list1 = Test-CompletionScenario `
-    -Description "rusk list <tab> (no arguments)" `
+    -Description "rusk list <tab> (flags)" `
     -Tokens @("rusk", "list", "") `
     -WordToComplete "" `
-    -ExpectedBehavior "Should return empty (list takes no arguments)" `
+    -ExpectedBehavior "Should return the flags of list and of the keywords" `
     -Validation {
         param($Tokens, $WordToComplete, $Prev, $Cur)
-        if ($Prev -eq "list" -or $Prev -eq "l") {
-            Assert-True $true "List command takes no arguments"
-            return $true
-        }
-        return $false
+        $flags = (_rusk_list_flags @()) -join ' '
+        return $flags -ceq '--compact -c --no-compact --json --todo --only -o --help -h'
     }
 
 if (-not $test_list1) { $allTestsPassed = $false }
 
-# Test: rusk l <tab> (alias test)
+# Test: rusk list -co <tab> (what is on the line is not offered again)
 $test_list2 = Test-CompletionScenario `
-    -Description "rusk l <tab> (alias completion)" `
-    -Tokens @("rusk", "l", "") `
+    -Description "rusk list -co <tab> (flags on the line)" `
+    -Tokens @("rusk", "list", "-co", "") `
     -WordToComplete "" `
-    -ExpectedBehavior "Should return empty (using alias)" `
+    -ExpectedBehavior "Should leave out both flags, and --json, which is not for a view" `
     -Validation {
         param($Tokens, $WordToComplete, $Prev, $Cur)
-        if ($Prev -eq "l") {
-            Assert-True $true "Should work with alias 'l'"
-            return $true
-        }
-        return $false
+        $flags = (_rusk_list_flags @('-co')) -join ' '
+        return $flags -ceq '--no-compact --todo --help -h'
     }
 
 if (-not $test_list2) { $allTestsPassed = $false }
+
+# Test: rusk list -o<tab>, rusk gen -o<tab> (one flag, two meanings)
+$test_list3 = Test-CompletionScenario `
+    -Description "rusk list -o<tab> and rusk gen -o<tab> (descriptions)" `
+    -Tokens @("rusk", "list", "-o") `
+    -WordToComplete "-o" `
+    -ExpectedBehavior "Should describe -o as the flag of that command" `
+    -Validation {
+        param($Tokens, $WordToComplete, $Prev, $Cur)
+        $about = foreach ($line in 'rusk list -o', 'rusk gen -o', 'rusk list --todo') {
+            (TabExpansion2 -inputScript $line -cursorColumn $line.Length).CompletionMatches.ToolTip
+        }
+        return ($about -join '|') -ceq 'Only the tasks these flags pick|Output file path|Put the tasks it picks first'
+    }
+
+if (-not $test_list3) { $allTestsPassed = $false }
 
 # ============================================================================
 # RESTORE COMMAND TESTS

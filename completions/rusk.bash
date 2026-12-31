@@ -16,9 +16,9 @@
 #      rusk completions show bash | sudo tee /etc/bash_completion.d/rusk > /dev/null
 #      System-wide completions are loaded automatically on bash startup
 
-# Find rusk binary
+# Find rusk binary: the program, also when an alias has its name
 _rusk_cmd() {
-    command -v rusk 2>/dev/null || echo "rusk"
+    type -P rusk || echo "rusk"
 }
 
 # True if the text would not come back as it is when put on the command line
@@ -55,24 +55,25 @@ _rusk_quote_text() {
     echo "'${text//$quote/$escaped_quote}'"
 }
 
+# What `rusk list $1` prints, with the RUSK_DB set in front of the command (bash
+# itself, at a Tab, leaves the variables out of COMP_LINE). Its messages are not
+# for the command line: a mistake in the config, or a $1 that an older rusk
+# does not know.
+_rusk_ask_list() {
+    local rusk_cmd=$(_rusk_cmd)
+    if [[ "$COMP_LINE" =~ RUSK_DB=([^\ ]+) ]]; then
+        ( export RUSK_DB="${BASH_REMATCH[1]}"; "$rusk_cmd" list "$1" 2>/dev/null )
+    else
+        "$rusk_cmd" list "$1" 2>/dev/null
+    fi
+}
+
 # The text of task $1 from `rusk list --for-completion-lines`, quoted for the command
 # line. Each task is one line, `<id><TAB><text>`, with `\\`, `\n`, `\r` and
 # `\t` escaped in the text: `printf %b` gives it back.
 _rusk_get_task_text() {
     local task_id="$1"
-    local rusk_cmd=$(_rusk_cmd)
-    local rusk_db=""
-    if [[ "$COMP_LINE" =~ RUSK_DB=([^\ ]+) ]]; then
-        rusk_db="${BASH_REMATCH[1]}"
-    fi
-    
-    local output
-    if [ -n "$rusk_db" ]; then
-        output=$( ( export RUSK_DB="$rusk_db"; "$rusk_cmd" list --for-completion-lines 2>/dev/null ) )
-    else
-        output=$("$rusk_cmd" list --for-completion-lines 2>/dev/null)
-    fi
-    
+    local output=$(_rusk_ask_list --for-completion-lines)
     local text="" line
     while IFS= read -r line; do
         if [[ "$line" == "$task_id"$'\t'* ]]; then
@@ -274,10 +275,38 @@ _rusk_complete_mark_flags() {
     return 0
 }
 
-# Flags for list (compact + help)
+# The flags of list that can still be given: its own, and the ones rusk names,
+# of keywords and of programs. Not the ones in front of the cursor, in either
+# spelling; --json and the views rule each other out. No compgen -W: it would
+# expand what rusk prints.
 _rusk_complete_list_flags() {
-    local gcur="$cur"
-    COMPREPLY=($(compgen -W "-c --compact --no-compact -h --help" -- "$gcur"))
+    local gone=" " j word flag long
+    for ((j=rusk_idx+2; j<COMP_CWORD; j++)); do
+        word="${COMP_WORDS[j]}"
+        case "$word" in
+            --json) gone="$gone--json --compact --no-compact " ;;
+            --compact | --no-compact) gone="$gone$word --json " ;;
+            --*) gone="$gone$word " ;;
+            -*)
+                # Short flags may share one dash: -co
+                [[ "$word" == *c* ]] && gone="$gone--compact --json "
+                [[ "$word" == *o* ]] && gone="$gone--only "
+                [[ "$word" == *h* ]] && gone="$gone--help "
+                ;;
+        esac
+    done
+    COMPREPLY=()
+    while IFS= read -r flag; do
+        case "$flag" in
+            -c) long="--compact" ;;
+            -o) long="--only" ;;
+            -h) long="--help" ;;
+            *) long="$flag" ;;
+        esac
+        if [[ -n "$flag" && "$flag" == "$cur"* && "$gone" != *" $long "* ]]; then
+            COMPREPLY+=("$flag")
+        fi
+    done <<< "$(printf '%s\n' -c --compact --no-compact --json -h --help; _rusk_ask_list --for-completion-flags)"
     return 0
 }
 
@@ -288,7 +317,7 @@ _rusk_complete_search_flags() {
     return 0
 }
 
-# Help-only flags for restore
+# Help-only flags for last and restore
 _rusk_complete_help_flags() {
     local gcur="$cur"
     COMPREPLY=($(compgen -W "-h --help" -- "$gcur"))
@@ -397,10 +426,10 @@ _rusk_completion() {
     if [ $rusk_idx -ge 0 ] && [ $COMP_CWORD -eq $((rusk_idx + 1)) ]; then
         case "$cur" in
             -*)
-                COMPREPLY=($(compgen -W "-h --help -V --version" -- "$cur"))
+                COMPREPLY=($(compgen -W "-h --help -V --version --json" -- "$cur"))
                 ;;
             *)
-                COMPREPLY=($(compgen -W "add edit mark rm list search restore gen serve sync completions help a e m l s r g c" -- "$cur"))
+                COMPREPLY=($(compgen -W "add edit mark rm list last search restore gen serve sync completions help a e m l s r g c" -- "$cur"))
                 ;;
         esac
         return 0
@@ -476,7 +505,7 @@ _rusk_completion() {
                 _rusk_complete_search_flags
             fi
             ;;
-        restore|r)
+        last|restore|r)
             if [[ -z "$cur" ]] || [[ "$cur" == -* ]]; then
                 _rusk_complete_help_flags
             fi
@@ -553,7 +582,7 @@ _rusk_completion() {
             # `rusk help <command> [<subcommand>]`, nothing more.
             case $((COMP_CWORD - rusk_idx)) in
                 2)
-                    COMPREPLY=($(compgen -W "add edit mark rm list search restore gen serve sync completions" -- "$cur"))
+                    COMPREPLY=($(compgen -W "add edit mark rm list last search restore gen serve sync completions" -- "$cur"))
                     ;;
                 3)
                     case "${COMP_WORDS[rusk_idx + 2]}" in

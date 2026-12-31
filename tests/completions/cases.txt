@@ -9,13 +9,18 @@
 # shells replaces the general one of that line for them; a candidate that
 # holds spaces is written in double quotes. Rusk never offers task ids; a
 # word that is an id followed by a space gets the flags. The database the
-# scripts read holds one task: `1 buy milk`.
-rusk |a add c completions e edit g gen help l list m mark r restore rm s search serve sync
+# scripts read holds one task: `1 buy milk`. The config has two keywords,
+# TODO and СРОЧНО, and there is one program of a plugin, `rusk-list-x`.
+rusk |a add c completions e edit g gen help l last list m mark r restore rm s search serve sync
 # fish and nu list the flags of rusk itself along with the commands.
-rusk |-h --help -V --version a add c completions e edit g gen help l list m mark r restore rm s search serve sync|fish,nu
-rusk -|-h --help -V --version
-rusk --|--help --version
+rusk |-h --help -V --version --json a add c completions e edit g gen help l last list m mark r restore rm s search serve sync|fish,nu
+# `rusk --json` alone prints all tasks as JSON lines.
+rusk -|-h --help -V --version --json
+rusk --|--help --version --json
+rusk --j|--json
 rusk a|a add
+rusk l|l last list
+rusk la|last
 rusk s|s search serve sync
 rusk r|r restore rm
 rusk he|help
@@ -30,8 +35,9 @@ rusk 1 --j|--json
 rusk 1 --json |-h --help
 rusk 1 --json 2 -|-h --help
 rusk --json |-h --help
-rusk help |add completions edit gen list mark restore rm search serve sync
+rusk help |add completions edit gen last list mark restore rm search serve sync
 rusk help s|search serve sync
+rusk help l|last list
 # `add --json` reads the tasks from standard input and goes alone: offered
 # while nothing follows `add`; with it on the line, help only.
 rusk add |-h --help --json
@@ -76,9 +82,42 @@ rusk rm all |-h --help --older --newer -y --yes
 rusk rm all --older |
 rusk rm all --newer 1y --older |
 rusk rm all --older 1y |-h --help --older --newer -y --yes
-rusk list |-h --help -c --compact --no-compact
-rusk l |-h --help -c --compact --no-compact
-rusk list -|-h --help -c --compact --no-compact
+# `list` has flags of its own and the ones that rusk names: of the keywords
+# (`--todo`), of programs (`--x`), and `--only`, which goes with those.
+rusk list |-h --help -c --compact --no-compact --json --todo --срочно --x -o --only
+rusk l |-h --help -c --compact --no-compact --json --todo --срочно --x -o --only
+rusk list -|-h --help -c --compact --no-compact --json --todo --срочно --x -o --only
+rusk list --|--help --compact --no-compact --json --todo --срочно --x --only
+rusk list --o|--only
+rusk list --сро|--срочно
+rusk list --срочно|--срочно
+rusk list --nothing|
+rusk list x|
+# A flag on the line is not offered again, nor its other spelling.
+rusk list --todo |-h --help -c --compact --no-compact --json --срочно --x -o --only
+rusk list --срочно --x |-h --help -c --compact --no-compact --json --todo -o --only
+rusk l --todo -o -|-h --help -c --compact --no-compact --json --срочно --x
+rusk list --only --t|--todo
+rusk list --todo --t|
+rusk list -h |-c --compact --no-compact --json --todo --срочно --x -o --only
+rusk list --help |-c --compact --no-compact --json --todo --срочно --x -o --only
+# --json is not for a view, and a view is not for --json. Of the two views
+# the last one counts.
+rusk list -c |-h --help --no-compact --todo --срочно --x -o --only
+rusk list --compact |-h --help --no-compact --todo --срочно --x -o --only
+rusk list --no-compact |-h --help -c --compact --todo --срочно --x -o --only
+rusk list -c --no-compact |-h --help --todo --срочно --x -o --only
+rusk list -c --j|
+rusk list --json |-h --help --todo --срочно --x -o --only
+rusk list --json -c|
+rusk list --todo --json --only |-h --help --срочно --x
+# Short flags may share one dash.
+rusk list -co |-h --help --no-compact --todo --срочно --x
+# A variable in front of the command. PowerShell and Elvish have none.
+RUSK_DB=other.json rusk list -|-h --help -c --compact --no-compact --json --todo --срочно --x -o --only|bash,zsh,fish,nu
+rusk last |-h --help
+rusk last -|-h --help
+rusk last x|
 rusk search -|-h --help --id
 rusk s -|-h --help --id
 rusk restore |-h --help
@@ -106,6 +145,7 @@ rusk completions install bash |-h --help zsh fish nu powershell elvish xonsh
 # offers what follows it.
 rusk add|add
 rusk list|list
+rusk last|last
 rusk e|e edit
 rusk edit|edit
 rusk rm|rm
@@ -117,6 +157,7 @@ rusk help add |
 rusk help sync |push pull
 rusk help completions |install show
 rusk help sync push |
+rusk help last |
 rusk help add x|
 # The text of a task is not a command.
 rusk add h|
@@ -130,6 +171,8 @@ rusk edit 1 -a2 -d_ |-h --help
 # After `--` every word is text.
 rusk add x -- |
 rusk edit 1 -- |
+rusk list -- |
+rusk list --todo -- -|
 rusk add -- -|
 # After a shell, the ones not on the line yet are offered, for `install` and
 # `show` alike, until none is left. The word under the cursor is still being

@@ -4,18 +4,48 @@
 //! installed is skipped (said on stderr: `--nocapture` shows it). The
 //! scripts run in a [`common::Sandbox`] — its home, config and one-task
 //! database, in a debug and a release build alike — with the `rusk` of
-//! this build first in PATH.
+//! this build first in PATH, and without the `rusk-*` programs of whoever
+//! runs the tests: `rusk list <Tab>` offers a flag for some of those.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::common;
 
-/// The shells of the table, by the name a case uses for them.
-const SHELLS: &[&str] = &["bash", "zsh", "fish", "nu", "pwsh", "elvish", "xonsh"];
+struct Shell {
+    /// The program, and what a case calls the shell.
+    name: &'static str,
+    version_arg: &'static str,
+    /// What it takes before the file it is to run.
+    args: &'static [&'static str],
+    /// Its script in `completions/`.
+    script: &'static str,
+}
+
+/// The shells of the table.
+const SHELLS: &[Shell] = &[
+    Shell { name: "bash", version_arg: "--version", args: &["--norc", "--noprofile"], script: "rusk.bash" },
+    Shell { name: "zsh", version_arg: "--version", args: &["-f"], script: "rusk.zsh" },
+    Shell { name: "fish", version_arg: "--version", args: &["-N"], script: "rusk.fish" },
+    Shell { name: "nu", version_arg: "--version", args: &["--no-config-file"], script: "rusk.nu" },
+    Shell {
+        name: "pwsh",
+        version_arg: "-Version",
+        args: &["-NoProfile", "-NonInteractive", "-File"],
+        script: "rusk.ps1",
+    },
+    Shell { name: "elvish", version_arg: "-version", args: &[], script: "rusk.elv" },
+    Shell { name: "xonsh", version_arg: "--version", args: &["--no-rc"], script: "rusk.xsh" },
+];
+
+/// The config the table runs with: two keywords for `rusk list` to have
+/// flags of, one of them in another script, and a mistake, about which rusk
+/// warns whoever calls it.
+const CONFIG: &str = "keywords = TODO СРОЧНО\nno such setting\n";
 
 /// How long one shell may take for the whole table.
 const TIMEOUT: Duration = Duration::from_secs(120);
@@ -51,7 +81,7 @@ fn candidates(field: &str) -> BTreeSet<String> {
 /// of [`SHELLS`] (`powershell` is `pwsh`): a misspelled one would leave the
 /// row out in silence.
 fn cases_for(shell: &str) -> Vec<Case> {
-    let table = include_str!("../cases.txt");
+    let table = std::fs::read_to_string(repository().join("tests/completions/cases.txt")).unwrap();
     let mut general: Vec<Case> = Vec::new();
     let mut special: Vec<Case> = Vec::new();
     for (n, row) in table.lines().enumerate() {
@@ -74,7 +104,7 @@ fn cases_for(shell: &str) -> Vec<Case> {
                     })
                     .collect();
                 for name in &names {
-                    assert!(SHELLS.contains(name), "cases.txt:{}: no shell {name:?}", n + 1);
+                    assert!(SHELLS.iter().any(|s| s.name == *name), "cases.txt:{}: no shell {name:?}", n + 1);
                 }
                 if !names.contains(&shell) {
                     continue;
@@ -92,7 +122,37 @@ fn cases_for(shell: &str) -> Vec<Case> {
             None => general.push(case),
         }
     }
+    // `rusk list` has the flags its features give it: a build without them
+    // answers as an older rusk does.
+    let mut missing: Vec<&str> = Vec::new();
+    if !cfg!(feature = "keywords") {
+        missing.extend(["--todo", "--срочно"]);
+    }
+    if !cfg!(feature = "plugins") {
+        missing.push("--x");
+    }
+    if !cfg!(any(feature = "keywords", feature = "plugins")) {
+        missing.extend(["-o", "--only"]);
+    }
+    for case in general.iter_mut().filter(|c| c.line.contains("rusk l")) {
+        case.candidates.retain(|c| !missing.contains(&c.as_str()));
+    }
     general
+}
+
+/// The cases of a list like the table's, one per line.
+#[cfg(unix)]
+fn cases(rows: &str) -> Vec<Case> {
+    rows.lines()
+        .map(|row| {
+            let (line, offered) = row.trim_start().split_once('|').unwrap();
+            Case { line: line.to_string(), candidates: candidates(offered) }
+        })
+        .collect()
+}
+
+fn repository() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
 /// Whether `program` runs here at all.
@@ -197,7 +257,14 @@ fn batch_script(shell: &str, script: &Path, cases: &[Case]) -> String {
             );
         }
         "pwsh" => {
-            out.push_str(&format!(". '{script}'\n"));
+            // The rows are written as UTF-8 by hand: the console's encoding,
+            // on Windows a code page, may lack a letter of theirs.
+            out.push_str(&format!(
+                ". '{script}'\n\
+                 $stdout = [Console]::OpenStandardOutput()\n\
+                 function row($text) {{ $bytes = [Text.Encoding]::UTF8.GetBytes($text + \"`n\"); \
+                   $stdout.Write($bytes, 0, $bytes.Length); $stdout.Flush() }}\n",
+            ));
             for (i, case) in cases.iter().enumerate() {
                 let line = case.line.replace('\'', "''");
                 // Where a script offers nothing, PowerShell offers the
@@ -206,8 +273,8 @@ fn batch_script(shell: &str, script: &Path, cases: &[Case]) -> String {
                 out.push_str(&format!(
                     "$r = TabExpansion2 -inputScript '{line}' -cursorColumn {}; \
                      $m = $r.CompletionMatches | Where-Object {{ $_.ResultType -notin 'ProviderItem', 'ProviderContainer' }}; \
-                     '{i}' + \"`t\" + (($m.CompletionText | ForEach-Object {{ $_ + [char]0x1f }}) -join '')\n",
-                    case.line.len()
+                     row ('{i}' + \"`t\" + (($m.CompletionText | ForEach-Object {{ $_ + [char]0x1f }}) -join ''))\n",
+                    case.line.encode_utf16().count()
                 ));
             }
         }
@@ -296,32 +363,57 @@ fn output_within(mut command: Command) -> Option<std::process::Output> {
     })
 }
 
-/// Runs the cases in `shell`, when it is installed; what is wrong.
-fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], script: &str) -> Vec<String> {
-    if !installed(program, version_arg) {
-        eprintln!("{shell} is not installed: its completion table is skipped");
-        return Vec::new();
-    }
-    let cases = cases_for(shell);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // What `rusk list --for-completion-lines` gives the scripts: the tasks
-    // of the sandbox's database, whichever build answers.
-    let sb = common::Sandbox::with_db(r#"[{"id":1,"text":"buy milk"}]"#);
-    let rusk = common::require_rusk_bin().unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(rusk.parent().unwrap().to_path_buf())
-            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-    )
-    .unwrap();
-    let batch = batch_script(shell, &root.join("completions").join(script), &cases);
+/// The PATH of whoever runs the tests, without the directories that hold a
+/// program called `rusk-<something>`, or one that `left_out` names.
+fn path_without_plugins(left_out: &[&str]) -> Vec<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| {
+            let Ok(entries) = std::fs::read_dir(dir) else { return false };
+            !entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("rusk-") || left_out.contains(&name.as_str())
+            })
+        })
+        .collect()
+}
+
+/// `program` as an absolute path: its directory may not be in the PATH it is
+/// given.
+fn located(program: &str) -> PathBuf {
+    let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| program.into())
+}
+
+/// Runs the cases in `shell` in the sandbox, with that PATH; what is wrong.
+fn wrong_answers(shell: &Shell, cases: &[Case], sb: &common::Sandbox, path: &[PathBuf]) -> Vec<String> {
+    wrong_answers_after("", shell, cases, sb, path)
+}
+
+/// [`wrong_answers`] in a shell that has run the lines `first`.
+fn wrong_answers_after(
+    first: &str,
+    shell: &Shell,
+    cases: &[Case],
+    sb: &common::Sandbox,
+    path: &[PathBuf],
+) -> Vec<String> {
+    let name = shell.name;
+    let batch = first.to_string()
+        + &batch_script(name, &repository().join("completions").join(shell.script), cases);
     // `pwsh -File` takes a file only by its extension on Windows.
-    let file = sb.path().join(format!("cases.{}", if shell == "pwsh" { "ps1" } else { shell }));
+    let file = sb.path().join(format!("cases.{}", if name == "pwsh" { "ps1" } else { name }));
     std::fs::write(&file, batch).unwrap();
+    let config = sb.path().join("rusk.conf");
+    std::fs::write(&config, CONFIG).unwrap();
     // For the cases that take a file name.
     std::fs::write(sb.path().join("page.html"), "").unwrap();
 
     let template = sb.cmd();
-    let mut command = Command::new(program);
+    let mut command = Command::new(located(name));
     for (key, value) in template.get_envs() {
         match value {
             Some(value) => command.env(key, value),
@@ -329,9 +421,10 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
         };
     }
     common::shell_at_home_in(&mut command, &sb.path().join("home"));
-    command.args(args).arg(&file).env("PATH", path).current_dir(sb.path());
+    let path: OsString = std::env::join_paths(path).unwrap();
+    command.args(shell.args).arg(&file).env("PATH", path).env("RUSK_CONFIG", config).current_dir(sb.path());
     let Some(output) = output_within(command) else {
-        return vec![format!("{shell}: the table did not finish within {TIMEOUT:?}")];
+        return vec![format!("{name}: the table did not finish within {TIMEOUT:?}")];
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -339,7 +432,7 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
     let stderr = stderr.split_once(BEGINS).map_or(&*stderr, |(_, after)| after);
     let mut wrong = Vec::new();
     if !stderr.trim().is_empty() {
-        wrong.push(format!("{shell}: printed on stderr: {}", stderr.trim()));
+        wrong.push(format!("{name}: printed on stderr: {}", stderr.trim()));
     }
     let mut got: HashMap<usize, Vec<String>> = HashMap::new();
     for row in stdout.lines() {
@@ -348,65 +441,323 @@ fn run_table(shell: &str, program: &str, version_arg: &str, args: &[&str], scrip
                 let offered = candidates.split('\x1f').filter(|c| !c.is_empty()).map(str::to_string).collect();
                 got.insert(index, offered);
             }
-            None => wrong.push(format!("{shell}: printed {row:?} (on the user's terminal)")),
+            None => wrong.push(format!("{name}: printed {row:?} (on the user's terminal)")),
         }
     }
     for (i, case) in cases.iter().enumerate() {
         let Some(offered) = got.get(&i) else {
-            wrong.push(format!("{shell}: {:?} gave no answer", case.line));
+            wrong.push(format!("{name}: {:?} gave no answer", case.line));
             continue;
         };
         let set: BTreeSet<String> = offered.iter().cloned().collect();
         if set.len() != offered.len() {
-            wrong.push(format!("{shell}: {:?} offered {offered:?}, some twice", case.line));
+            wrong.push(format!("{name}: {:?} offered {offered:?}, some twice", case.line));
         } else if set != case.candidates {
-            wrong.push(format!("{shell}: {:?} offered {set:?}, expected {:?}", case.line, case.candidates));
+            wrong.push(format!("{name}: {:?} offered {set:?}, expected {:?}", case.line, case.candidates));
         }
     }
     wrong
 }
 
+/// The shells of the table that are installed; the others are named on
+/// stderr.
+fn shell(name: &str) -> Option<&'static Shell> {
+    let shell = SHELLS.iter().find(|s| s.name == name).unwrap();
+    if installed(shell.name, shell.version_arg) {
+        return Some(shell);
+    }
+    eprintln!("{name} is not installed: its completions are not tested");
+    None
+}
+
+/// Runs the table in the shell called `name`, when it is installed.
+fn completes_every_case(name: &str) {
+    let Some(shell) = shell(name) else { return };
+    // What `rusk list --for-completion-lines` gives the scripts: the tasks
+    // of the sandbox's database, whichever build answers.
+    let sb = common::Sandbox::with_db(r#"[{"id":1,"text":"buy milk"}]"#);
+    // The one program the table knows: `rusk list --x`. Nothing starts it.
+    let programs = sb.path().join("on-path");
+    let x = programs.join(if cfg!(windows) { "rusk-list-x.cmd" } else { "rusk-list-x" });
+    std::fs::create_dir(&programs).unwrap();
+    std::fs::write(&x, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&x, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let rusk = common::require_rusk_bin().unwrap();
+    let mut path = vec![rusk.parent().unwrap().to_path_buf(), programs];
+    path.extend(path_without_plugins(&[]));
+    let wrong = wrong_answers(shell, &cases_for(name), &sb, &path);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 #[cfg(unix)]
 fn bash_completes_every_case_of_the_table() {
-    let wrong = run_table("bash", "bash", "--version", &["--norc", "--noprofile"], "rusk.bash");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("bash");
 }
 
 #[test]
 #[cfg(unix)]
 fn zsh_completes_every_case_of_the_table() {
-    let wrong = run_table("zsh", "zsh", "--version", &["-f"], "rusk.zsh");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("zsh");
 }
 
 #[test]
 #[cfg(unix)]
 fn fish_completes_every_case_of_the_table() {
-    let wrong = run_table("fish", "fish", "--version", &["-N"], "rusk.fish");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("fish");
 }
 
 #[test]
 fn nu_completes_every_case_of_the_table() {
-    let wrong = run_table("nu", "nu", "--version", &["--no-config-file"], "rusk.nu");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("nu");
 }
 
 #[test]
 fn powershell_completes_every_case_of_the_table() {
-    let wrong = run_table("pwsh", "pwsh", "-Version", &["-NoProfile", "-NonInteractive", "-File"], "rusk.ps1");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("pwsh");
 }
 
 #[test]
 fn elvish_completes_every_case_of_the_table() {
-    let wrong = run_table("elvish", "elvish", "-version", &[], "rusk.elv");
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    completes_every_case("elvish");
 }
 
 #[test]
 fn xonsh_completes_every_case_of_the_table() {
-    let wrong = run_table("xonsh", "xonsh", "--version", &["--no-rc"], "rusk.xsh");
+    completes_every_case("xonsh");
+}
+
+/// Runs `answers`, what is wrong with a shell, for every installed shell of
+/// the table, all at the same time.
+#[cfg(unix)]
+fn in_every_shell(answers: impl Fn(&Shell) -> Vec<String> + Sync) {
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        let running: Vec<_> = SHELLS
+            .iter()
+            .filter_map(|s| shell(s.name))
+            .map(|shell| scope.spawn(|| answers(shell)))
+            .collect();
+        running.into_iter().flat_map(|shell| shell.join().unwrap()).collect()
+    });
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A script goes on with whatever rusk is there: one from before the flag it
+/// asks with, or none at all.
+#[test]
+#[cfg(unix)]
+fn a_rusk_that_does_not_answer_leaves_the_flags_list_always_had() {
+    let list = cases(
+        "rusk list |-h --help -c --compact --no-compact --json\n\
+         rusk l --no|--no-compact\n\
+         rusk list --json |-h --help",
+    );
+    in_every_shell(|shell| {
+        let sb = common::Sandbox::new();
+        sb.add_program("rusk", "#!/bin/sh\necho \"error: unexpected argument '$2' found\" >&2\nexit 2\n");
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        let mut wrong = wrong_answers(shell, &list, &sb, &path);
+        // GNU `which` says on stderr that it found nothing; others are silent.
+        let none = common::Sandbox::new();
+        none.add_program("which", "#!/bin/sh\necho \"which: no $1 in ($PATH)\" >&2\nexit 1\n");
+        let mut path = vec![none.programs_dir()];
+        path.extend(path_without_plugins(&["rusk"]));
+        wrong.extend(wrong_answers(shell, &list, &none, &path));
+        wrong
+    });
+}
+
+/// Every Tab waits for it, so rusk is asked once, and only where a flag of
+/// `rusk list` is completed.
+#[test]
+#[cfg(unix)]
+fn rusk_is_asked_once_and_for_the_flags_of_list_only() {
+    let elsewhere = cases(
+        "rusk -|-h --help -V --version --json\n\
+         rusk list|list\n\
+         rusk list x|\n\
+         rusk list -- -|\n\
+         rusk last -|-h --help\n\
+         rusk search -|-h --help --id\n\
+         rusk 1 -|-h --help --json\n\
+         rusk list --o|--one",
+    );
+    in_every_shell(|shell| {
+        let sb = common::Sandbox::new();
+        let asked = sb.path().join("asked");
+        sb.add_program("rusk", &format!("#!/bin/sh\necho \"$*\" >> '{}'\necho --one\n", asked.display()));
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        let mut wrong = wrong_answers(shell, &elsewhere, &sb, &path);
+        let asked = std::fs::read_to_string(asked).unwrap_or_default();
+        if asked != "list --for-completion-flags\n" {
+            wrong.push(format!("{}: asked rusk {asked:?}", shell.name));
+        }
+        wrong
+    });
+}
+
+/// The variables in front of the command are for the rusk that is asked too.
+/// (PowerShell and Elvish have no such thing. bash and nu do not tell a
+/// completer of them; their scripts take a RUSK_DB they are given.)
+#[test]
+#[cfg(unix)]
+fn the_variables_in_front_of_the_command_are_those_of_the_rusk_asked() {
+    in_every_shell(|shell| {
+        // `page.html` is in the directory the shell runs in.
+        let lines = match shell.name {
+            "zsh" | "fish" => {
+                "RUSK_DB=other rusk list --o|--other\n\
+                 RUSK_CONFIG=page.html rusk list --p|--page.html\n\
+                 RUSK_CONFIG=~/own.conf RUSK_DB=other rusk list --o|--other --own.conf\n\
+                 RUSK_CONFIG= rusk list --rusk|"
+            }
+            "bash" | "nu" => "RUSK_DB=other rusk list --o|--other",
+            "xonsh" => {
+                "$RUSK_DB='other' rusk list --o|--other\n\
+                 $RUSK_CONFIG='page.html' rusk list --p|--page.html"
+            }
+            _ => return Vec::new(),
+        };
+        let sb = common::Sandbox::new();
+        std::fs::create_dir_all(sb.path().join("home")).unwrap();
+        std::fs::write(sb.path().join("home/own.conf"), "").unwrap();
+        sb.add_program("rusk", "#!/bin/sh\necho \"--$RUSK_DB\"\necho \"--${RUSK_CONFIG##*/}\"\n");
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        wrong_answers(shell, &cases(lines), &sb, &path)
+    });
+}
+
+/// rusk writes a config that is missing. zsh gives the script the value as it
+/// is typed, and in quotes it names another file.
+#[test]
+#[cfg(unix)]
+fn a_tab_does_not_name_a_config_that_is_not_there() {
+    let Some(shell) = shell("zsh") else { return };
+    let sb = common::Sandbox::new();
+    sb.add_program("rusk", "#!/bin/sh\necho \"--${RUSK_CONFIG##*/}\"\n");
+    let mut path = vec![sb.programs_dir()];
+    path.extend(path_without_plugins(&[]));
+    let lines = cases(
+        "RUSK_CONFIG=~/new.conf rusk list --n|--no-compact\n\
+         RUSK_CONFIG=\"page.html\" rusk list --p|\n\
+         RUSK_CONFIG=new.conf rusk list --r|--rusk.conf",
+    );
+    let wrong = wrong_answers(shell, &lines, &sb, &path);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `alias rusk='RUSK_DB=… rusk'` in a profile is no program to run.
+#[test]
+#[cfg(unix)]
+fn a_rusk_that_is_an_alias_too_is_asked() {
+    in_every_shell(|shell| {
+        let alias = match shell.name {
+            "bash" => "shopt -s expand_aliases\nalias rusk='RUSK_DB=x rusk'\n",
+            "zsh" | "fish" => "alias rusk='RUSK_DB=x rusk'\n",
+            "nu" => "alias rusk = rusk --json\n",
+            "pwsh" => "function rusk { 'not this one' }\n",
+            "elvish" => "fn rusk {|@args| echo 'not this one' }\n",
+            "xonsh" => "aliases['rusk'] = ['echo', 'not this one']\n",
+            _ => unreachable!(),
+        };
+        let sb = common::Sandbox::new();
+        sb.add_program("rusk", "#!/bin/sh\necho --one\n");
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        wrong_answers_after(alias, shell, &cases("rusk list --o|--one"), &sb, &path)
+    });
+}
+
+/// What rusk prints is offered as it is. A shell that expanded it would run
+/// what the config or a program of a plugin has in the name of a flag.
+#[test]
+#[cfg(unix)]
+fn nothing_of_what_rusk_prints_is_run() {
+    in_every_shell(|shell| {
+        let sb = common::Sandbox::new();
+        sb.add_program(
+            "rusk",
+            "#!/bin/sh\nprintf '%s\\n' '--$(touch pwned)' '--`touch pwned`' '--(touch pwned)'\n",
+        );
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        let offered = "rusk list --|--help --compact --no-compact --json \
+                       \"--$(touch pwned)\" \"--`touch pwned`\" \"--(touch pwned)\"";
+        let mut wrong = wrong_answers(shell, &cases(offered), &sb, &path);
+        if sb.path().join("pwned").exists() {
+            wrong.push(format!("{}: ran what rusk printed", shell.name));
+        }
+        wrong
+    });
+}
+
+/// On Windows the usual search for a program begins in the current directory,
+/// which may hold a rusk.exe of somebody else. Here a `.` in PATH stands for
+/// that: xonsh's script, which searches by itself, passes over it.
+#[test]
+#[cfg(unix)]
+fn xonsh_does_not_ask_a_rusk_of_the_current_directory() {
+    let Some(shell) = shell("xonsh") else { return };
+    let sb = common::Sandbox::new();
+    sb.add_program("rusk", "#!/bin/sh\necho --one\n");
+    // The directory the shell runs in is the one above.
+    sb.add_program("../rusk", "#!/bin/sh\necho --other\n");
+    let mut path = vec![PathBuf::from("."), sb.programs_dir()];
+    path.extend(path_without_plugins(&[]));
+    let wrong = wrong_answers(shell, &cases("rusk list --o|--one"), &sb, &path);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What a Tab must not change for the user: the exit code of the last
+/// command and the encoding of the console. The flags are read as UTF-8 in
+/// any encoding, and errors that a profile makes fatal are none here.
+#[test]
+#[cfg(all(unix, feature = "keywords"))]
+fn powershell_keeps_the_exit_code_and_the_encoding() {
+    let Some(shell) = shell("pwsh") else { return };
+    let sb = common::Sandbox::new();
+    let config = sb.path().join("rusk.conf");
+    std::fs::write(&config, CONFIG).unwrap();
+    sb.add_program("rusk", "#!/bin/sh\necho 'an error' >&2\nexit 2\n");
+    let script = sb.path().join("keeps.ps1");
+    std::fs::write(
+        &script,
+        format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $PSNativeCommandUseErrorActionPreference = $true\n\
+             Set-StrictMode -Version Latest\n\
+             . '{}'\n\
+             [Console]::OutputEncoding = [Text.Encoding]::GetEncoding('iso-8859-1')\n\
+             $global:LASTEXITCODE = 7\n\
+             foreach ($path in $env:PATHS_TO_TRY.Split('|')) {{\n\
+             $env:PATH = $path\n\
+             $r = TabExpansion2 -inputScript 'rusk list --' -cursorColumn 12\n\
+             $flags = @($r.CompletionMatches | ForEach-Object {{ $_.CompletionText }})\n\
+             \"$($flags -ccontains '--json') $($flags -ccontains '--срочно') $LASTEXITCODE $([Console]::OutputEncoding.WebName)\"\n\
+             }}\n",
+            repository().join("completions").join(shell.script).display()
+        ),
+    )
+    .unwrap();
+    let rusk = common::require_rusk_bin().unwrap();
+    let paths = [rusk.parent().unwrap(), &sb.programs_dir(), &sb.path().join("nothing-here")]
+        .map(|dir| dir.display().to_string())
+        .join("|");
+    let mut command = Command::new(located(shell.name));
+    common::shell_at_home_in(&mut command, &sb.path().join("home"));
+    command.args(shell.args).arg(&script).env("PATHS_TO_TRY", paths).env("RUSK_CONFIG", config);
+    let output = output_within(command).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "True True 7 iso-8859-1\nTrue False 7 iso-8859-1\nTrue False 7 iso-8859-1\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

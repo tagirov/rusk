@@ -24,9 +24,9 @@
 
 # The commands with their aliases, and what `rusk help` takes.
 _RUSK_COMMANDS = (
-    "add a edit e mark m rm list l search s restore r gen g serve sync completions c help"
+    "add a edit e mark m rm list l last search s restore r gen g serve sync completions c help"
 ).split()
-_RUSK_HELP_TOPICS = "add edit mark rm list search restore gen serve sync completions".split()
+_RUSK_HELP_TOPICS = "add edit mark rm list last search restore gen serve sync completions".split()
 
 # What `rusk completions install` and `show` take.
 _RUSK_SHELLS = "bash zsh fish nu powershell elvish xonsh".split()
@@ -44,6 +44,7 @@ _RUSK_ABOUT = {
         "mark m": "Mark tasks as done/undone",
         "rm": "Delete tasks",
         "list l": "List all tasks",
+        "last": "Show the last change of the database",
         "search s": "Search tasks by text",
         "restore r": "Restore from backup",
         "gen g": "Generate a read-only HTML page",
@@ -59,6 +60,7 @@ _RUSK_ABOUT = {
         "-p --priority": "Toggle priority",
         "-c --compact": "One line per task",
         "--no-compact": "Full view for this run",
+        "--only": "Only the tasks these flags pick",
         "--id": "Print only the ids",
         "done": "The completed tasks",
         "all": "Every task, open or done",
@@ -78,21 +80,37 @@ _RUSK_ABOUT = {
 }
 
 # ============================================================================
-# The text of a task
+# What rusk says
 # ============================================================================
+
+
+def _rusk_program(env):
+    """The path of rusk, or None. Not by shutil.which(), nor by its bare name:
+    on Windows both take a rusk.exe of the current directory first."""
+    import os
+
+    endings = env.get("PATHEXT", ".EXE").split(os.pathsep) if os.name == "nt" else [""]
+    for directory in env.get("PATH", "").split(os.pathsep):
+        for ending in endings:
+            path = os.path.join(directory, "rusk" + ending)
+            if os.path.isabs(directory) and os.path.isfile(path) and os.access(path, os.X_OK):
+                return path
+    return None
 
 
 def _rusk_output(args, assigned):
     """What `rusk <args>` prints, as a list of lines, with the variables of
     `assigned` set; nothing of a rusk that is not there."""
-    import shutil
     import subprocess
     from xonsh.built_ins import XSH
 
     env = {**XSH.env.detype(), **assigned}
+    program = _rusk_program(env)
+    if program is None:
+        return []
     try:
         output = subprocess.run(
-            [shutil.which("rusk", path=env.get("PATH")) or "rusk", *args],
+            [program, *args],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -181,14 +199,35 @@ def _rusk_has_id(words):
     return any(re.fullmatch("[0-9,]+", word) for word in words)
 
 
-def _rusk_candidates(before, cur):
+def _rusk_list_flags(args, assigned):
+    """The flags of `list` that can still be given after `args`: its own, and
+    the ones rusk names, of keywords and of programs (an older rusk answers
+    with an error, and names none). Not the ones among `args`, in either
+    spelling; --json and the views rule each other out."""
+    long = {"-c": "--compact", "-o": "--only", "-h": "--help"}
+    given = set()
+    for arg in args:
+        # Short flags may share one dash: -co
+        short = arg.startswith("-") and not arg.startswith("--")
+        given.update([long.get(f"-{letter}") for letter in arg[1:]] if short else [arg])
+    if given & {"--compact", "--no-compact"}:
+        given.add("--json")
+    elif "--json" in given:
+        given.update(["--compact", "--no-compact"])
+    named = _rusk_output(["list", "--for-completion-flags"], assigned)
+    flags = ["-c", "--compact", "--no-compact", "--json", *filter(None, named), *_RUSK_HELP_FLAGS]
+    return [flag for flag in flags if long.get(flag, flag) not in given]
+
+
+def _rusk_candidates(before, cur, assigned):
     """The words that may stand where `cur` is typed, after the words
-    `before` (the ones after `rusk`); None where a file name belongs."""
+    `before` (the ones after `rusk`) and with the variables `assigned` in
+    front of them; None where a file name belongs."""
     if not before:
         # The first word is a command (or a flag of rusk itself), a command
         # typed in full too: Tab ends the word, the next Tab offers what
         # follows it.
-        return [*_RUSK_HELP_FLAGS, "-V", "--version"] if cur.startswith("-") else _RUSK_COMMANDS
+        return [*_RUSK_HELP_FLAGS, "-V", "--version", "--json"] if cur.startswith("-") else _RUSK_COMMANDS
 
     command, *args = before
     prev = before[-1]
@@ -226,12 +265,12 @@ def _rusk_candidates(before, cur):
         return yes if _rusk_has_id(args) else ["done", "all", *ages, *yes]
 
     if command in ("list", "l"):
-        return ["-c", "--compact", "--no-compact", *help_flags]
+        return _rusk_list_flags(args, assigned) if cur[:1] in ("", "-") else []
 
     if command in ("search", "s"):
         return ["--id", *help_flags]
 
-    if command in ("restore", "r"):
+    if command in ("last", "restore", "r"):
         return help_flags
 
     if command in ("gen", "g"):
@@ -290,7 +329,7 @@ def _rusk_complete(context):
         return None
     before, cur = [arg.value for arg in given[1:]], command.prefix
 
-    candidates = _rusk_candidates(before, cur)
+    candidates = _rusk_candidates(before, cur, assigned)
     if candidates is None:
         return None
     if command.opening_quote:
@@ -309,9 +348,12 @@ def _rusk_complete(context):
                 RichCompletion(f"{cur} {dashes}{_rusk_quote(text)}", display=f"{cur} {shown}", append_space=True)
             }
 
+    about, other = _RUSK_ABOUT, ""
+    if before and before[0] in ("list", "l"):
+        about, other = {**about, "-o": about["--only"]}, "Put the tasks it picks first"
     # Flags once a `-` is typed, words of the command once something else is.
     offered = {
-        RichCompletion(word, description=_RUSK_ABOUT.get(word, ""), append_space=True)
+        RichCompletion(word, description=about.get(word, other), append_space=True)
         for word in candidates
         if word.startswith(cur)
     }

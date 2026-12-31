@@ -122,7 +122,9 @@ once, where the first of them puts it.
   `rusk today` runs does not depend on where you are.
 - rusk looks for a program only when you name one it does not know itself, and
   reads whole directories only for the help and for tab completion.
-- Tab completes the flags of `rusk list`, not the names of commands.
+- Tab completes the flags of `rusk list`, of keywords and of programs, in all
+  [seven shells](completions/README.md#what-is-completed); not the names of
+  commands. For that no program is started.
 
 ## Windows
 

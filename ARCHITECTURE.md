@@ -968,6 +968,15 @@ looking at a snapshot:
   task. `printf %b` (bash, zsh, fish), `[regex]::Unescape` (PowerShell),
   a split at `\\` (nu, Elvish) or `re.sub` (Xonsh) gives the text back. A text with a NUL, which no
   argument can carry, is listed empty and offered nowhere.
+- After `rusk list` the scripts offer the flags they know and what the hidden
+  `rusk list --for-completion-flags` prints: the flags of keywords and of
+  programs, one per line, and `--only` with them. It is answered without the
+  database, and called only when a flag of `list` is completed. An older rusk
+  answers with an error, which leaves the flags the script knows. The scripts
+  silence stderr: rusk warns there about a mistake in the config.
+- PowerShell reads a program's output in the console's encoding, on Windows a
+  code page: the script sets UTF-8 for the call and puts the encoding and
+  `$LASTEXITCODE` back.
 - `rusk edit <id><TAB>` puts the text on the line so that running it stores
   the very same text. bash, zsh and PowerShell single-quote it (PowerShell
   doubling its typographic quotes too), nu uses single quotes or a raw

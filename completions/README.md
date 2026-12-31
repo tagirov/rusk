@@ -38,13 +38,27 @@ rusk completions install fish nu powershell
 rusk completions show zsh > ~/.zsh/completions/_rusk
 ```
 
+The installed script is a copy that an upgrade of rusk leaves as it is. Install
+it again to have the commands and flags of the new version completed.
+
 ## What is completed
 
-- **Commands**: `add`, `edit`, `mark`, `rm`, `completions`, etc. and
+- **Commands**: `add`, `edit`, `mark`, `rm`, `last`, `completions`, etc. and
   their aliases.
 - **Flags**: `--date` / `--after` (`add`, and `edit` after an id), `--older` / `--newer`
-  (`rm`), `--json` (`add` with nothing after it, and after the ids of
-  `rusk <ids>`), etc.
+  (`rm`), `--json` (`rusk` itself, `list`, `add` with nothing after it, and
+  after the ids of `rusk <ids>`), etc.
+- **Flags of the list**: `rusk list <tab>` also offers the flags of your
+  keywords (`--todo`) and of the `rusk-list-<name>` programs on `PATH`, with
+  `--only` (see [PLUGINS.md](../PLUGINS.md)).
+  - The script asks rusk for them at each `<tab>`: a new keyword or program is
+    there at once. rusk reads its config and `PATH` for the answer, not the
+    database.
+  - A flag in front of the cursor is not offered again. `--json` is not offered
+    after `-c`, `--compact` or `--no-compact`, nor they after `--json`.
+  - Of a rusk older than the script only the flags of `list` itself are
+    offered.
+  - The names of commands on `PATH` (`rusk-<name>`) are not completed.
 - **Task text**: `rusk edit <id><tab>` appends the text of that task, quoted
   so that running the line stores exactly that text.
   - The text is wrapped in single quotes when it contains shell-special
@@ -57,6 +71,13 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
     escaped by fish itself (see [Fish](#fish)).
   - Elvish and Xonsh have strings of their own for what single quotes cannot
     hold (see [Elvish](#elvish) and [Xonsh](#xonsh)).
+
+- **Variables in front of the command**: `RUSK_CONFIG=other.conf rusk list <tab>`
+  offers the flags of that config, `RUSK_DB=other.json rusk edit 1<tab>` the
+  text from that database.
+  - In zsh, fish and Xonsh. bash and nu do not tell a script of them, and
+    PowerShell and Elvish have no such variables.
+  - In zsh only if the path is written without quotes and the config exists.
 
 ## Windows
 

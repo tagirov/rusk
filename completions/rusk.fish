@@ -44,12 +44,19 @@ end
 # Task Management Functions
 # ============================================================================
 
+# What `rusk list $argv[1]` prints. Its messages are not for the command line: a
+# mistake in the config, or an $argv[1] that an older rusk does not know. fish
+# itself complains, past any redirection, of a rusk that is not there.
+function __rusk_ask_list
+    set -l rusk_cmd (__rusk_cmd)
+    type -q $rusk_cmd; and $rusk_cmd list $argv[1] 2>/dev/null
+end
+
 # The text of task $argv[1] from `rusk list --for-completion-lines`, printed as it
 # is (a trailing newline included). Each task is one line, `<id><TAB><text>`,
 # with `\\`, `\n`, `\r` and `\t` escaped in the text: `printf %b` gives it back.
 function __rusk_get_task_text -a task_id
-    set -l rusk_cmd (__rusk_cmd)
-    for line in ($rusk_cmd list --for-completion-lines 2>/dev/null)
+    for line in (__rusk_ask_list --for-completion-lines)
         set -l fields (string split -m 1 \t -- $line)
         if test "$fields[1]" = "$task_id"
             printf '%b' "$fields[2]"
@@ -587,10 +594,10 @@ function __rusk_should_complete_rm_word
     return 0
 end
 
-# list / restore: help flags only
+# list / last / restore: they take flags only
 function __rusk_should_complete_list_restore_flags
     __rusk_after_double_dash; and return 1
-    __rusk_is_command list l restore r; or return 1
+    __rusk_is_command list l last restore r; or return 1
     set -l cw (__rusk_get_current_word)
     if __rusk_is_flag "$cw"
         return 0
@@ -598,22 +605,48 @@ function __rusk_should_complete_list_restore_flags
     if test -z "$cw"
         return 0
     end
-    if contains -- "$cw" list l restore r
-        if test (count (__rusk_get_cmdline)) -eq 1
-            return 0
-        end
-    end
     return 1
 end
 
 function __rusk_complete_list_restore_flags
-    set -l cmdline (__rusk_get_cmdline)
-    test (count $cmdline) -ge 2; or return
-    set -l sub "$cmdline[2]"
-    if contains -- $sub list l
-        __rusk_complete_flags -c --compact --no-compact -h --help
+    if __rusk_is_command list l
+        __rusk_complete_flags (__rusk_list_flags)
     else
         __rusk_complete_flags -h --help
+    end
+end
+
+# The flags of list that can still be given: its own, and the ones rusk names,
+# of keywords and of programs. Not the ones in front of the cursor, in either
+# spelling; --json and the views rule each other out.
+function __rusk_list_flags
+    set -l gone
+    for word in (__rusk_get_cmdline)
+        switch $word
+            case --json
+                set -a gone --json --compact --no-compact
+            case --compact --no-compact
+                set -a gone $word --json
+            case '--*'
+                set -a gone $word
+            case '-*'
+                # Short flags may share one dash: -co
+                string match -q '*c*' -- $word; and set -a gone --compact --json
+                string match -q '*o*' -- $word; and set -a gone --only
+                string match -q '*h*' -- $word; and set -a gone --help
+        end
+    end
+    for flag in -c --compact --no-compact --json (__rusk_ask_list --for-completion-flags) -h --help
+        set -l long $flag
+        switch $flag
+            case -c
+                set long --compact
+            case -o
+                set long --only
+            case -h
+                set long --help
+        end
+        contains -- $long $gone; or echo $flag
     end
 end
 
@@ -791,7 +824,7 @@ function __rusk_complete_help
     set -l i (contains -i -- help $words); or return
     switch (math (count $words) - $i)
         case 0
-            printf '%s\n' add edit mark rm list search restore gen serve sync completions
+            printf '%s\n' add edit mark rm list last search restore gen serve sync completions
         case 1
             switch $words[(math $i + 1)]
                 case sync
@@ -885,6 +918,7 @@ complete -c rusk -f -n '__rusk_use_subcommand' -a 'edit' -d 'Edit tasks by id(s)
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'mark' -d 'Mark tasks as done/undone'
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'rm' -d 'Delete tasks by id, the completed ones (rm done) or every task (rm all)'
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'list' -d 'List all tasks'
+complete -c rusk -f -n '__rusk_use_subcommand' -a 'last' -d 'Show the last change of the database'
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'search' -d 'Search tasks by text'
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'restore' -d 'Restore from backup'
 complete -c rusk -f -n '__rusk_use_subcommand' -a 'gen' -d 'Generate a read-only HTML page'
@@ -910,8 +944,10 @@ complete -c rusk -f -n '__rusk_use_subcommand' -a '-h' -d 'Show help'
 complete -c rusk -f -n '__rusk_use_subcommand' -a '--help' -d 'Show help'
 complete -c rusk -f -n '__rusk_use_subcommand' -a '-V' -d 'Show version'
 complete -c rusk -f -n '__rusk_use_subcommand' -a '--version' -d 'Show version'
+complete -c rusk -f -n '__rusk_use_subcommand' -a '--json' -d 'Print the tasks as JSON lines'
 complete -c rusk -f -n '__rusk_use_subcommand' -s h -l help -d 'Show help'
 complete -c rusk -f -n '__rusk_use_subcommand' -s V -l version -d 'Show version'
+complete -c rusk -f -n '__rusk_use_subcommand' -l json -d 'Print the tasks as JSON lines'
 
 # ============================================================================
 # Task Ids In Place Of The Command
@@ -957,7 +993,7 @@ complete -c rusk -f -n '__rusk_should_complete_rm_word' -a all -d 'Every task, o
 complete -c rusk -f -n '__rusk_is_command rm; and __rusk_is_after_older_flag'
 
 # ============================================================================
-# List/Restore Command Completions
+# List/Last/Restore Command Completions
 # ============================================================================
 
 complete -c rusk -f -n '__rusk_should_complete_list_restore_flags' -a '(__rusk_complete_list_restore_flags)'

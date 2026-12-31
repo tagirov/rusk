@@ -27,8 +27,8 @@ use str
 # ============================================================================
 
 # The commands with their aliases, and what `rusk help` takes.
-var commands = [add a edit e mark m rm list l search s restore r gen g serve sync completions c help]
-var help-topics = [add edit mark rm list search restore gen serve sync completions]
+var commands = [add a edit e mark m rm list l last search s restore r gen g serve sync completions c help]
+var help-topics = [add edit mark rm list last search restore gen serve sync completions]
 
 # What `rusk completions install` and `show` take.
 var shells = [bash zsh fish nu powershell elvish xonsh]
@@ -44,6 +44,7 @@ var about = [
   &mark='Mark tasks as done/undone'           &m='Mark tasks as done/undone'
   &rm='Delete tasks'
   &list='List all tasks'                      &l='List all tasks'
+  &last='Show the last change of the database'
   &search='Search tasks by text'              &s='Search tasks by text'
   &restore='Restore from backup'              &r='Restore from backup'
   &gen='Generate a read-only HTML page'       &g='Generate a read-only HTML page'
@@ -59,6 +60,7 @@ var about = [
   &-p='Toggle priority'                       &--priority='Toggle priority'
   &-c='One line per task'                     &--compact='One line per task'
   &--no-compact='Full view for this run'
+  &--only='Only the tasks these flags pick'
   &--id='Print only the ids'
   &done='The completed tasks'                 &all='Every task, open or done'
   &--older='Completed this long ago or earlier'
@@ -77,13 +79,16 @@ var about = [
 # ============================================================================
 
 # Offers the $words that fit what is typed: flags once it starts with `-`,
-# words of the command once it starts with anything else.
-fn offer {|cur words|
+# words of the command once it starts with anything else. What $about does not
+# know is described by $other.
+fn offer {|cur words &about=$about &other=''|
   for word $words {
     if (or (eq $cur '') (eq (str:has-prefix $cur -) (str:has-prefix $word -))) {
       var display = $word
       if (has-key $about $word) {
         set display = $word' ('$about[$word]')'
+      } elif (not-eq $other '') {
+        set display = $word' ('$other')'
       }
       edit:complex-candidate $word &code-suffix=' ' &display=$display
     }
@@ -154,32 +159,68 @@ fn read-args {|args|
 }
 
 # ============================================================================
-# The text of a task
+# What rusk says
 # ============================================================================
+
+# What `rusk list $flag` prints, line by line.
+fn ask-list {|flag|
+  var devnull = /dev/null
+  if $platform:is-windows {
+    set devnull = NUL
+  }
+  try {
+    e:rusk list $flag 2>$devnull | from-lines
+  } catch e {
+    # No rusk in PATH, a database it cannot read, or an older rusk that does
+    # not know $flag: nothing to offer.
+    nop $e
+  }
+}
+
+# The flags of `list` that can still be given after $args: its own, and the
+# ones rusk names, of keywords and of programs. Not the ones among $args, in
+# either spelling; --json and the views rule each other out.
+fn list-flags {|args|
+  var gone = [(each {|arg|
+      if (eq $arg --json) {
+        put --json --compact --no-compact
+      } elif (has-value [--compact --no-compact] $arg) {
+        put $arg --json
+      } elif (str:has-prefix $arg --) {
+        put $arg
+      } elif (str:has-prefix $arg -) {
+        # Short flags may share one dash: -co
+        if (str:contains $arg c) { put --compact --json }
+        if (str:contains $arg o) { put --only }
+        if (str:contains $arg h) { put --help }
+      }
+  } $args)]
+  var long = [&-c=--compact &-o=--only &-h=--help]
+  for flag [-c --compact --no-compact --json (ask-list --for-completion-flags) $@help-flags] {
+    var name = $flag
+    if (has-key $long $flag) {
+      set name = $long[$flag]
+    }
+    if (not (has-value $gone $name)) {
+      put $flag
+    }
+  }
+}
 
 # The text of task $id from `rusk list --for-completion-lines`, or nothing.
 # Each task is one line, `<id><TAB><text>`, with `\\`, `\n`, `\r` and `\t`
 # escaped in the text. Every backslash of the text is doubled there, so
 # splitting at `\\` leaves pieces whose only escapes are the other three.
 fn task-text {|id|
-  var devnull = /dev/null
-  if $platform:is-windows {
-    set devnull = NUL
-  }
-  try {
-    var start = $id"\t"
-    e:rusk list --for-completion-lines 2>$devnull | each {|line|
-      if (str:has-prefix $line $start) {
-        str:split '\\' (str:trim-prefix $line $start) | each {|piece|
-          str:replace '\n' "\n" $piece |
-            str:replace '\r' "\r" (one) |
-            str:replace '\t' "\t" (one)
-        } | str:join '\' [(all)]
-      }
+  var start = $id"\t"
+  ask-list --for-completion-lines | each {|line|
+    if (str:has-prefix $line $start) {
+      str:split '\\' (str:trim-prefix $line $start) | each {|piece|
+        str:replace '\n' "\n" $piece |
+          str:replace '\r' "\r" (one) |
+          str:replace '\t' "\t" (one)
+      } | str:join '\' [(all)]
     }
-  } catch e {
-    # No rusk in PATH, or a database it cannot read: nothing to offer.
-    nop $e
   }
 }
 
@@ -235,7 +276,7 @@ fn complete {|@line|
   # in full too: Tab ends the word, the next Tab offers what follows it.
   if (eq $before []) {
     if (str:has-prefix $cur -) {
-      offer $cur [$@help-flags -V --version]
+      offer $cur [$@help-flags -V --version --json]
     } else {
       offer $cur $commands
     }
@@ -293,12 +334,15 @@ fn complete {|@line|
     }
 
   } elif (has-value [list l] $command) {
-    offer $cur [-c --compact --no-compact $@help-flags]
+    if (or (eq $cur '') (str:has-prefix $cur -)) {
+      offer $cur [(list-flags $args)] &about=(assoc $about -o $about[--only]) ^
+        &other='Put the tasks it picks first'
+    }
 
   } elif (has-value [search s] $command) {
     offer $cur [--id $@help-flags]
 
-  } elif (has-value [restore r] $command) {
+  } elif (has-value [last restore r] $command) {
     offer $cur $help-flags
 
   } elif (has-value [gen g] $command) {

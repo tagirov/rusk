@@ -29,12 +29,12 @@ fn test_nu_completion_script_structure() {
         "Script should have complete-mark function"
     );
     assert!(
-        script.contains("def complete-list-restore"),
-        "Script should have complete-list-restore function"
+        script.contains("def complete-list ") && script.contains("def complete-last-restore"),
+        "Script should have complete-list and complete-last-restore functions"
     );
     assert!(
         script.contains("def get-list-flags"),
-        "Script should have get-list-flags for list -c/--compact"
+        "Script should have get-list-flags for the flags of list"
     );
     assert!(
         script.contains("def complete-completions"),
@@ -74,6 +74,7 @@ fn test_nu_completion_has_all_commands() {
         "mark",
         "rm",
         "list",
+        "last",
         "search",
         "restore",
         "gen",

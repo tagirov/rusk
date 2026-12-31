@@ -9,11 +9,15 @@ command lines and the candidates for them (a case may name the shells it is
 for, where they differ on purpose). `rust/table_tests.rs` runs every case in
 bash, zsh, fish, nu, PowerShell, Elvish and Xonsh, whichever are installed, as
 part of `cargo test`, with a home, a config and a one-task database of their
-own and this build's `rusk` first in PATH. A behavior of the scripts is a line
-of the table. The shell suites below keep what the table cannot hold: syntax,
-and stubs for the task text next to an id. Elvish and Xonsh have no suite of
-their own: the table and the tests of the installer cover them, and the `r2_*`
-and `r11_*` tests of `tests/review_known_bugs.rs` the text next to an id.
+own and this build's `rusk` first in PATH. The config has two keywords and a
+mistake, and one plugin is on PATH, `rusk-list-x`; the directories of PATH with
+`rusk-*` programs of your own are left out. A behavior of the scripts is a line
+of the table; what happens with another rusk (an older one, none at all) is in
+the tests next to it. The shell suites below keep what the table cannot hold:
+syntax, and stubs for the task text next to an id. Elvish and Xonsh have no
+suite of their own: the table and the tests of the installer cover them, and
+the `r2_*` and `r11_*` tests of `tests/review_known_bugs.rs` the text next to
+an id.
 
 Elvish has `edit:` in an interactive session only, so the table gives the
 module a stand-in for it; that `use rusk` in rc.elv is enough is tested in a
@@ -99,10 +103,10 @@ Each shell's directory contains:
 What each shell offers is `cases.txt`: every line there is a scenario, the
 same in all seven shells unless the line names the shells it is for. In short:
 
-- `rusk <tab>`: the commands and their aliases (a, e, m, d, l, s, r, g, c),
-  and `help`. fish and nu also list `-h`, `--help`, `-V`, `--version`, which
-  every shell offers for `rusk -<tab>`. A command typed in full is completed
-  as the command (`rusk add<tab>` → `rusk add `).
+- `rusk <tab>`: the commands and their aliases (a, e, m, l, s, r, g, c),
+  and `help`. fish and nu also list `-h`, `--help`, `-V`, `--version` and
+  `--json`, which every shell offers for `rusk -<tab>`. A command typed in full
+  is completed as the command (`rusk add<tab>` → `rusk add `).
 - `rusk help <tab>`: the commands. `rusk help sync <tab>` → push, pull;
   `rusk help completions <tab>` → install, show; nothing after that.
 - Task ids are never offered: `rusk edit <tab>`, `rusk mark <tab>`,
@@ -117,6 +121,11 @@ same in all seven shells unless the line names the shells it is for. In short:
   while nothing follows `add`; with `--json` on the line, help only.
 - Task ids in place of the command (`rusk 1 <tab>`, `rusk 1,2 -<tab>`) get
   `--json` and help; with `--json` on the line, help only.
+- `rusk list <tab>`: the flags of the command and the ones rusk names, of
+  keywords (`--todo`, `--срочно`) and of programs (`--x`), with `--only`. Not
+  what is in front of the cursor, in either spelling; `--json` and the views
+  (`-c`, `--compact`, `--no-compact`) rule each other out. `rusk last <tab>`:
+  help only.
 - After `--` everything is text: nothing is offered.
 - `rusk completions install <tab>`, `rusk completions show <tab>`: the
   shells not chosen yet.
@@ -148,10 +157,10 @@ are there. The shell suites run with
 
 ## Notes
 
-- The table runs the scripts in a sandbox: a home, a config and a one-task
-  database of their own, the same in a debug and a release build, with this
-  build's `rusk` first in PATH. Each shell has two minutes for the whole
-  table.
+- The sandbox of the table is the same in a debug and a release build. Each
+  shell has two minutes for the whole table.
+- The scripts and `cases.txt` are read when the tests run: a change of them
+  needs no rebuild.
 - A script that prints anything while completing, on stdout or stderr,
   fails the table: in a real shell that text lands on the user's terminal.
 - `run_all.sh` skips the shells that are not installed on the system.

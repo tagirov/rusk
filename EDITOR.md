@@ -356,8 +356,10 @@ typed against, a timestamp, and the text:
 
 **Removed when the text is somewhere safer**: once the database holds it, on
 a confirmed discard (`Esc` → `y`), and as soon as the buffer is brought back
-to the task's own text, since nothing unsaved is left to keep. A `rusk rm`
-takes the draft of the deleted task with it.
+to the task's own text, since nothing unsaved is left to keep. `Ctrl+S` on an
+empty buffer changes no task and adds none, and removes the draft as well. So
+does `Ctrl+S` on a new task that has a date and no text, which is an error. A
+`rusk rm` takes the draft of the deleted task with it.
 
 **`Ctrl+S` stores the task right away.** In `rusk edit 1,2,3` each task is
 stored as soon as its editor is closed, so a later `Esc` or `Ctrl+C` does not

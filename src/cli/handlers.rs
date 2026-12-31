@@ -231,11 +231,15 @@ impl HandlerCLI {
         })?;
 
         if edited.trim().is_empty() {
+            // Adds nothing, so there is nothing to offer the next time.
+            super::editor::draft::remove(&slot);
             return Ok(());
         }
 
         let (parsed_date, stripped) = Self::extract_leading_date(&edited, None);
         if stripped.trim().is_empty() {
+            // A date alone is quickly typed again.
+            super::editor::draft::remove(&slot);
             anyhow::bail!("Task text cannot be empty");
         }
 

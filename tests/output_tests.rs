@@ -665,6 +665,31 @@ fn an_unchanged_task_keeps_no_draft() {
     }
 }
 
+/// Nor does an editor for a new task that was saved without a word in it:
+/// the next `rusk add` would offer an empty text.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_new_task_without_a_text_keeps_no_draft() {
+    let erase: &[u8] = &[0x7f; 11];
+    let refused = "\r\nError: Task text cannot be empty\r\n\r\n";
+    for (args, keys, answer) in [
+        (&["add"][..], &b"  "[..], ("", Some(0))),
+        (&["add", "-d", "01-01-2027"], erase, ("", Some(0))),
+        // Nor for a date without a text.
+        (&["add"], b"01-01-2027 ", (refused, Some(1))),
+    ] {
+        let sb = Sandbox::new();
+        let steps: &[(u64, &[u8])] = &[(400, keys), (400, CTRL_S)];
+        let Some(run) = sb.in_pty(args, b"\x1b[?1049h", steps, false) else {
+            return;
+        };
+        let said = rusk::cli::HandlerCLI::strip_ansi_codes(&run.after_editor());
+        assert_eq!((said.as_str(), run.code), answer, "{args:?}");
+        assert!(!sb.db_dir().join("editor-new-task.draft").exists(), "{args:?}");
+        assert!(!sb.db_path().exists(), "{args:?}");
+    }
+}
+
 /// The question about a draft shows the answer it got, as the others do.
 #[test]
 #[cfg(all(unix, feature = "interactive"))]

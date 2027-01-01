@@ -94,8 +94,8 @@ Each shell's directory contains:
     completion functionality;
   - `test_all_commands.ps1`: PowerShell's scenarios (the other shells' went
     into `cases.txt`);
-  - `test_edit_after_id.{ext}`: the critical tests ensuring that task text
-    (not dates) follows a task id.
+  - `test_edit_after_id.{ext}` (all but nu): the critical tests ensuring that
+    task text (not dates) follows a task id.
 - `helpers.{ext}`: helper functions, where applicable.
 
 ## Test scenarios

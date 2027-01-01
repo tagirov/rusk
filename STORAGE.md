@@ -345,7 +345,9 @@ copy.
   tree but inside a git directory (a bare repository, or a `.git`). Such a
   directory, with a config of its own, can come along in a clone as ordinary
   files.
-- A symlinked database is committed where the file is.
+- A symlinked database is committed where the file is. Its `.backup` and
+  drafts are next to the link: if that is in a repository too, they do show
+  in its `git status`.
 - Works on a database file on this machine: not SQLite, not a remote one
   (rusk says so). Uses the system `git`, 2.9 or newer.
 

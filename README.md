@@ -612,6 +612,8 @@ priority_marker = accent
 # lowercase analogs of the environment variables (env always wins)
 # rusk_db = ~/tasks/tasks.json
 # no_color = false
+
+# `rusk list` in its compact view (`--no-compact` for the full one)
 # compact = true
 
 # web & sync

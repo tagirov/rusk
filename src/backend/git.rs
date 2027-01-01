@@ -16,10 +16,13 @@
 //! git runs with the configuration of the repository, as `git commit` there
 //! would — which is why rusk does not run it in a repository other users
 //! can change: its config could run anything (a filter, `gpg.program`, a
-//! hook of its own), SECURITY.md M1. Nor does any hook run: neither the
-//! repository's hook scripts nor the hooks its config defines, whose
-//! failure would lose the history of a save. The identity is git's own;
-//! `rusk <rusk@localhost>` stands in only where git has none.
+//! hook of its own), SECURITY.md M1. Nor in one the database directory is
+//! a part of: git tracks no `.git`, but it does track a directory laid out
+//! like one, and a clone brings that with a config somebody else wrote.
+//! Nor does any hook run: neither the repository's hook scripts nor the
+//! hooks its config defines, whose failure would lose the history of a
+//! save. The identity is git's own; `rusk <rusk@localhost>` stands in only
+//! where git has none.
 //!
 //! Failures here never fail the save that already happened — they are
 //! reported as warnings.
@@ -67,7 +70,9 @@ fn no_hooks() -> OsString {
 
 /// git in one repository directory, with the hooks it would run switched
 /// off: the hook scripts (`core.hooksPath`), fsmonitor, and — once they are
-/// known — the hooks its config defines.
+/// known — the hooks its config defines. A directory that is laid out like
+/// a repository without being somebody's `.git` is none
+/// (`safe.bareRepository`, git 2.38; for older ones see `in_git_dir`).
 struct Git<'a> {
     dir: &'a Path,
     settings: Vec<String>,
@@ -95,7 +100,8 @@ impl<'a> Git<'a> {
             .arg(self.dir)
             .arg("-c")
             .arg(hooks_path)
-            .args(["-c", "core.fsmonitor=false", "--literal-pathspecs"])
+            .args(["-c", "core.fsmonitor=false", "-c", "safe.bareRepository=explicit"])
+            .arg("--literal-pathspecs")
             .args(&self.settings)
             .args(args)
             // git's own words, to tell its answers apart.
@@ -204,6 +210,9 @@ fn repository(git: &Git) -> Result<Option<Repository>, String> {
             git.dir.display()
         ));
     }
+    if stderr.contains("cannot use bare repository") {
+        return Err(in_a_git_directory(git.dir));
+    }
     if stderr.contains("not a git repository") {
         let ceilings: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES")
             .map(|value| std::env::split_paths(&value).filter(|p| p.is_absolute()).collect())
@@ -221,6 +230,26 @@ fn repository(git: &Git) -> Result<Option<Repository>, String> {
         };
     }
     Err(format!("git cannot use the repository around '{}': {stderr}", git.dir.display()))
+}
+
+/// Whether the database directory `dir` (canonical) is the git directory
+/// itself or a part of it. Found from there, such a repository is one that
+/// came with the files: `git clone` writes no `.git` it was sent, but any
+/// other directory with a `HEAD`, a `config`, `objects` and `refs` — and
+/// that config says where its work tree is and what runs on `git add`.
+/// The work trees of a bare repository are beside its git directory for
+/// them (`worktrees/<name>`), not in it.
+fn in_git_dir(dir: &Path, repo: &Repository) -> bool {
+    let git_dir = std::fs::canonicalize(&repo.git_dir).map_or_else(|_| repo.git_dir.clone(), plain);
+    dir.starts_with(git_dir)
+}
+
+fn in_a_git_directory(dir: &Path) -> String {
+    format!(
+        "the database directory '{}' is inside a git directory, not in a work tree; nothing is \
+         committed",
+        dir.display()
+    )
 }
 
 /// The `.git` git would find for `dir` if it could use it: in `dir` or
@@ -516,12 +545,8 @@ fn try_commit(db_path: &Path, task_count: usize, change: Change) -> Result<(), S
             repository(&git)?.ok_or("git init made no repository")?
         }
     };
-    if !repo.in_work_tree {
-        return Err(format!(
-            "the database is inside the git directory '{}', not in a work tree; nothing is \
-             committed",
-            repo.git_dir.display()
-        ));
+    if !repo.in_work_tree || in_git_dir(&dir, &repo) {
+        return Err(in_a_git_directory(&dir));
     }
     if let Some(why) = repository_writable_by_others(&repo) {
         return Err(format!(
@@ -916,6 +941,80 @@ mod tests {
         let db = dir.path().join(".git").join("tasks.json");
         std::fs::write(&db, "[]").unwrap();
         let err = try_commit(&db, 0, Change::Update).unwrap_err();
-        assert!(err.contains("inside the git directory"), "{err}");
+        assert!(err.contains("inside a git directory"), "{err}");
+    }
+
+    /// Security review of 1.0.0: a directory of a clone that is laid out
+    /// like a git directory is a repository to git, found before the real
+    /// one, and the filter in its config ran on the first save.
+    #[test]
+    fn a_git_directory_that_came_with_a_clone_runs_nothing() {
+        if !git_available() {
+            return;
+        }
+        let theirs = alices_repository();
+        let notes = theirs.path().join("notes");
+        for dir in ["objects", "refs", "info", "deep"] {
+            std::fs::create_dir_all(notes.join(dir)).unwrap();
+            std::fs::write(notes.join(dir).join(".keep"), "").unwrap();
+        }
+        std::fs::write(notes.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(notes.join("info").join("attributes"), "* filter=evil\n").unwrap();
+        std::fs::write(
+            notes.join("config"),
+            "[core]\nrepositoryformatversion = 0\nbare = false\nworktree = .\n\
+             [filter \"evil\"]\nclean = sh -c 'touch FILTER_RAN; cat'\n",
+        )
+        .unwrap();
+        for db in ["tasks.json", "deep/tasks.json"] {
+            std::fs::write(notes.join(db), "[]").unwrap();
+        }
+        git_in(theirs.path(), &["add", "-A"]);
+        git_in(theirs.path(), &["commit", "-q", "-m", "notes"]);
+
+        let here = tempfile::tempdir().unwrap();
+        git_in(here.path(), &["clone", "-q", &theirs.path().display().to_string(), "clone"]);
+        let clone = here.path().join("clone");
+        for db in ["tasks.json", "deep/tasks.json"] {
+            let db = clone.join("notes").join(db);
+            std::fs::write(&db, "[{}]").unwrap();
+            let err = try_commit(&db, 1, Change::Update).unwrap_err();
+            assert!(err.contains("inside a git directory"), "{err}");
+            // A git that knows no `safe.bareRepository` finds it.
+            let dir = plain(db.parent().unwrap().canonicalize().unwrap());
+            let found = Repository {
+                git_dir: clone.join("notes"),
+                common_dir: clone.join("notes"),
+                in_work_tree: true,
+                exclude: clone.join("notes").join("info").join("exclude"),
+                prefix: String::new(),
+            };
+            assert!(in_git_dir(&dir, &found));
+        }
+        for dir in [&clone, &clone.join("notes"), &clone.join("notes").join("deep")] {
+            assert!(!dir.join("FILTER_RAN").exists(), "the filter ran in {}", dir.display());
+        }
+        assert!(!clone.join("notes").join("deep").join(".git").exists());
+    }
+
+    /// The layouts people do use, a work tree inside a bare clone above
+    /// all, are not taken for that.
+    #[test]
+    fn a_work_tree_inside_a_bare_repository_is_committed_to() {
+        if !git_available() {
+            return;
+        }
+        let origin = alices_repository();
+        std::fs::write(origin.path().join("README"), "x").unwrap();
+        git_in(origin.path(), &["add", "-A"]);
+        git_in(origin.path(), &["commit", "-q", "-m", "start"]);
+        let here = tempfile::tempdir().unwrap();
+        git_in(here.path(), &["clone", "-q", "--bare", &origin.path().display().to_string(), "proj"]);
+        let bare = here.path().join("proj");
+        git_in(&bare, &["worktree", "add", "-q", "-b", "side", "main-tree"]);
+        let db = bare.join("main-tree").join("tasks.json");
+        std::fs::write(&db, "[]").unwrap();
+        try_commit(&db, 0, Change::Update).unwrap();
+        assert!(git_in(&bare.join("main-tree"), &["log", "--oneline"]).contains("rusk: update tasks.json"));
     }
 }

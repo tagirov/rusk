@@ -1323,6 +1323,18 @@ mod tests {
         assert!(c.git_backend);
     }
 
+    /// The manual page names every setting. The theme keys are in CONFIG.md.
+    #[test]
+    fn the_manual_page_has_every_setting() {
+        let page = include_str!("../man/rusk.1");
+        for key in SETTINGS {
+            assert!(
+                page.lines().any(|line| line.split('|').next() == Some(key)),
+                "{key} is not in the table of man/rusk.1"
+            );
+        }
+    }
+
     #[test]
     fn theme_entries_cover_all_keys() {
         let t = Theme::default();

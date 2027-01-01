@@ -1,6 +1,6 @@
 '\" t
-.\" The manual page of rusk. A test in src/args.rs holds it to the command
-.\" line: every command and every long option has to be named here.
+.\" The manual page of rusk. Tests hold it to the program: every command, long
+.\" option and setting has to be named here (src/args.rs, src/config.rs).
 .TH RUSK 1 2027-01-01 rusk "User Commands"
 .SH NAME
 rusk \- a terminal task/prompt manager with a minimalist interface
@@ -9,7 +9,7 @@ rusk \- a terminal task/prompt manager with a minimalist interface
 \fBrusk\fR [\fB\-\-json\fR] [\fIIDS\fR]
 \fBrusk add\fR [\fB\-d\fR \fIDATE\fR] [\fB\-a\fR \fIIDS\fR] [\fITEXT\fR ...]
 \fBrusk add \-\-json\fR
-\fBrusk list\fR [\fB\-c\fR|\fB\-\-no\-compact\fR] [\fB\-\-json\fR] [\fB\-\-\fIKEYWORD\fR ... [\fB\-o\fR]]
+\fBrusk list\fR [\fB\-c\fR|\fB\-\-no\-compact\fR|\fB\-\-json\fR] [\fB\-\-\fIKEYWORD\fR ... [\fB\-o\fR]]
 \fBrusk search\fR [\fB\-\-id\fR] \fIQUERY\fR ...
 \fBrusk mark\fR [\fB\-p\fR] \fIIDS\fR
 \fBrusk edit\fR [\fB\-d\fR \fIDATE\fR] [\fB\-a\fR \fIIDS\fR] \fIIDS\fR [\fITEXT\fR ...] [\fB\-\-\fR \fITEXT\fR ...]
@@ -354,8 +354,9 @@ there,
 .I user@host:/path
 a file over ssh.
 .PP
-Every save replaces the file as a whole and keeps the previous one as
+Every save keeps the tasks as they were before it in
 .IR tasks.json.backup .
+It replaces the file as a whole, or changes it in one transaction (SQLite).
 Commands that run at the same time take turns, and none undoes the change of
 another.
 .SH PLUGINS
@@ -373,6 +374,33 @@ is the flag
 of
 .BR "rusk list" :
 it reads the tasks as JSON lines and prints the ids of those to put first.
+.SH CONFIGURATION
+.I ~/.config/rusk/cfg
+has a line
+.IB key \~=\~ value
+for each setting:
+.PP
+.TS
+tab(|);
+lB l.
+rusk_db|where the tasks are, see \fBDATABASE\fR
+db_token|the token of an https database
+git_backend|\fBtrue\fR: every save is a commit as well
+backup|\fBfalse\fR: no copy of the tasks before a save
+compact|\fBtrue\fR: one line per task in the list
+keywords|words that are highlighted and have a flag
+no_color|\fBtrue\fR: no colors
+web_host|the address of \fBrusk serve\fR, 127.0.0.1
+web_port|its port, 7272
+web_token|the token it asks for
+web_timeout|the seconds that a connection may wait, 60
+sync_remote|the remote of \fBrusk sync\fR
+sync_token|the token of an https remote
+.TE
+.PP
+All other keys are colors.
+The file explains every key, and so does
+.IR https://github.com/tagirov/rusk/blob/main/CONFIG.md .
 .SH ENVIRONMENT
 .TP
 .B RUSK_DB
@@ -406,6 +434,21 @@ No colors when set, and not to nothing.
 and
 .B TERM=dumb
 are respected as well.
+.TP
+.B COLORTERM
+With
+.B truecolor
+or
+.B 24bit
+a color such as
+.B #ffa500
+is shown as it is, otherwise the nearest of the 16 colors of the terminal.
+.TP
+.B XDG_CONFIG_HOME
+The directory that holds
+.IR rusk/cfg ,
+instead of
+.IR ~/.config .
 .PP
 A variable wins over the setting of the same meaning in the configuration.
 .SH FILES
@@ -417,7 +460,8 @@ The tasks.
 The tasks before the last save.
 .TP
 .I ~/.config/rusk/cfg
-The configuration: colors, defaults, web and sync settings.
+The configuration, see
+.BR CONFIGURATION .
 It is created with every setting explained in it.
 On macOS it is
 .IR "~/Library/Application Support/rusk/cfg" ,
@@ -426,16 +470,17 @@ on Windows
 .SH EXIT STATUS
 .TP
 .B 0
-The command did what it was asked for, or was called off at a question.
+The command did what it was asked for, there was no such task, or the answer to
+a question was no.
 .TP
 .B 1
-It failed.
+It failed, or an id or a date was missing or not valid.
 .TP
 .B 2
-The command line was wrong.
+An unknown command or option, or one that lacks its value.
 .TP
 .B 130
-The editor was left with
+The editor or a question was left with
 .BR Ctrl+C .
 .SH EXAMPLES
 .nf

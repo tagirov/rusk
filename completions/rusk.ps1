@@ -413,6 +413,11 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
         }
     }
 
+    # Right behind a comma (`1,`) another id comes.
+    if (-not $afterSpace -and $tokens[$tokens.Count - 1].Extent.Text.EndsWith(',')) {
+        return @()
+    }
+
     # After `--` every word is text, with nothing to offer.
     $last = if ($afterSpace) { $tokens.Count } else { $tokens.Count - 1 }
     for ($i = 2; $i -lt $last; $i++) {
@@ -475,8 +480,10 @@ Register-ArgumentCompleter -Native -CommandName rusk -ScriptBlock {
             $enteredIds = _rusk_get_entered_ids $tokens $wordToComplete
 
             # Suggest task text if current word is a number (ID) and it's the first ID
-            # This handles "rusk e 1<tab>" case (without space after ID)
-            if ($cur -match '^\d+$' -and ($prev -eq 'edit' -or $prev -eq 'e')) {
+            # This handles "rusk e 1<tab>" case (without space after ID). Of a list,
+            # `2,1`, PowerShell hands over what follows the last comma
+            if ($cur -match '^\d+$' -and ($prev -eq 'edit' -or $prev -eq 'e') -and
+                $tokens[$tokens.Count - 1].Extent.Text -eq $cur) {
                 if ($enteredIds.Count -eq 0) {
                     $taskText = _rusk_get_task_text $cur
                     if ($taskText) {

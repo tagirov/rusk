@@ -62,6 +62,15 @@ rusk edit 1 |-h --help -d --date -a --after
 rusk edit 1|1|fish
 rusk e 1|1|fish
 rusk edit 1 |"buy milk"|fish
+# A list of ids has no text of its own, nor has an id after another one.
+rusk edit 1,|
+rusk mark 1,|
+rusk edit 1,1|
+rusk edit 2,1|
+rusk e 2,1|
+rusk edit 1,2,1|
+rusk edit 2 1|
+rusk edit 2,1 |-h --help -d --date -a --after
 rusk edit 1 -d tomorrow |-h --help -a --after
 rusk edit 1 -|-h --help -d --date -a --after
 rusk mark |-h --help -p --priority

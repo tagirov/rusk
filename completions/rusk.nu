@@ -263,14 +263,9 @@ def decode-listed-text [text: string] {
   | str join '\'
 }
 
-# Check if string is a number
+# Whether a word is one id. `into int` would take `1,2` for 12
 def is-number [str: string] {
-  try {
-    ($str | into int | ignore)
-    true
-  } catch {
-    false
-  }
+  $str =~ '^[0-9]+$'
 }
 
 # True if the text would not come back as it is when put on the command line

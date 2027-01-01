@@ -333,13 +333,14 @@ A draft is what the editor had in its buffer when it stopped without storing
 anything: `Ctrl+C`, a `SIGTERM`, a save the database refused, a crash. It
 exists so that the next edit of that task can offer the text back.
 
-**Where.** One file per task, next to the database: `editor-task-3.draft`,
-`editor-new-task.draft`. `$RUSK_DB` falls back to `./.rusk/` when not set
-(see [STORAGE.md](STORAGE.md#database-location)). For an http(s) or ssh
-database there is no local directory to use, so the drafts go to
+**Where.** One file per task, next to the database and with its name:
+`editor-tasks.json-task-3.draft`, `editor-tasks.json-new-task.draft`.
+`$RUSK_DB` falls back to `./.rusk/` when not set (see
+[STORAGE.md](STORAGE.md#database-location)). For an http(s) or ssh database
+there is no local directory to use, so the drafts go to
 `$XDG_RUNTIME_DIR/rusk`, or `<temp>/rusk-<uid>` when there is no runtime
-directory. That directory is created `0700`, never a `/tmp/rusk` shared with
-everyone on the machine.
+directory, with a hash of the address for the name. That directory is created
+`0700`, never a `/tmp/rusk` shared with everyone on the machine.
 
 **When.** Every ~3 seconds while the buffer differs from the stored task, and
 once more whenever the editor stops with something unsaved in it.
@@ -395,14 +396,14 @@ Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and…”)? [y
   left over from a task that has since been deleted is never offered for the
   **new** task that reused its id, nor one typed before the task was changed
   (by `rusk edit 3 -d tomorrow`, say). Such a draft is kept as
-  `editor-task-3.old-1.draft`, and rusk says so.
+  `editor-tasks.json-task-3.old-1.draft`, and rusk says so.
 - `rusk add -d <date>` keeps its date when a draft is restored. The draft
   holds text, not a due date, so the date is put back in front unless the
   draft already begins with one. A draft that begins with `_` (no date) gets
   the date in its place, and the words after it stay text.
 - A draft that cannot be read is not thrown away. It is kept as
-  `editor-task-3.draft.corrupt` and rusk says where it went, because the
-  text inside it may still be readable by a human.
+  `editor-tasks.json-task-3.draft.corrupt` and rusk says where it went,
+  because the text inside it may still be readable by a human.
 
 ## Task date header
 

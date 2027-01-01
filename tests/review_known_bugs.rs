@@ -3148,7 +3148,7 @@ fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
                 return;
             };
             assert_eq!(run.code, Some(code), "{how}, in {what}");
-            let draft = fs::read_to_string(sb.db_dir().join("editor-task-1.draft")).unwrap();
+            let draft = fs::read_to_string(sb.db_dir().join("editor-tasks.json-task-1.draft")).unwrap();
             assert!(draft.contains("typed at one"), "{how}, in {what}: {draft}");
         }
     }
@@ -5599,7 +5599,7 @@ fn r24_a_restored_draft_takes_the_date_of_the_command_line() {
         "text": "_ tomorrow call",
         "timestamp": "2026-09-27T10:00:00+00:00",
     });
-    std::fs::write(sb.db_dir().join("editor-new-task.draft"), draft.to_string()).unwrap();
+    std::fs::write(sb.db_dir().join("editor-tasks.json-new-task.draft"), draft.to_string()).unwrap();
     let steps: &[(u64, &[u8])] = &[(150, b"y"), (800, CTRL_S)];
     let Some(run) = sb.in_pty(&["add", "-d", "01-01-2027"], b"Restore unsaved draft", steps, false) else {
         return;

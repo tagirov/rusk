@@ -678,7 +678,7 @@ fn the_text_of_a_refused_edit_is_offered_again() {
     assert!(run.saw("“typed alpha”)?".as_bytes()), "{}", String::from_utf8_lossy(&run.screen));
     let said = rusk::cli::HandlerCLI::strip_ansi_codes(&run.after_editor()).replace("\r\n", "\n");
     assert_eq!(said, "Edited: 1\n    typed alpha\nEdited date: 1\n");
-    assert!(!sb.db_dir().join("editor-task-1.draft").exists());
+    assert!(!sb.db_dir().join("editor-tasks.json-task-1.draft").exists());
 }
 
 /// There is no command to run again for a task that is gone: the report
@@ -713,12 +713,12 @@ fn a_draft_of_an_earlier_text_is_kept_aside() {
     assert_eq!(run.code, Some(130), "{}", String::from_utf8_lossy(&run.screen));
     sb.cmd().args(["edit", "1", "-d", "01-01-2030"]).output().unwrap();
     let run = sb.in_pty(&["edit", "1"], b"\x1b[?1049h", &[(400, ESC)], false).unwrap();
-    let kept = sb.db_dir().join("editor-task-1.old-1.draft");
+    let kept = sb.db_dir().join("editor-tasks.json-task-1.old-1.draft");
     assert!(std::fs::read_to_string(&kept).unwrap().contains("typed alpha"));
     let said = String::from_utf8_lossy(&run.screen).replace("\r\n", "\n");
     assert!(said.contains("another text than the task has now"), "{said}");
-    assert!(said.contains("editor-task-1.old-1.draft"), "{said}");
-    assert!(!sb.db_dir().join("editor-task-1.draft").exists());
+    assert!(said.contains("editor-tasks.json-task-1.old-1.draft"), "{said}");
+    assert!(!sb.db_dir().join("editor-tasks.json-task-1.draft").exists());
 }
 
 /// A buffer that differs from the task by nothing that is stored leaves no
@@ -733,7 +733,7 @@ fn an_unchanged_task_keeps_no_draft() {
             return;
         };
         assert_eq!((screen.as_str(), code), ("Unchanged: 1\n", 0));
-        assert!(!sb.db_dir().join("editor-task-1.draft").exists(), "{keys:?}");
+        assert!(!sb.db_dir().join("editor-tasks.json-task-1.draft").exists(), "{keys:?}");
         assert_eq!(sb.read_db(), DATED_DB);
     }
 }
@@ -758,7 +758,7 @@ fn a_new_task_without_a_text_keeps_no_draft() {
         };
         let said = rusk::cli::HandlerCLI::strip_ansi_codes(&run.after_editor());
         assert_eq!((said.as_str(), run.code), answer, "{args:?}");
-        assert!(!sb.db_dir().join("editor-new-task.draft").exists(), "{args:?}");
+        assert!(!sb.db_dir().join("editor-tasks.json-new-task.draft").exists(), "{args:?}");
         assert!(!sb.db_path().exists(), "{args:?}");
     }
 }
@@ -774,7 +774,7 @@ fn a_declined_draft_is_echoed() {
         "text": "left behind",
         "timestamp": "2026-09-27T10:00:00+00:00",
     });
-    std::fs::write(sb.db_dir().join("editor-new-task.draft"), draft.to_string()).unwrap();
+    std::fs::write(sb.db_dir().join("editor-tasks.json-new-task.draft"), draft.to_string()).unwrap();
     let steps: &[(u64, &[u8])] = &[(400, b"x"), (800, b"new"), (400, CTRL_S)];
     let Some(run) = sb.in_pty(&["add"], b"y/N", steps, false) else {
         return;

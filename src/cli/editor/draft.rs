@@ -5,8 +5,8 @@
 //! crash. It exists so that the next `rusk edit 1` can offer the text back,
 //! and everything here follows from that one job:
 //!
-//! * one file per task, named after it, so editing task 2 cannot overwrite
-//!   the draft of task 1;
+//! * one file per task, named after it and its database, so editing task 2
+//!   cannot overwrite the draft of task 1, nor task 1 of another list;
 //! * the file lives where only its owner can read it — next to the
 //!   database, or, for a remote database, in a private directory of this
 //!   user's, never in a `/tmp/rusk` everyone shares;
@@ -150,15 +150,47 @@ pub fn dir_for(local: Option<&Path>) -> Result<PathBuf> {
     crate::scratch::private_dir().context("no place for the drafts")
 }
 
-/// One file per task: `editor-task-3.draft`. The key is rusk's own
-/// (`new-task`, `task-<id>`), but it is spelled out defensively anyway — a
-/// draft file name is never allowed to reach outside its directory.
-pub fn path_for(dir: &Path, key: &str) -> PathBuf {
+/// What tells the drafts of a database from those of the others that keep
+/// theirs in the same directory: its file name, or a hash of it where that
+/// leaves no room for the rest (a name has 255 bytes at the most, a temp file
+/// adds to it as well); for a remote one a hash of its address.
+pub fn name_of(db: &crate::backend::Backend) -> String {
+    let Some(path) = db.local_path() else {
+        return crate::revision::text_revision(&db.describe());
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.len() > 150 { crate::revision::text_revision(&name) } else { name.into_owned() }
+}
+
+/// One file per task of a database (see [`name_of`]):
+/// `editor-tasks.json-task-3.draft`. The key is rusk's own (`new-task`,
+/// `task-<id>`), but it is spelled out defensively anyway — a draft file name
+/// is never allowed to reach outside its directory.
+pub fn path_for(dir: &Path, db: &str, key: &str) -> PathBuf {
     let safe: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    dir.join(format!("editor-{safe}.draft"))
+    dir.join(format!("editor-{db}-{safe}.draft"))
+}
+
+/// What a draft file holds.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Draft {
+    key: String,
+    #[serde(default)]
+    base: String,
+    text: String,
+    #[serde(default)]
+    timestamp: String,
+}
+
+impl Draft {
+    /// Whether it is this task's, and the task's text still what the draft was
+    /// typed against: the id may have been reused, or the task edited elsewhere.
+    fn belongs_to(&self, slot: &Slot) -> bool {
+        self.key == slot.key && self.base == slot.base
+    }
 }
 
 pub fn write(slot: &Slot, text: &str) -> Result<()> {
@@ -166,12 +198,12 @@ pub fn write(slot: &Slot, text: &str) -> Result<()> {
         // What fails here fails the write below, which says so.
         let _ = crate::scratch::create_private_dir(parent);
     }
-    let payload = serde_json::json!({
-        "key": slot.key,
-        "base": slot.base,
-        "text": text,
-        "timestamp": chrono::Local::now().to_rfc3339(),
-    });
+    let payload = Draft {
+        key: slot.key.clone(),
+        base: slot.base.clone(),
+        text: text.to_string(),
+        timestamp: chrono::Local::now().to_rfc3339(),
+    };
     // Atomic and owner-only: an autosave interrupted half-way must not
     // destroy the previous draft, and the text is as private as it gets.
     crate::atomic::replace_aux_file(
@@ -216,21 +248,13 @@ impl Saved {
 /// that cannot be parsed, as the text inside may still be readable, and one
 /// that was typed against another text.
 pub fn read(slot: &Slot) -> Option<Saved> {
+    take_over_unnamed(slot);
     let raw = std::fs::read(&slot.path).ok()?;
-    let corrupt = || {
+    let Ok(draft) = serde_json::from_slice::<Draft>(&raw) else {
         keep_aside(&slot.path, &slot.path.with_extension("draft.corrupt"), "could not be read");
-        None
+        return None;
     };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
-        return corrupt();
-    };
-    let field = |name: &str| value.get(name).and_then(|v| v.as_str());
-    let (Some(key), Some(text)) = (field("key"), field("text")) else {
-        return corrupt();
-    };
-    // Not this task's, or this task's text is no longer what the draft was
-    // typed against — the id was reused, or the task was edited elsewhere.
-    if key != slot.key || field("base").unwrap_or_default() != slot.base {
+    if !draft.belongs_to(slot) {
         let free = (1..)
             .map(|n| slot.path.with_extension(format!("old-{n}.draft")))
             .find(|path| path.symlink_metadata().is_err())?;
@@ -238,11 +262,23 @@ pub fn read(slot: &Slot) -> Option<Saved> {
         return None;
     }
     Some(Saved {
-        text: text.to_string(),
-        saved_at: field("timestamp")
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        text: draft.text,
+        saved_at: chrono::DateTime::parse_from_rfc3339(&draft.timestamp)
+            .ok()
             .map(|t| t.with_timezone(&chrono::Local)),
     })
+}
+
+/// An older rusk left a draft without the database in its name. The one that
+/// belongs to `slot` gets its name now. Any other stays as it is: it may be
+/// that of another database in the directory.
+fn take_over_unnamed(slot: &Slot) {
+    let unnamed = slot.path.with_file_name(format!("editor-{}.draft", slot.key));
+    let belongs = std::fs::read(&unnamed)
+        .is_ok_and(|raw| serde_json::from_slice::<Draft>(&raw).is_ok_and(|draft| draft.belongs_to(slot)));
+    if belongs && !slot.path.exists() {
+        let _ = std::fs::rename(&unnamed, &slot.path);
+    }
 }
 
 fn keep_aside(path: &Path, kept: &Path, why: &str) {
@@ -260,7 +296,7 @@ mod tests {
 
     fn slot(dir: &Path, key: &str, base: &str) -> Slot {
         Slot {
-            path: path_for(dir, key),
+            path: path_for(dir, "tasks.json", key),
             key: key.to_string(),
             base: base_of(base),
         }
@@ -299,7 +335,7 @@ mod tests {
             // ...nor left where the editor of the new task writes and removes
             // its own, whatever is kept there already.
             assert!(!old.path.exists());
-            let kept = dir.path().join(format!("editor-task-1.old-{n}.draft"));
+            let kept = dir.path().join(format!("editor-tasks.json-task-1.old-{n}.draft"));
             assert!(std::fs::read_to_string(&kept).unwrap().contains(&typed), "{}", kept.display());
         }
         write(&old, "draft 3").unwrap();
@@ -317,9 +353,45 @@ mod tests {
             std::fs::write(&slot.path, broken).unwrap();
             assert!(read(&slot).is_none());
             assert!(!slot.path.exists());
-            let kept = std::fs::read(dir.path().join("editor-new-task.draft.corrupt")).unwrap();
+            let kept = std::fs::read(dir.path().join("editor-tasks.json-new-task.draft.corrupt")).unwrap();
             assert_eq!(kept, broken);
         }
+    }
+
+    /// Two lists in one directory, or on two servers, had one file for the
+    /// drafts of their task 1: each editor wrote over and removed the other's.
+    #[test]
+    fn every_database_has_drafts_of_its_own() {
+        let name = |db: &str| name_of(&crate::backend::Backend::parse(db).unwrap());
+        assert_eq!(name("/lists/work.json"), "work.json");
+        assert_eq!(name("/lists/"), "tasks.json");
+        assert_ne!(name("/lists/home.json"), name("/lists/work.json"));
+        let long = |end: &str| name(&format!("/lists/{}{end}.json", "x".repeat(200)));
+        assert_ne!(long("1"), long("2"));
+        assert!(long("1").len() < 20, "{}", long("1"));
+        #[cfg(feature = "backend-ssh")]
+        {
+            let (one, two) = (name("me@one:/srv/tasks.json"), name("me@two:/srv/tasks.json"));
+            assert_ne!(one, two);
+            assert!(one.bytes().all(|b| b.is_ascii_hexdigit()), "{one}");
+        }
+    }
+
+    /// A draft that an older rusk has left is offered by its database, and left
+    /// alone by another one of the directory.
+    #[test]
+    fn a_draft_without_a_database_in_its_name_finds_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = slot(dir.path(), "task-1", "quarterly report");
+        let unnamed = dir.path().join("editor-task-1.draft");
+        write(&Slot { path: unnamed.clone(), ..mine.clone() }, "typed").unwrap();
+
+        let other = Slot { path: path_for(dir.path(), "home.json", "task-1"), ..slot(dir.path(), "task-1", "plants") };
+        assert!(read(&other).is_none());
+        assert!(unnamed.exists() && !other.path.exists());
+
+        assert_eq!(read(&mine).map(|draft| draft.text).as_deref(), Some("typed"));
+        assert!(!unnamed.exists() && mine.path.exists());
     }
 
     /// REVIEW №160: a buffer the user cleared is an edit, not "nothing
@@ -413,7 +485,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["editor-new-task.draft", "witness"]);
+        assert_eq!(names, ["editor-tasks.json-new-task.draft", "witness"]);
     }
 
     /// REVIEW №48: the drafts of a remote database go somewhere only this
@@ -453,7 +525,7 @@ mod tests {
 
     #[test]
     fn a_key_never_names_a_file_outside_its_directory() {
-        let path = path_for(Path::new("/drafts"), "../../etc/passwd");
+        let path = path_for(Path::new("/drafts"), "tasks.json", "../../etc/passwd");
         assert_eq!(path.parent().unwrap(), Path::new("/drafts"));
     }
 

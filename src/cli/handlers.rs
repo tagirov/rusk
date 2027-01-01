@@ -65,13 +65,14 @@ impl HandlerCLI {
     }
 
     /// The draft slot of one task, in the directory the drafts of this
-    /// database belong in.
+    /// database belong in, by a name that tells them from those of another.
     #[cfg(feature = "interactive")]
     fn draft_slot(key: &str, base: &str) -> Result<super::editor::draft::Slot> {
         use super::editor::draft;
         let dir = draft::dir_for(TaskManager::local_db_dir().as_deref())?;
+        let db = draft::name_of(&crate::backend::Backend::resolve()?);
         Ok(draft::Slot {
-            path: draft::path_for(&dir, key),
+            path: draft::path_for(&dir, &db, key),
             key: key.to_string(),
             base: draft::base_of(base),
         })

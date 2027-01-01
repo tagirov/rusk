@@ -326,8 +326,8 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
   `WAYLAND_DISPLAY`, so the editor never reaches the desktop's clipboard;
   on macOS nothing keeps it away, and the tests that copy take turns
   (`CLIPBOARD` in `find_tests.rs`). A draft is put in place as the file the
-  editor writes
-  (`editor-new-task.draft` beside the sandbox database). Pure parts:
+  editor writes (`editor-tasks.json-new-task.draft` beside the sandbox
+  database). Pure parts:
   `src/cli/editor/` (`text_ops`, `state`, `input`) and
   `src/cli/handlers.rs`.
 - **R25**: the config parser in `src/config.rs` (comments, quotes, bytes,

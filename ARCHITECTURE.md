@@ -258,9 +258,10 @@ bracketed paste off, cursor shown.
 
 **Drafts.**
 
-- A draft is one file per task (`editor-task-3.draft`) beside the database,
-  or in `$XDG_RUNTIME_DIR/rusk` / `<temp>/rusk-<uid>` (0700) when the
-  database is remote.
+- A draft is one file per task and database
+  (`editor-tasks.json-task-3.draft`) beside the database, or in
+  `$XDG_RUNTIME_DIR/rusk` / `<temp>/rusk-<uid>` (0700) when the database is
+  remote, with a hash of its address in the name.
 - That `<temp>/rusk-<uid>` (`scratch.rs`: made closed to others, refused
   when it is not the user's own directory) also holds the database of debug
   and test builds, `debug/tasks.json`, and those of the unit tests, since

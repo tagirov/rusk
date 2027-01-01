@@ -15,7 +15,17 @@ use crate::common::{HTTPVersion, Header, Method};
 use crate::util::refined_tcp_stream::{timed_out, Pace};
 use crate::util::RefinedTcpStream;
 use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
-use crate::Request;
+use crate::{Request, StatusCode};
+
+/// rusk: the most a request's head may take, the empty lines before it
+/// included, and the most headers it may have. It is read before anything
+/// is known of who sends it, and kept in memory whole: without a limit one
+/// client could fill that (security review of rusk 1.0.0). A header takes
+/// many times the memory of its bytes, hence the second number. Browsers
+/// send `localhost` the cookies of everything that was ever served there,
+/// hence not less.
+pub(crate) const MAX_HEAD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HEADERS: usize = 100;
 
 /// A ClientConnection is an object that will store a socket to a client
 /// and return Request objects.
@@ -70,6 +80,9 @@ enum ReadError {
     ExpectationFailed(HTTPVersion),
     /// rusk: the request is in an HTTP version the server does not speak
     VersionNotSupported,
+    /// rusk: the head is larger than `MAX_HEAD_BYTES` or `MAX_HEADERS`, and
+    /// the status that says so: 414 in the request line, 431 after it
+    TooLarge(StatusCode, HTTPVersion),
     ReadIoError(IoError),
     /// rusk: nothing came for as long as the connection may stay idle
     Idle,
@@ -129,27 +142,38 @@ impl ClientConnection {
     ///  at the first byte of the new line.
     ///
     /// rusk: `first` is the line's first byte when it has been read
-    /// already (see `read`).
-    fn read_next_line(&mut self, first: Option<u8>) -> IoResult<AsciiString> {
+    /// already (see `read`), `left` what the head may still take: a line
+    /// that does not end within it is `None`.
+    fn read_next_line(
+        &mut self,
+        first: Option<u8>,
+        left: &mut usize,
+    ) -> IoResult<Option<AsciiString>> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
 
         if let Some(byte) = first {
             prev_byte_was_cr = byte == b'\r';
             buf.push(byte);
+            *left -= 1;
         }
 
         loop {
+            if *left == 0 {
+                return Ok(None);
+            }
             let byte = self.next_header_source.by_ref().bytes().next();
 
             let byte = match byte {
                 Some(b) => b?,
                 None => return Err(IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF")),
             };
+            *left -= 1;
 
             if byte == b'\n' && prev_byte_was_cr {
                 buf.pop(); // removing the '\r'
                 return AsciiString::from_ascii(buf)
+                    .map(Some)
                     .map_err(|_| IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII"));
             }
 
@@ -282,12 +306,16 @@ impl ClientConnection {
         // rusk: empty lines before it are ignored (RFC 9112 §2.2: a client
         // may send one after a body; review of R36: it was a `400`, and the
         // end of the connection); they are read under the head's deadline
+        let mut left = MAX_HEAD_BYTES;
         let (method, path, version) = {
-            let mut line = self
-                .read_next_line(Some(first))
-                .map_err(ReadError::ReadIoError)?;
+            let mut next_line = |first| {
+                self.read_next_line(first, &mut left)
+                    .map_err(ReadError::ReadIoError)?
+                    .ok_or(ReadError::TooLarge(StatusCode(414), HTTPVersion(1, 1)))
+            };
+            let mut line = next_line(Some(first))?;
             while line.is_empty() {
-                line = self.read_next_line(None).map_err(ReadError::ReadIoError)?;
+                line = next_line(None)?;
             }
 
             // rusk: a LF alone before the request line is an empty line too,
@@ -320,23 +348,35 @@ impl ClientConnection {
 
         // getting all headers
         let headers = {
+            // rusk: what is wrong with them is answered in a version the
+            // server speaks (it used to be `HTTP/2.0 400`; review of R35)
+            let spoken = version.clone().min(HTTPVersion(1, 1));
+            let too_large = || ReadError::TooLarge(StatusCode(431), spoken.clone());
             let mut headers = Vec::new();
             loop {
-                let line = self.read_next_line(None).map_err(ReadError::ReadIoError)?;
+                let line = self
+                    .read_next_line(None, &mut left)
+                    .map_err(ReadError::ReadIoError)?
+                    .ok_or_else(too_large)?;
 
                 if line.is_empty() {
                     break;
                 };
-                // rusk: in a version the server speaks, as below
-                if has_bare_cr_or_lf(&line) {
-                    return Err(ReadError::WrongHeader(version.min(HTTPVersion(1, 1))));
+                if headers.len() == MAX_HEADERS {
+                    return Err(too_large());
                 }
-                headers.push(match FromStr::from_str(line.as_str().trim()) {
+                if has_bare_cr_or_lf(&line) {
+                    return Err(ReadError::WrongHeader(spoken));
+                }
+                // rusk: as it is, not trimmed first: a line that starts with
+                // a space goes on with the header before it (obs-fold, which
+                // RFC 9112 §5.2 lets a server refuse). Taken for a header of
+                // its own, ` Content-Length: 9` ended the request somewhere
+                // else than for a proxy in front.
+                headers.push(match FromStr::from_str(line.as_str()) {
                     // TODO: remove this conversion
                     Ok(h) => h,
-                    // rusk: answered in a version the server speaks (it
-                    // used to be `HTTP/2.0 400`; review of R35)
-                    _ => return Err(ReadError::WrongHeader(version.min(HTTPVersion(1, 1)))),
+                    _ => return Err(ReadError::WrongHeader(spoken)),
                 });
             }
 
@@ -353,7 +393,7 @@ impl Iterator for ClientConnection {
     /// Blocks until the next Request is available.
     /// Returns None when no new Requests will come from the client.
     fn next(&mut self) -> Option<Request> {
-        use crate::{Response, StatusCode};
+        use crate::Response;
 
         // the client sent a "connection: close" header in this previous request
         //  or is using HTTP 1.0, meaning that no new request will come
@@ -397,6 +437,18 @@ impl Iterator for ClientConnection {
                     response.raw_print(writer, ver, &[], false, None).ok();
                     return None; // we don't know where the next request would start,
                                  // se we have to close
+                }
+
+                // rusk: the head is larger than it may be; written out at
+                // once: the rest of it is not read
+                Err(ReadError::TooLarge(status, ver)) => {
+                    let mut writer = self.sink.next().unwrap();
+                    let response = Response::new_empty(status).closing();
+                    response
+                        .raw_print(writer.by_ref(), ver, &[], false, None)
+                        .ok();
+                    writer.flush().ok();
+                    return None;
                 }
 
                 Err(ReadError::ReadIoError(ref err)) if timed_out(err) => {

@@ -11,12 +11,13 @@ change rusk cannot do without and upstream does not have.
 checksum crates.io gives): `src/`, the licenses and the README, with the manifest stripped of its dev-dependencies. The examples,
 benches and integration tests are left out. MIT OR Apache-2.0.
 
-Four changes, each marked `rusk:` in the code:
+Five changes, each marked `rusk:` in the code:
 
 1. [Limits: timeout, pace, connections](#1-limits-timeout-pace-connections)
 2. [Chunked bodies](#2-chunked-bodies)
 3. [An answer says what becomes of the connection](#3-an-answer-says-what-becomes-of-the-connection)
 4. [Upgrade requests](#4-upgrade-requests)
+5. [The head of a request](#5-the-head-of-a-request)
 
 Until 0.12.0 there were two more, which upstream has had since 0.12.1:
 unread bodies are thrown away through a small buffer
@@ -200,10 +201,29 @@ a `Content-Length` next to it was ignored).
   request.
 - **Tests.** Two in `lib.rs`.
 
+### 5. The head of a request
+
+`src/client.rs`, with `common.rs`.
+
+- **Change.** A head has a limit: 64 KiB (`MAX_HEAD_BYTES`) and 100 headers
+  (`MAX_HEADERS`).
+  - A request line that goes past it is answered `414`, anything after the
+    request line `431`, and the connection ends, as its next request cannot be
+    found.
+  - A header line is read as it came, without its spaces cut. So one that
+    starts with a space or a tab, a folded header (obsolete since RFC 7230), is
+    nonsense and gets a `400` (RFC 9112 §5.2). Of a value only spaces and tabs
+    are cut, not every kind of white space there is.
+- **Upstream** keeps a head in memory until it ends, however long it is: with
+  requests that need no token a client could fill the memory of the server. It
+  took the rest of a folded header for a header of its own, where a proxy in
+  front may take it for a part of the one before.
+- **Tests.** Two in `lib.rs`.
+
 ### Updating
 
 Unpack the new crate, apply the changes (`git diff` of the vendored tree
 against the crate shows exactly what they are), run its unit tests with
 `cargo test -p tiny_http --lib` (the doc-tests need dev-dependencies that
 are not vendored), then rusk's. Drop the directory and the `[patch]` entry
-once upstream has all four.
+once upstream has all five.

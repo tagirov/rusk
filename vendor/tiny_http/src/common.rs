@@ -222,9 +222,11 @@ impl FromStr for Header {
         let mut elems = input.splitn(2, ':');
 
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;
+        // rusk: only what HTTP allows around a value (RFC 9110 §5.6.3); `trim`
+        // also took a form feed away, which a proxy in front leaves there
         let value = elems
             .next()
-            .map(str::trim)
+            .map(|v| v.trim_matches(|c| c == ' ' || c == '\t'))
             .filter(|v| is_valid_field_value(v.as_bytes()))
             .and_then(|v| AsciiString::from_ascii(v).ok())
             .ok_or(())?;

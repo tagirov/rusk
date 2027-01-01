@@ -682,6 +682,7 @@ impl Drop for Server {
 #[cfg(test)]
 mod limits {
     use super::{ConfigListenAddr, HTTPVersion, Limits, Response, Server, ServerConfig};
+    use crate::client::{MAX_HEADERS, MAX_HEAD_BYTES};
     use crate::util::refined_tcp_stream::timed_out;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpStream};
@@ -827,6 +828,106 @@ mod limits {
             .recv_timeout(Duration::from_millis(100))
             .unwrap()
             .is_none());
+        assert_no_connection_left(&server);
+    }
+
+    /// A head takes no more than `MAX_HEAD_BYTES`, and has no more than
+    /// `MAX_HEADERS`: one without an end is answered and the connection
+    /// ends, long before the timeout; the largest allowed is served.
+    /// (Security review of rusk 1.0.0: one client could fill the memory,
+    /// before anything was known of it.)
+    #[test]
+    fn a_head_without_an_end_is_refused() {
+        let (server, addr) = serve_within(Limits {
+            timeout: Some(Duration::from_secs(30)),
+            ..Limits::default()
+        });
+        // Up to the last byte that is read: nothing is left that would reset
+        // the connection under the answer.
+        let filled = |start: &str, end: &str| {
+            let fill = MAX_HEAD_BYTES - start.len() - end.len();
+            format!("{}{}{}", start, "a".repeat(fill), end)
+        };
+        let headers = |n: usize| format!("GET /many HTTP/1.1\r\n{}", "a:\r\n".repeat(n));
+        for (sent, status) in [
+            (filled("GET /", ""), "HTTP/1.1 414"),
+            (filled("GET / HTTP/1.1\r\nX: ", ""), "HTTP/1.1 431"),
+            (filled("GET / HTTP/1.0\r\n", ""), "HTTP/1.0 431"),
+            ("\r\n".repeat(MAX_HEAD_BYTES / 2), "HTTP/1.1 414"),
+            (headers(MAX_HEADERS + 1), "HTTP/1.1 431"),
+        ] {
+            let mut http = client(addr);
+            http.write_all(sent.as_bytes()).unwrap();
+            let answer = rest_of(&mut http);
+            assert!(
+                answer.starts_with(status) && says_close(&answer),
+                "{:?}...: {}",
+                &sent[..20],
+                answer
+            );
+        }
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+
+        // Each head of a connection has all of it again.
+        let mut http = client(addr);
+        for sent in [
+            filled("GET / HTTP/1.1\r\nX: ", "\r\n\r\n"),
+            headers(MAX_HEADERS) + "\r\n",
+            filled("GET /", " HTTP/1.1\r\n\r\n"),
+        ] {
+            http.write_all(sent.as_bytes()).unwrap();
+            next_request(&server)
+                .respond(Response::from_string("hi"))
+                .unwrap();
+            assert!(up_to(&mut http, "hi").starts_with("HTTP/1.1 200"));
+        }
+        drop(http);
+        assert_no_connection_left(&server);
+    }
+
+    /// A line that starts with a space goes on with the header before it
+    /// (obs-fold), and around a value only spaces and tabs are allowed:
+    /// what a proxy in front may have taken for part of another header is
+    /// no header here (RFC 9112 §5.2; the crate as published trimmed the
+    /// line first, and ` Content-Length: 9` counted).
+    #[test]
+    fn a_folded_header_is_no_header_of_its_own() {
+        let (server, addr) = serve_within(timeout_only());
+        for line in [
+            " Transfer-Encoding: chunked",
+            "\tContent-Length: 3",
+            "\x0bContent-Length: 3",
+            "Transfer-Encoding: \x0cchunked",
+            "Transfer-Encoding: chunked\x0b",
+            " ",
+        ] {
+            let mut http = client(addr);
+            write!(http, "POST / HTTP/1.1\r\nHost: x\r\nX-Note: a\r\n{}\r\n\r\n", line).unwrap();
+            let answer = rest_of(&mut http);
+            assert!(
+                answer.starts_with("HTTP/1.1 400") && says_close(&answer),
+                "{:?}: {}",
+                line,
+                answer
+            );
+        }
+        assert!(server
+            .recv_timeout(Duration::from_millis(100))
+            .unwrap()
+            .is_none());
+
+        let mut http = client(addr);
+        http.write_all(b"GET / HTTP/1.1\r\nX-Empty:\r\nX-Note: \t a b \t\r\n\r\n")
+            .unwrap();
+        let request = next_request(&server);
+        let values: Vec<_> = request.headers().iter().map(|h| h.value.as_str()).collect();
+        assert_eq!(values, ["", "a b"]);
+        request.respond(Response::from_string("hi")).unwrap();
+        up_to(&mut http, "hi");
+        drop(http);
         assert_no_connection_left(&server);
     }
 

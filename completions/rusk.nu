@@ -270,18 +270,20 @@ def is-number [str: string] {
 
 # True if the text would not come back as it is when put on the command line
 # bare: a special character — | ; & > < ( ) [ ] { } $ " ' ` \ * ? ~ # @ ! % ^ = + - / : ,
-# — a control character, or any whitespace but single spaces between words
+# — a control character, any whitespace but single spaces between words, or a
+# word of three or more dots, which is ../.. to Nushell
 def needs-quotes [text: string] {
   let special_chars = ["|", ";", "&", ">", "<", "(", ")", "[", "]", "{", "}", "$", '"', "'", "`", "\\", "*", "?", "~", "#", "@", "!", "%", "^", "=", "+", "-", "/", ":", ","]
   let chars = ($text | split chars)
   (($chars | any {|char| $char in $special_chars})
-    or ($text =~ '[[:cntrl:]]|  |^ | $'))
+    or ($text =~ '[[:cntrl:]]|  |^ | $|(^| )\.{3,}( |$)'))
 }
 
 # Wrap text in quotes if it contains special characters. Single quotes take
 # every character as it is but ' itself; a text with one goes into a raw
 # string r#'...'#, which ends at the first ' followed by its hashes, so it
-# gets one # more than the longest run of them after a ' in the text
+# gets one # more than the longest run of them after a ' in the text. The '
+# that opens it counts as well, for a text that begins with #
 def quote-if-needed [text: string] {
   if not (needs-quotes $text) {
     return $text
@@ -290,7 +292,7 @@ def quote-if-needed [text: string] {
     return $"'($text)'"
   }
   mut hashes = "#"
-  while ($text | str contains $"'($hashes)") {
+  while ($"'($text)" | str contains $"'($hashes)") {
     $hashes = $hashes + "#"
   }
   $"r($hashes)'($text)'($hashes)"

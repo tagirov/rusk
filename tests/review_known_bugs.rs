@@ -4300,6 +4300,11 @@ const R11_TEXTS: &[&str] = &[
     "$HOME\n~ and 'both' \"quotes\"",
     "a trailing back\\slash and $HOME\\",
     "~",
+    // A word of dots is a path to Nushell, and so many # open a raw string.
+    "wait ... then go",
+    "....",
+    "#42 can't reproduce",
+    "##a '# b",
 ];
 
 /// A fake `rusk` first on PATH: `list --for-completion-lines` prints what the

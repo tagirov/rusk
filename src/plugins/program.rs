@@ -281,6 +281,11 @@ impl Program {
         if crate::output::colors().off_by_user {
             cmd.env("NO_COLOR", "1");
         }
+        // cmd.exe, which runs a `.cmd`, looks for the program it names (the
+        // `python` of a wrapper) in the current directory before PATH. What a
+        // plugin runs does not depend on where the user is, see `find`.
+        #[cfg(windows)]
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
         cmd
     }
 

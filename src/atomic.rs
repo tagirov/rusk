@@ -1119,9 +1119,12 @@ fn parse_temp_name<'a>(candidate: &'a OsStr, name: &OsStr) -> Option<(u64, &'a s
         .strip_prefix(name.as_encoded_bytes())?
         .strip_prefix(b".")?;
     let (hex, suffix) = std::str::from_utf8(rest).ok()?.split_once('.')?;
-    let is_hex = hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    let id = is_hex.then(|| u64::from_str_radix(hex, 16).ok())??;
+    let id = is_temp_id(hex).then(|| u64::from_str_radix(hex, 16).ok())??;
     Some((id, suffix))
+}
+
+fn is_temp_id(hex: &str) -> bool {
+    hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_temp_name_of(candidate: &OsStr, name: &OsStr) -> bool {
@@ -1164,6 +1167,39 @@ fn parse_claim(candidate: &OsStr, name: &OsStr) -> Option<ClaimFile> {
     Some(ClaimFile { id, unlocked, part })
 }
 
+/// The id in the name of the directory that a save over ssh works in, next to
+/// the database: `.rusk.<id>` (see `transport::ssh_write_command`).
+fn parse_work_dir(candidate: &OsStr) -> Option<&str> {
+    let id = candidate.to_str()?.strip_prefix(".rusk.")?;
+    is_temp_id(id).then_some(id)
+}
+
+/// Removes such a directory, and what the save had in it of the database whose
+/// `.backup` is called `name`. By its descriptor: whoever may write next to the
+/// database can put a link to another directory in its place.
+#[cfg(unix)]
+fn remove_work_dir(path: &Path, id: &str, name: &OsStr) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    let Ok(dir) = options.open(path) else {
+        return;
+    };
+    let database = name.as_bytes().strip_suffix(b".backup").unwrap_or(name.as_bytes());
+    let temp = [database, format!(".{id}.{UNLOCKED_TEMP}").as_bytes()].concat();
+    for file in [name.as_bytes(), &temp] {
+        if let Ok(file) = std::ffi::CString::new(file) {
+            // SAFETY: an open descriptor, and a string with its zero.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), file.as_ptr(), 0) };
+        }
+    }
+    let _ = fs::remove_dir(path);
+}
+
+#[cfg(not(unix))]
+fn remove_work_dir(_: &Path, _: &str, _: &OsStr) {}
+
 /// Unique temp names are never reused, so what a killed process left
 /// behind would stay forever. Best effort, and only files old enough that
 /// no running write can still own them. Ages are measured against the
@@ -1177,7 +1213,9 @@ fn remove_stale_temps(dir: &Path, name: &OsStr, just_written: &Path) {
         return;
     };
     for entry in entries.flatten() {
-        if !is_temp_name_of(&entry.file_name(), name) {
+        let file_name = entry.file_name();
+        let work_dir = parse_work_dir(&file_name);
+        if work_dir.is_none() && !is_temp_name_of(&file_name, name) {
             continue;
         }
         // DirEntry::metadata does not follow symlinks.
@@ -1187,8 +1225,12 @@ fn remove_stale_temps(dir: &Path, name: &OsStr, just_written: &Path) {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > STALE_TEMP_AGE);
-        if stale {
-            let _ = fs::remove_file(entry.path());
+        match work_dir {
+            _ if !stale => {}
+            Some(id) => remove_work_dir(&entry.path(), id, name),
+            None => {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -1693,6 +1735,50 @@ pub(crate) mod tests {
                 "tasks.json.backup.00000000000000bb.tmp"
             ]
         );
+    }
+
+    /// What a save over ssh works in, when it is killed: a directory with its
+    /// temp file or the `.backup` in it. Nothing else in there is rusk's.
+    #[test]
+    #[cfg(unix)]
+    fn the_directory_of_a_killed_save_over_ssh_is_removed_once_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_ago = SystemTime::now() - 2 * STALE_TEMP_AGE;
+        let make = |name: &str, files: &[&str], old: bool| {
+            let work = dir.path().join(name);
+            fs::create_dir(&work).unwrap();
+            for file in files {
+                fs::write(work.join(file), "half a list").unwrap();
+            }
+            if old {
+                File::open(&work).unwrap().set_modified(long_ago).unwrap();
+            }
+        };
+        let temp = "tasks.json.00000000000000aa.unlocked.tmp";
+        make(".rusk.00000000000000aa", &["tasks.json.backup", temp], true);
+        make(".rusk.00000000000000bb", &["tasks.json.backup"], false);
+        make(".rusk.00000000000000cc", &["tasks.json.backup", "other.json.backup"], true);
+        make(".rusk.notes", &["tasks.json.backup"], true);
+        // A link in its place: what it points at is not touched.
+        make("elsewhere", &["tasks.json.backup"], true);
+        std::os::unix::fs::symlink("elsewhere", dir.path().join(".rusk.00000000000000dd")).unwrap();
+        remove_work_dir(&dir.path().join(".rusk.00000000000000dd"), "00000000000000dd", OsStr::new("tasks.json.backup"));
+
+        replace_aux_file(&dir.path().join("tasks.json.backup"), b"new", Mode::Keep).unwrap();
+
+        assert_eq!(
+            names_in(dir.path()),
+            [
+                ".rusk.00000000000000bb",
+                ".rusk.00000000000000cc",
+                ".rusk.00000000000000dd",
+                ".rusk.notes",
+                "elsewhere",
+                "tasks.json.backup"
+            ]
+        );
+        assert_eq!(names_in(&dir.path().join(".rusk.00000000000000cc")), ["other.json.backup"]);
+        assert_eq!(names_in(&dir.path().join("elsewhere")), ["tasks.json.backup"]);
     }
 
     /// The only complete copy of a save that failed half-way must outlive

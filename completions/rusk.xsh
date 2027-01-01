@@ -306,6 +306,7 @@ def _rusk_candidates(before, cur, assigned):
 def _rusk_complete(context):
     """Completion for the command `rusk`"""
     import re
+    from xonsh.built_ins import XSH
     from xonsh.completers.tools import RichCompletion
     from xonsh.tools import expand_path
 
@@ -340,7 +341,9 @@ def _rusk_complete(context):
         # `rusk edit <id><TAB>`: the id with the text of the task after it. A
         # text that starts with `-` would be read as options: after `--` rusk
         # takes it as text.
-        text = _rusk_task_text(cur, assigned)
+        # An alias called rusk may pick another database: then no text, as it
+        # has to be the one that the line changes.
+        text = None if "rusk" in XSH.aliases else _rusk_task_text(cur, assigned)
         if text:
             dashes = "-- " if text.startswith("-") else ""
             shown = "".join(c if c.isprintable() else " " for c in text)

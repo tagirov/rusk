@@ -15,11 +15,6 @@
 #      fpath=(~/.zsh/completions $fpath)
 #      autoload -U compinit && compinit
 
-# Find rusk binary: the program, also when an alias has its name
-_rusk_cmd() {
-    whence -p rusk || echo "rusk"
-}
-
 # True if the text would not come back as it is when put on the command line
 # bare: a shell-special character, or any whitespace but single spaces between
 # words (tabs, line breaks, runs of spaces and spaces at either end).
@@ -56,10 +51,12 @@ _rusk_quote_text() {
 }
 
 # What `rusk list $1` prints, with the RUSK_DB and the RUSK_CONFIG set in front
-# of the command. Its messages are not for the command line: a mistake in the
-# config, or a $1 that an older rusk does not know.
+# of the command. Asked is what the line would run: a function or an alias
+# called rusk may pick another database, and the text of a task has to be the
+# one that the line changes. Its messages are not for the command line: a
+# mistake in the config, or a $1 that an older rusk does not know.
 _rusk_ask_list() {
-    local rusk_cmd=$(_rusk_cmd) word config
+    local word config
     local -a assigned
     for word in ${(z)LBUFFER}; do
         case "$word" in
@@ -72,7 +69,14 @@ _rusk_ask_list() {
                 ;;
         esac
     done
-    env "${assigned[@]}" "$rusk_cmd" list "$1" 2>/dev/null
+    whence rusk >/dev/null || return
+    (
+        # Without arguments it would print them all
+        (( ${#assigned} )) && export "${assigned[@]}"
+        # zsh completes with them off, and puts one in when it reads a line
+        setopt aliases
+        eval 'rusk list "$1"' 2>/dev/null </dev/null
+    )
 }
 
 # Sets REPLY to the text of task $1 from `rusk list --for-completion-lines`; fails

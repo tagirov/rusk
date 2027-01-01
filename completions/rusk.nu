@@ -232,9 +232,11 @@ def ask-rusk-list [flag: string, spans: list<string>] {
 
 # The text of a task from `rusk list --for-completion-lines`. Each task is one line,
 # `<id><TAB><text>`, with backslash, line feed, carriage return and tab
-# escaped in the text as \\, \n, \r and \t
+# escaped in the text as \\, \n, \r and \t. None when rusk is a command of the
+# user's own: it may pick another database, and a module cannot ask it
 def get-task-text [task_id: int, spans: list<string>] {
   try {
+    if (which rusk | get 0?.type?) == "custom" { return null }
     let prefix = ($task_id | into string) + (char tab)
     let listing = (ask-rusk-list "--for-completion-lines" $spans)
     let line = ($listing | split row (char newline) | where {|l| $l | str starts-with $prefix } | get 0?)

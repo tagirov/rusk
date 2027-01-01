@@ -71,6 +71,13 @@ it again to have the commands and flags of the new version completed.
     escaped by fish itself (see [Fish](#fish)).
   - Elvish and Xonsh have strings of their own for what single quotes cannot
     hold (see [Elvish](#elvish) and [Xonsh](#xonsh)).
+- **A `rusk` of your own**: a function or an alias called `rusk` is asked like
+  the program, for the text and for the flags of the list. It may use another
+  database (`rusk() { RUSK_DB=~/work.json command rusk "$@"; }`) or a rusk on
+  another machine (`alias rusk='ssh server rusk'`): the text is the one of the
+  task that the line changes.
+  - nu and Xonsh offer no text then. `rusk edit 1` opens the editor.
+  - Elvish has to be told (see [Elvish](#elvish)).
 
 - **Variables in front of the command**: `RUSK_CONFIG=other.conf rusk list <tab>`
   offers the flags of that config, `RUSK_DB=other.json rusk edit 1<tab>` the
@@ -249,6 +256,13 @@ use rusk
   that needs quotes as `'…'`.
 - Which words fit what is typed is decided by Elvish
   (`$edit:completion:matcher`): by the beginning, unless you changed it.
+- A module does not see the functions of `rc.elv`. If `rusk` is one of them,
+  say so, or `rusk edit 1<tab>` gives the text of the program's database:
+
+  ```elvish
+  fn rusk {|@args| tmp E:RUSK_DB = ~/work.json; e:rusk $@args }
+  set rusk:program~ = $rusk~
+  ```
 
 ### Xonsh
 

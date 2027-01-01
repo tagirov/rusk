@@ -25,10 +25,12 @@
 #   Set-PSReadLineKeyHandler -Key Tab -Function Complete
 #   Set-PSReadLineKeyHandler -Chord 'Ctrl+Spacebar' -Function MenuComplete
 
-# Find rusk binary: the program, also when a function or an alias has its name
+# What a line with `rusk` would run, to ask it: the program by its path, a
+# function or an alias by the name. They may pick another database, and the text
+# of a task has to be the one that the line changes
 function _rusk_get_cmd {
-    $cmd = Get-Command rusk -CommandType Application -TotalCount 1 -ErrorAction SilentlyContinue
-    if ($cmd) {
+    $cmd = Get-Command rusk -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd -and $cmd.CommandType -eq 'Application') {
         return $cmd.Source
     }
     return "rusk"
@@ -182,7 +184,7 @@ function _rusk_ask_list {
             $encoding = [Console]::OutputEncoding
             [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         } catch { $encoding = $null }
-        & (_rusk_get_cmd) list $flag 2>$null
+        & (_rusk_get_cmd) list $flag 2>$null 6>$null
     } catch {
         # No rusk in PATH
     } finally {

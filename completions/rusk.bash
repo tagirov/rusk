@@ -16,11 +16,6 @@
 #      rusk completions show bash | sudo tee /etc/bash_completion.d/rusk > /dev/null
 #      System-wide completions are loaded automatically on bash startup
 
-# Find rusk binary: the program, also when an alias has its name
-_rusk_cmd() {
-    type -P rusk || echo "rusk"
-}
-
 # True if the text would not come back as it is when put on the command line
 # bare: a shell-special character, or any whitespace but single spaces between
 # words (tabs, line breaks, runs of spaces and spaces at either end).
@@ -56,16 +51,18 @@ _rusk_quote_text() {
 }
 
 # What `rusk list $1` prints, with the RUSK_DB set in front of the command (bash
-# itself, at a Tab, leaves the variables out of COMP_LINE). Its messages are not
-# for the command line: a mistake in the config, or a $1 that an older rusk
-# does not know.
+# itself, at a Tab, leaves the variables out of COMP_LINE). Asked is what the
+# line would run: a function or an alias called rusk may pick another database,
+# and the text of a task has to be the one that the line changes. Its messages
+# are not for the command line: a mistake in the config, or a $1 that an older
+# rusk does not know.
 _rusk_ask_list() {
-    local rusk_cmd=$(_rusk_cmd)
-    if [[ "$COMP_LINE" =~ RUSK_DB=([^\ ]+) ]]; then
-        ( export RUSK_DB="${BASH_REMATCH[1]}"; "$rusk_cmd" list "$1" 2>/dev/null )
-    else
-        "$rusk_cmd" list "$1" 2>/dev/null
-    fi
+    type rusk >/dev/null 2>&1 || return
+    (
+        [[ "$COMP_LINE" =~ RUSK_DB=([^\ ]+) ]] && export RUSK_DB="${BASH_REMATCH[1]}"
+        # bash puts in an alias when it reads a line, not when it runs it
+        eval 'rusk list "$1"' 2>/dev/null </dev/null
+    )
 }
 
 # The text of task $1 from `rusk list --for-completion-lines`, quoted for the command

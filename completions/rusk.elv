@@ -162,6 +162,10 @@ fn read-args {|args|
 # What rusk says
 # ============================================================================
 
+# What is asked. A module cannot see that rusk is a function in rc.elv, which may
+# pick another database; `set rusk:program~ = $rusk~` after it tells.
+var program~ = $e:rusk~
+
 # What `rusk list $flag` prints, line by line.
 fn ask-list {|flag|
   var devnull = /dev/null
@@ -169,7 +173,7 @@ fn ask-list {|flag|
     set devnull = NUL
   }
   try {
-    e:rusk list $flag 2>$devnull | from-lines
+    program list $flag 2>$devnull < $devnull | from-lines
   } catch e {
     # No rusk in PATH, a database it cannot read, or an older rusk that does
     # not know $flag: nothing to offer.

@@ -178,10 +178,11 @@ fn single_quoted(word: &str) -> String {
 /// A script that prints, for every case, `<index>\t<candidates, each
 /// followed by \x1f>` on a line of its own. What else a script prints —
 /// on stdout or stderr — reaches the terminal of whoever presses Tab, so
-/// nothing of it is thrown away here.
-fn batch_script(shell: &str, script: &Path, cases: &[Case]) -> String {
+/// nothing of it is thrown away here. The lines `first` are what the user's
+/// own file has: in Elvish they may name the module, `rusk:`, and go after it.
+fn batch_script(shell: &str, script: &Path, first: &str, cases: &[Case]) -> String {
     let script = script.display();
-    let mut out = String::new();
+    let mut out = if shell == "elvish" { String::new() } else { first.to_string() };
     match shell {
         "bash" => {
             out.push_str(&format!("source '{script}'\n"));
@@ -287,8 +288,10 @@ fn batch_script(shell: &str, script: &Path, cases: &[Case]) -> String {
                 "use str\n\
                  var completion: = (ns [&arg-completer=[&]])\n\
                  var edit: = (ns [&completion:=$completion: &complete-filename~={{|cur| put $cur*[nomatch-ok]}} \
-                   &complex-candidate~={{|stem &code-suffix='' &display=''| put $stem}}])\n\
-                 eval (slurp < '{script}') &ns=(ns [&edit:=$edit:])\n\
+                   &complex-candidate~={{|stem &code-suffix='' &display=''| put $stem(str:trim-right $code-suffix ' ')}}])\n\
+                 var rusk: = (ns [&])\n\
+                 eval (slurp < '{script}') &ns=(ns [&edit:=$edit:]) &on-end={{|ns| set rusk: = $ns }}\n\
+                 {first}\
                  fn row {{|i @line| print $i\"\\t\"; $completion:arg-completer[rusk] $@line | \
                    each {{|c| if (str:has-prefix $c $line[-1]) {{ print $c\"\\x1f\" }} }}; echo }}\n",
             ));
@@ -402,8 +405,7 @@ fn wrong_answers_after(
     path: &[PathBuf],
 ) -> Vec<String> {
     let name = shell.name;
-    let batch = first.to_string()
-        + &batch_script(name, &repository().join("completions").join(shell.script), cases);
+    let batch = batch_script(name, &repository().join("completions").join(shell.script), first, cases);
     // `pwsh -File` takes a file only by its extension on Windows.
     let file = sb.path().join(format!("cases.{}", if name == "pwsh" { "ps1" } else { name }));
     std::fs::write(&file, batch).unwrap();
@@ -653,25 +655,50 @@ fn a_tab_does_not_name_a_config_that_is_not_there() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// `alias rusk='RUSK_DB=… rusk'` in a profile is no program to run.
+/// `rusk` may be a function or an alias of the user's: with another database,
+/// or a rusk on another machine and none here. Enter stores the text that a Tab
+/// has put on the line, so it has to come from where the line goes; a script
+/// that cannot ask there (nu, Xonsh) offers none.
 #[test]
 #[cfg(unix)]
-fn a_rusk_that_is_an_alias_too_is_asked() {
+fn the_rusk_that_the_line_would_run_is_asked() {
+    const ANSWERS: &str =
+        "#!/bin/sh\nname=${0##*/}\ncase $2 in *-lines) printf '1\\ttext of %s\\n' $name;; *) echo --$name;; esac\n";
     in_every_shell(|shell| {
-        let alias = match shell.name {
-            "bash" => "shopt -s expand_aliases\nalias rusk='RUSK_DB=x rusk'\n",
-            "zsh" | "fish" => "alias rusk='RUSK_DB=x rusk'\n",
-            "nu" => "alias rusk = rusk --json\n",
-            "pwsh" => "function rusk { 'not this one' }\n",
-            "elvish" => "fn rusk {|@args| echo 'not this one' }\n",
-            "xonsh" => "aliases['rusk'] = ['echo', 'not this one']\n",
+        let own: &[&str] = match shell.name {
+            "bash" => &["shopt -s expand_aliases\nalias rusk=elsewhere\n", "rusk() { elsewhere \"$@\"; }\n"],
+            "zsh" => &["alias rusk=elsewhere\n", "rusk() { elsewhere \"$@\"; }\n"],
+            "fish" => &["alias rusk=elsewhere\n", "function rusk; elsewhere $argv; end\n"],
+            "nu" => &["def --wrapped rusk [...args] { ^elsewhere ...$args }\n"],
+            "pwsh" => &[
+                "function rusk { Write-Host 'hello'; elsewhere @args }\n",
+                "function mine { elsewhere @args }\nSet-Alias rusk mine\n",
+            ],
+            "elvish" => &["fn rusk {|@args| e:elsewhere $@args }\nset rusk:program~ = $rusk~\n"],
+            "xonsh" => &["aliases['rusk'] = ['elsewhere']\n"],
             _ => unreachable!(),
         };
-        let sb = common::Sandbox::new();
-        sb.add_program("rusk", "#!/bin/sh\necho --one\n");
-        let mut path = vec![sb.programs_dir()];
-        path.extend(path_without_plugins(&[]));
-        wrong_answers_after(alias, shell, &cases("rusk list --o|--one"), &sb, &path)
+        let mut wrong = Vec::new();
+        for program in [true, false] {
+            let sb = common::Sandbox::new();
+            sb.add_program("elsewhere", ANSWERS);
+            if program {
+                sb.add_program("rusk", ANSWERS);
+            }
+            let mut path = vec![sb.programs_dir()];
+            path.extend(path_without_plugins(&["rusk"]));
+            let asked = cases(match shell.name {
+                "fish" => "rusk edit 1 |\"text of elsewhere\"\nrusk list --e|--elsewhere",
+                "nu" | "xonsh" if program => "rusk edit 1|\nrusk list --r|--rusk",
+                "nu" | "xonsh" => "rusk edit 1|\nrusk list --r|",
+                _ => "rusk edit 1|\"1 text of elsewhere\"\nrusk list --e|--elsewhere",
+            });
+            for first in own {
+                let answers = wrong_answers_after(first, shell, &asked, &sb, &path);
+                wrong.extend(answers.iter().map(|answer| format!("{answer}, after {first:?}, program: {program}")));
+            }
+        }
+        wrong
     });
 }
 

@@ -54,8 +54,13 @@ rusk add x -d tomorrow |-h --help -a --after
 rusk add x -a 1 -d tomorrow |-h --help
 rusk edit |-h --help
 rusk e |-h --help
+# The id under the cursor gets the text of its task.
+rusk edit 1|"1 buy milk"
+rusk e 1|"1 buy milk"
 rusk edit 1 |-h --help -d --date -a --after
 # fish inserts one token per Tab: the id first, then the text on its own.
+rusk edit 1|1|fish
+rusk e 1|1|fish
 rusk edit 1 |"buy milk"|fish
 rusk edit 1 -d tomorrow |-h --help -a --after
 rusk edit 1 -|-h --help -d --date -a --after

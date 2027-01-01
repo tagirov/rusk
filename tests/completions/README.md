@@ -113,6 +113,8 @@ same in all seven shells unless the line names the shells it is for. In short:
   `rusk rm <tab>` give the flags of the command.
 - `rusk edit 1<TAB>` puts the text of task 1 next to its id. fish completes
   the id first and gives the text on the next `<TAB>`, `rusk edit 1 <TAB>`.
+  The text comes from the rusk that the line would run, a function or an
+  alias too (`the_rusk_that_the_line_would_run_is_asked`).
 - `add` and `edit` offer `-d`/`--date` and `-a`/`--after` while they are not
   on the line, given alone or with their value (`--date=X`, `-dX`), and
   after task text (`add`) or an id (`edit`). After `-d`/`--date` + space,

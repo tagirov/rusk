@@ -968,6 +968,14 @@ looking at a snapshot:
   task. `printf %b` (bash, zsh, fish), `[regex]::Unescape` (PowerShell),
   a split at `\\` (nu, Elvish) or `re.sub` (Xonsh) gives the text back. A text with a NUL, which no
   argument can carry, is listed empty and offered nowhere.
+- They ask whatever the name `rusk` stands for, a function or an alias too:
+  it may pick another database, and Enter stores the text that the Tab has
+  put on the line. Aliases are put in when a shell reads a line, hence the
+  `eval` of bash and zsh. A module of nu or Elvish does not see the user's
+  functions, and Xonsh would have to run one in a thread of its own: nu and
+  Xonsh offer no text then, Elvish is told by `$rusk:program~`.
+- A Tab writes nothing: for `--for-completion*` a config that is missing is
+  not made (`config::load`), and the defaults stand for it.
 - After `rusk list` the scripts offer the flags they know and what the hidden
   `rusk list --for-completion-flags` prints: the flags of keywords and of
   programs, one per line, and `--only` with them. It is answered without the

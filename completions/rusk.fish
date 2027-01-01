@@ -15,11 +15,6 @@
 # Utility Functions
 # ============================================================================
 
-# Find rusk binary
-function __rusk_cmd
-    command -v rusk 2>/dev/null; or echo rusk
-end
-
 # Get command line arguments
 function __rusk_get_cmdline
     commandline -opc
@@ -44,12 +39,17 @@ end
 # Task Management Functions
 # ============================================================================
 
-# What `rusk list $argv[1]` prints. Its messages are not for the command line: a
+# What `rusk list $argv[1]` prints. Asked is what the line would run: a function
+# called rusk (an alias is one) may pick another database, and the text of a
+# task has to be the one that the line changes. Behind `command`, `sudo` and
+# the like it is the program. Its messages are not for the command line: a
 # mistake in the config, or an $argv[1] that an older rusk does not know. fish
 # itself complains, past any redirection, of a rusk that is not there.
 function __rusk_ask_list
-    set -l rusk_cmd (__rusk_cmd)
-    type -q $rusk_cmd; and $rusk_cmd list $argv[1] 2>/dev/null
+    set -l rusk rusk
+    status stack-trace | string match -q '*__fish_complete_subcommand*'
+    and set rusk (command -v rusk)
+    type -q $rusk; and $rusk list $argv[1] </dev/null 2>/dev/null
 end
 
 # The text of task $argv[1] from `rusk list --for-completion-lines`, printed as it

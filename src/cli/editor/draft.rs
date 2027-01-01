@@ -60,9 +60,11 @@ impl Slot {
         load(&self.path).is_some_and(|draft| Some(draft.text) == self.text)
     }
 
-    /// Whether `text` is safe in the file.
+    /// Whether `text` is safe in the file, where the next edit finds it: a
+    /// draft that is pinned to another text is not offered.
     pub fn holds(&self, text: &str) -> bool {
-        self.text.as_deref() == Some(text) && self.is_own()
+        self.text.as_deref() == Some(text)
+            && load(&self.path).is_some_and(|draft| draft.belongs_to(self) && draft.text == text)
     }
 }
 

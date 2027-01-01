@@ -1005,6 +1005,12 @@ mod tests {
         let told = report(&slot, "typed text");
         assert!(told.contains("kept as a draft: run `rusk edit 1`"), "{told}");
         assert!(!told.contains("typed text"), "{told}");
+
+        // Nor is one that could not be pinned to what the task is now: the next
+        // edit does not offer it.
+        slot.base = crate::cli::editor::draft::base_of("changed elsewhere");
+        let told = report(&slot, "typed text");
+        assert!(told.contains("could not be kept as a draft") && told.ends_with("\ntyped text"), "{told}");
     }
 
     /// REVIEW №33: a task without a date whose text starts with a word that

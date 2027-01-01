@@ -35,6 +35,11 @@ const PALETTE: [(&str, Color, &str); 16] = [
     ("bright white", Color::BrightWhite, "#ffffff"),
 ];
 
+/// Whether the terminal says that it has truecolor, as `colored` reads it.
+fn has_truecolor() -> bool {
+    std::env::var("COLORTERM").is_ok_and(|value| value == "truecolor" || value == "24bit")
+}
+
 /// A theme color: a named ANSI-16 color (index into [`PALETTE`]), a truecolor
 /// RGB value from `#rrggbb`, the terminal's default foreground, or that
 /// foreground faint (`dim`).
@@ -114,12 +119,30 @@ impl ColorValue {
         }
     }
 
+    /// The color as the terminal can show it: where it does not say that it
+    /// has truecolor, `colored` paints the nearest of the 16 colors, and what
+    /// is painted past `colored` is not to look otherwise.
+    fn shown(self, truecolor: bool) -> Self {
+        let ColorValue::Rgb(r, g, b) = self else {
+            return self;
+        };
+        if truecolor {
+            return self;
+        }
+        let distance = |hex: &str| -> u32 {
+            let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or_default();
+            [(r, 1), (g, 3), (b, 5)].map(|(c, i)| u32::from(c.abs_diff(channel(i))).pow(2)).iter().sum()
+        };
+        let nearest = (0..PALETTE.len()).min_by_key(|&i| distance(PALETTE[i].2)).unwrap_or_default();
+        ColorValue::Named(nearest as u8)
+    }
+
     /// The crossterm color for the editor, which paints past `colored`;
     /// `None` for the terminal default. A named color is its index in the
     /// terminal's palette, as `colored` renders it.
     #[cfg(feature = "interactive")]
     pub fn to_crossterm(self) -> Option<crossterm::style::Color> {
-        match self {
+        match self.shown(has_truecolor()) {
             ColorValue::Named(i) => Some(crossterm::style::Color::AnsiValue(i)),
             ColorValue::Rgb(r, g, b) => Some(crossterm::style::Color::Rgb { r, g, b }),
             ColorValue::Default | ColorValue::Dim => None,
@@ -148,7 +171,7 @@ impl ColorValue {
             AnsiColor::BrightCyan,
             AnsiColor::BrightWhite,
         ];
-        match self {
+        match self.shown(has_truecolor()) {
             ColorValue::Named(i) => Some(Color::Ansi(ANSI[i as usize])),
             ColorValue::Rgb(r, g, b) => Some(Color::Rgb(RgbColor(r, g, b))),
             ColorValue::Default | ColorValue::Dim => None,
@@ -437,7 +460,7 @@ fn apply_setting(
     line: usize,
     warnings: &mut Vec<String>,
 ) {
-    let mut warn = |msg: String| warnings.push(format!("cfg:{line}: {msg}; using default"));
+    let mut warn = |msg: String| warnings.push(format!("cfg:{line}: {msg}; the line is ignored"));
     // Only `keywords` accepts an empty value (`keywords =` clears the list).
     if value.is_empty() && key != "keywords" {
         warn(format!("empty value for '{key}'"));
@@ -673,8 +696,9 @@ const DEFAULT_CONFIG: &str = concat!(
 
 # --- behavior ---
 # rusk_db = default          # database location. A path: the extension picks the format
-#                            # (.json default; .csv, .md, .txt (todo.txt), .ndjson/.jsonl,
-#                            # .ics, .db/.sqlite/.sqlite3 — each needs its build feature).
+#                            # (.json default; .csv, and as far as rusk was built with
+#                            # them .md, .txt (todo.txt), .ndjson/.jsonl, .ics and
+#                            # .db/.sqlite/.sqlite3).
 #                            # Remote: https://host (rusk serve API) or user@host:/path (ssh).
 # Bearer token when rusk_db is an http(s) location:
 # db_token =
@@ -1022,13 +1046,14 @@ mod tests {
 
     #[test]
     fn clap_styles_follow_the_theme() {
-        use clap::builder::styling::{AnsiColor, Color, RgbColor};
+        use clap::builder::styling::{AnsiColor, Color};
         let styles = Theme::default().clap_styles();
         assert_eq!(styles.get_error().get_fg_color(), Some(Color::Ansi(AnsiColor::Red)));
         assert_eq!(styles.get_valid().get_fg_color(), Some(Color::Ansi(AnsiColor::Green)));
         assert_eq!(styles.get_invalid().get_fg_color(), Some(Color::Ansi(AnsiColor::Yellow)));
         let styles = cfg("error = #123456\nwarning = bright_black\n").theme.clap_styles();
-        assert_eq!(styles.get_error().get_fg_color(), Some(Color::Rgb(RgbColor(0x12, 0x34, 0x56))));
+        assert_eq!(styles.get_error().get_fg_color(), ColorValue::Rgb(0x12, 0x34, 0x56).to_anstyle());
+        assert!(styles.get_error().get_fg_color().is_some());
         assert_eq!(styles.get_invalid().get_fg_color(), Some(Color::Ansi(AnsiColor::BrightBlack)));
         // A key at the terminal default leaves clap's own style without a color.
         let plain = Theme { success: ColorValue::Default, ..Theme::default() }.clap_styles();
@@ -1042,8 +1067,36 @@ mod tests {
     fn crossterm_colors() {
         use crossterm::style::Color;
         assert_eq!(ColorValue::Named(9).to_crossterm(), Some(Color::AnsiValue(9)));
-        assert_eq!(ColorValue::Rgb(1, 2, 3).to_crossterm(), Some(Color::Rgb { r: 1, g: 2, b: 3 }));
+        let rgb = ColorValue::Rgb(1, 2, 3).to_crossterm();
+        let nearest = Some(Color::AnsiValue(0));
+        assert_eq!(rgb, if has_truecolor() { Some(Color::Rgb { r: 1, g: 2, b: 3 }) } else { nearest });
         assert_eq!(ColorValue::Default.to_crossterm(), None);
+    }
+
+    /// The editor, the help and the list show a color alike: what `colored`
+    /// makes of it is the measure.
+    #[test]
+    fn without_truecolor_the_nearest_of_the_sixteen_is_shown() {
+        let _colors = crate::cli::tests::force_colors();
+        for (r, g, b, nearest) in [
+            (0xff, 0xa5, 0x00, 3),
+            (1, 2, 3, 0),
+            (0xfa, 0xfa, 0xfa, 15),
+            (0x80, 0x7f, 0x80, 8),
+            (0x10, 0x30, 0xff, 4),
+            (0x70, 0x60, 0xff, 12),
+        ] {
+            let color = ColorValue::Rgb(r, g, b);
+            assert_eq!(color.shown(true), color);
+            assert_eq!(color.shown(false), ColorValue::Named(nearest), "{r} {g} {b}");
+            if !has_truecolor() {
+                let named = ColorValue::Named(nearest);
+                assert_eq!(color.paint("x").to_string(), named.paint("x").to_string(), "{r} {g} {b}");
+            }
+        }
+        for color in [ColorValue::Named(9), ColorValue::Default, ColorValue::Dim] {
+            assert_eq!(color.shown(false), color);
+        }
     }
 
     #[test]
@@ -1203,7 +1256,11 @@ mod tests {
         assert_eq!(outcome.config.theme.error, ColorValue::Named(1));
         assert_eq!(outcome.warnings.len(), 1);
         assert!(outcome.warnings[0].contains("'error'"));
-        assert!(outcome.warnings[0].contains("using default"));
+        assert!(outcome.warnings[0].contains("the line is ignored"));
+        // What an earlier line has set stays.
+        let outcome = parse("error = green\nerror = blu\n");
+        assert_eq!(outcome.config.theme.error, ColorValue::Named(2));
+        assert_eq!(outcome.warnings.len(), 1);
     }
 
     #[test]

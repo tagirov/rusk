@@ -18,12 +18,19 @@ pub enum Mode {
 }
 
 /// CSS custom properties from the theme: `--rusk-<key>: <hex>;` with
-/// underscores turned into hyphens. Terminal-default colors are skipped
-/// (the template's fallback values win).
+/// underscores turned into hyphens. Skipped are the terminal-default colors
+/// and those the config leaves at the built-in value: the template has
+/// values of its own for them, one for its dark and one for its light
+/// background. The built-in ones are made for a terminal, and some cannot
+/// be read there (`list_header`, the palette's blue, is 2:1 on the dark
+/// page, `date_upcoming` the same on the light one).
 pub fn theme_css(theme: &Theme) -> String {
+    let built_in = Theme::default().entries();
     let mut css = String::new();
-    for (key, color) in theme.entries() {
-        if let Some(hex) = color.to_css_hex() {
+    for ((key, color), (_, default)) in theme.entries().into_iter().zip(built_in) {
+        if color != default
+            && let Some(hex) = color.to_css_hex()
+        {
             css.push_str(&format!("--rusk-{}: {hex}; ", key.replace('_', "-")));
         }
     }
@@ -167,15 +174,48 @@ mod tests {
     }
 
     #[test]
-    fn theme_css_maps_keys_and_skips_default() {
+    fn theme_css_maps_the_keys_that_were_set() {
+        assert_eq!(theme_css(&Theme::default()), "", "the page has its own colors for the built-in ones");
         let theme = Theme {
             task_id: ColorValue::Default,
+            priority_marker: ColorValue::Rgb(0xd7, 0x5f, 0),
+            date_overdue: ColorValue::Named(9),
             ..Theme::default()
         };
-        let css = theme_css(&theme);
-        assert!(css.contains("--rusk-priority-marker: #ffa500;"));
-        assert!(css.contains("--rusk-date-overdue: #cd0000;"));
-        assert!(!css.contains("--rusk-task-id"), "Default colors are skipped");
+        assert_eq!(theme_css(&theme), "--rusk-priority-marker: #d75f00; --rusk-date-overdue: #ff0000;");
+    }
+
+    /// Out of the box everything colored on the page can be read, on its
+    /// dark and on its light background: 4.5:1, what WCAG AA asks of text.
+    #[test]
+    fn the_page_s_own_colors_can_be_read() {
+        fn luminance(hex: &str) -> f64 {
+            let channel = |i: usize| {
+                let c = f64::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap()) / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+        }
+        // The value of `name` in `css`, `--name: #rrggbb;` or the fallback
+        // of `--name: var(..., #rrggbb)`.
+        fn hex<'a>(css: &'a str, name: &str) -> Option<&'a str> {
+            let line = css.lines().find(|l| l.trim_start().starts_with(&format!("{name}:")))?;
+            line.rsplit_once('#').map(|(_, rest)| &rest[..6])
+        }
+        let (dark, rest) = TEMPLATE.split_once("@media (prefers-color-scheme: light) {").unwrap();
+        let (light, rest) = rest.split_once(":root { /*__THEME__*/ }").unwrap();
+        let (dark_page, light_page) = rest.split_once("@media (prefers-color-scheme: light) {").unwrap();
+        for name in ["list-header", "priority-marker", "date-overdue", "date-upcoming", "date-today"] {
+            let name = format!("--rusk-{name}");
+            let on_dark = hex(dark, &name).expect("a dark value");
+            for (color, page) in [(on_dark, dark_page), (hex(light, &name).unwrap_or(on_dark), light_page)] {
+                for surface in ["--bg", "--card"] {
+                    let (a, b) = (luminance(color), luminance(hex(page, surface).unwrap()));
+                    let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(contrast >= 4.5, "{name} #{color} on {surface}: {contrast:.2}:1");
+                }
+            }
+        }
     }
 
     /// A done task is gray on the page too: `dim` is no CSS color, so the

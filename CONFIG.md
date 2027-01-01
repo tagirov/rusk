@@ -227,9 +227,10 @@ brings its color back.
 ### Web mapping
 
 `rusk gen` and `rusk serve` expose the theme to the web page as CSS custom
-properties (`--rusk-date-overdue`, `--rusk-priority-marker`, ...). Hex values
-pass through unchanged; a key at the terminal default or `dim` is not
-exported, and the page keeps its own value. ANSI names map through the
+properties (`--rusk-date-overdue`, `--rusk-priority-marker`, ...). Only what you
+set is exported. A key at its built-in value, at the terminal default or `dim`
+leaves the page its own color, which has a value for the dark and one for the
+light scheme. Hex values pass through unchanged. ANSI names map through the
 canonical xterm palette:
 
 | Name | CSS | Name | CSS |

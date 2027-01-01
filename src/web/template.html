@@ -7,19 +7,29 @@
 <title>rusk</title>
 <!--__ICON__-->
 <style>
-/* Fallback theme values; the injected block below wins by cascade. The
-   page's own surfaces come from the web_* theme keys when set, else from
-   the dark and light values below. */
+/* The page's own colors, for the theme keys the config leaves alone: to be
+   read on its dark background and, below, on its light one. What the config
+   sets is injected after them and wins by cascade. The surfaces come from
+   the web_* keys when set, else from the dark and light values further down. */
 :root {
   --rusk-accent: #ffa500;
-  --rusk-list-header: #5c5cff;
+  --rusk-list-header: #7c9cff;
   --rusk-priority-marker: #ffa500;
-  --rusk-date-overdue: #ff4444;
+  --rusk-date-overdue: #ff6b6b;
   --rusk-date-upcoming: #00cdcd;
   --rusk-date-today: #00cdcd;
   --rusk-error: #cd0000;
   --rusk-success: #00cd00;
-  --rusk-warning: #cdcd00;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --rusk-list-header: #2f54d0;
+    --rusk-priority-marker: #a05a00;
+    --rusk-date-overdue: #c41e1e;
+    --rusk-date-upcoming: #007a7a;
+    --rusk-date-today: #007a7a;
+    --rusk-success: #008a2e;
+  }
 }
 :root { /*__THEME__*/ }
 :root {

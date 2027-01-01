@@ -582,7 +582,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     const SCRIPT: &str = concat!(
         "mkdir -p -- \"$2\" || exit 1; ",
         // GNU `ls` counts a size in units of a BLOCK_SIZE.
-        "unset CDPATH BLOCK_SIZE LS_BLOCK_SIZE; me=$(id -u); dst=$1; ",
+        "unset CDPATH BLOCK_SIZE LS_BLOCK_SIZE; me=$(id -u); dst=$1; only=; ",
         // Two looks at one link, so that it is the one `readlink` has read.
         "fourth() { printf %s \"$4\"; }; ",
         "if test -L \"$dst\"; then ",
@@ -598,7 +598,8 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
-        "look() { set -- $(ls -ldnL -- \"$1\" 2>/dev/null); mode=$1; uid=$3; gid=$4; size=$5; }; ",
+        "look() { set -- $(ls -ldniL -- \"$1\" 2>/dev/null); ",
+        "is=\"$1 $4 $5 $6\"; mode=$2; uid=$4; gid=$5; size=$6; }; ",
         "bits() { printf %s \"$mode\" | cut -c \"$1\" | tr st xx | tr -dc rwx; }; ",
         // `mine DIR`: nobody but the login can change what is in it.
         "mine() { look \"$1\"; case $uid:$mode in \"$me\":d????-??-*) ;; *) false ;; esac; }; ",
@@ -615,9 +616,9 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "safe() { test \"$file\" = \"./$new\" || test -f /proc/self/fd/3 || test -f /dev/fd/3 || ",
         "test \"$me\" != 0; }; ",
         // `like OTHER..`: the new file, open as descriptor 3, gets what the first
-        // of these has that is a file.
+        // of these has that is a file, and the file `only` if that is set.
         "like() { look ..; own=$uid; ",
-        "for other in \"$@\"; do look \"$other\"; case $mode in -*) ",
+        "for other in \"$@\"; do look \"$other\"; case $mode:$only in -*:|-*:\"$is\") ",
         "if test \"$uid\" = \"$own\"; then ",
         "chown -- \"$uid:$gid\" \"$file\" 2>/dev/null 0>&3 || ",
         "chgrp -- \"$gid\" \"$file\" 2>/dev/null 0>&3; fi; ",
@@ -652,12 +653,15 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "test \"$there\" = \"$open\"; }; }; ",
         "if test -n \"$5\" && test -f \"$1\" && test -s \"$1\"; then ",
         // What it holds and its mode are those of one open file, descriptor 0: a
-        // name could stand for another one a moment later. Without a name for that,
-        // the copy is for the login only, unless the directory is the login's own.
+        // name could stand for another one a moment later. But macOS shows that
+        // without the rights it was not opened for, and so its name comes first, if
+        // the look that tells the mode tells that it is the same file. Without a
+        // name for the descriptor, the copy is for the login only, unless the
+        // directory is the login's own.
         // (Not `cp`: that of busybox does not write to a file there already.)
         "(set -C; umask 077; same && enter \"$1\" \"${1##*/}.backup\" && { { safe && cat >&3 && ",
-        "if mine ..; then like /proc/self/fd/0 /dev/fd/0 \"../$name\"; ",
-        "else like /proc/self/fd/0 /dev/fd/0; fi && mv -f -- \"$new\" ..; ",
+        "if test -n \"$open\" || mine ..; then only=$open; ",
+        "like \"../$name\" /proc/self/fd/0 /dev/fd/0; fi && mv -f -- \"$new\" ..; ",
         "} 3> \"$new\" || { rm -f -- \"$new\"; false; }; }; ",
         "kept=$?; cd -P .. && rmdir -- \"$work\"; exit $kept) 2>/dev/null < \"$1\" || ",
         "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
@@ -1394,10 +1398,12 @@ mod tests {
     enum System {
         AsItIs,
         WithoutProc,
+        /// An open file is shown without the rights it was not opened for.
+        LikeMacOs,
     }
 
     #[cfg(unix)]
-    const SYSTEMS: [System; 2] = [System::AsItIs, System::WithoutProc];
+    const SYSTEMS: [System; 3] = [System::AsItIs, System::WithoutProc, System::LikeMacOs];
 
     /// The command that writes three bytes.
     #[cfg(unix)]
@@ -1408,6 +1414,12 @@ mod tests {
             System::AsItIs => command,
             System::WithoutProc => {
                 command.replace("/proc/self/fd/", "/no/such/fd/").replace("/dev/fd/", "/no/such/fd/")
+            }
+            System::LikeMacOs => {
+                let ls = "ls() { case $* in */dev/fd/0) command ls \"$@\" | tr w - ;; *) command ls \"$@\" ;; esac; }; ";
+                let start = "sh -c '";
+                assert!(command.starts_with(start));
+                command.replacen(start, &format!("{start}{ls}"), 1).replace("/proc/self/fd/", "/no/such/fd/")
             }
         }
     }

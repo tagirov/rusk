@@ -89,13 +89,14 @@ function _rusk_get_remaining_shells_after_install_show {
 
 # Normalize command element/token text across AST node types.
 # For CommandParameterAst (e.g. -d), .Value can be empty, so fall back to .Extent.Text.
+# A number is taken as it is typed, as rusk gets it: to PowerShell `7d` is 7, `2kb` 2048.
 function _rusk_token_text {
     param($token)
     if ($null -eq $token) { return '' }
     if ($token -is [string]) { return $token }
     $vProp = $token.PSObject.Properties['Value']
-    if ($vProp) {
-        $v = [string]$vProp.Value
+    if ($vProp -and $vProp.Value -is [string]) {
+        $v = $vProp.Value
         if (-not [string]::IsNullOrEmpty($v)) { return $v }
     }
     $eProp = $token.PSObject.Properties['Extent']

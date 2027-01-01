@@ -96,6 +96,10 @@ rusk rm all |-h --help --older --newer -y --yes
 rusk rm all --older |
 rusk rm all --newer 1y --older |
 rusk rm all --older 1y |-h --help --older --newer -y --yes
+# An age is no id, though PowerShell reads `7d` as the number 7.
+rusk rm --older 7d |-h --help --older --newer -y --yes done all
+rusk rm --older 1y d|done
+rusk rm --older 2kb a|all
 # `list` has flags of its own and the ones that rusk names: of the keywords
 # (`--todo`), of programs (`--x`), and `--only`, which goes with those.
 rusk list |-h --help -c --compact --no-compact --json --todo --срочно --x -o --only

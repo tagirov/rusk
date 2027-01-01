@@ -46,9 +46,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Non-fatal warning on stderr (backup / atomic-write / git fallbacks), in
-/// the theme warning color (yellow by default).
+/// the theme warning color (yellow by default). It may quote a file, git or a
+/// remote, so its control characters are escaped.
 pub(crate) fn warn_yellow(msg: &str) {
-    crate::errln!("{}", crate::config::theme().warning.paint(msg));
+    crate::errln!("{}", crate::config::theme().warning.paint(&crate::printable::escape(msg)));
+}
+
+/// What an error says first, to be quoted in a sentence. It may quote a cell of
+/// a damaged file.
+fn first_line_of(error: &anyhow::Error) -> String {
+    let report = format!("{error:#}");
+    let line = report.lines().next().unwrap_or_default().trim_end_matches('.');
+    crate::printable::escape(line).into_owned()
 }
 
 /// Makes the records a backend read from `location` into a task list rusk
@@ -738,10 +747,9 @@ impl Backend {
                 // and the full report ends in advice to do what is being
                 // done.
                 Err(error) => {
-                    let report = format!("{error:#}");
                     crate::outln!(
                         "Current database cannot be read ({}); {} saved to: {}",
-                        report.lines().next().unwrap_or_default().trim_end_matches('.'),
+                        first_line_of(error),
                         if raw { "raw copy" } else { "a copy" },
                         kept.display()
                     )
@@ -1103,6 +1111,20 @@ fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `rusk restore` quotes what is wrong with the database it replaces: a
+    /// cell of it could set the window title.
+    #[test]
+    fn what_an_error_says_first_is_text_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.csv");
+        std::fs::write(&db, "id,text,date,done,priority\n1,one,\x1b]0;OWNED\x07x,false,false\n").unwrap();
+        let error = Backend::parse(db.to_str().unwrap()).unwrap().load().unwrap_err();
+        assert!(format!("{error:#}").contains('\x1b'), "{error:#}");
+        let quoted = first_line_of(&error);
+        assert!(quoted.contains(r"\x1b]0;OWNED\x07x") && !quoted.contains(char::is_control), "{quoted}");
+        assert_eq!(first_line_of(&anyhow::anyhow!("no such file.\nTry this")), "no such file");
+    }
 
     #[test]
     fn the_files_of_a_database_are_known_by_any_name() {

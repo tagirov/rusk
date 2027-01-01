@@ -4254,6 +4254,26 @@ fn a_save_over_ssh_that_lost_its_connection_may_have_been_made() {
     }
 }
 
+/// What the remote complains about on the way goes to the terminal as text: a
+/// server could set the window title or clear the screen with it.
+#[test]
+#[cfg(all(unix, feature = "sync"))]
+fn a_warning_from_a_remote_has_no_control_characters() {
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+    let remote = sb.path().join("remote.json");
+    let says = r#"printf 'rusk: \033]0;OWNED\007\033[2Jno backup\n' >&2"#;
+    let out = sb
+        .cmd_with_ssh_shim(&format!("#!/bin/sh\ncase \"$2\" in *mkdir*) {says};; esac\nexec sh -c \"$2\"\n"))
+        .env("RUSK_SYNC_REMOTE", format!("u@h:{}", remote.display()))
+        .args(["sync", "push", "--force"])
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains(r"Warning: \x1b]0;OWNED\x07\x1b[2Jno backup"), "{stderr}");
+    assert!(!stderr.contains(|c: char| c.is_control() && c != '\n'), "{stderr:?}");
+}
+
 /// The same over http(s), by what curl says of an answer that was lost: 92 and
 /// 16 over HTTP/2, 56 over HTTP/1.1. After a 7 nobody was asked anything.
 #[test]

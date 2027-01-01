@@ -307,7 +307,7 @@ alternate screen left, mouse reporting and bracketed paste turned off, the
 cursor shown. That holds:
 
 - for `Ctrl+S` and `Esc`;
-- for an error inside the editor;
+- for an error inside the editor (the typed text is kept as a draft);
 - for a panic (the message is printed onto the restored screen, not onto the
   one being torn down);
 - on unix for `SIGTERM`, `SIGHUP` (the window was closed, the connection

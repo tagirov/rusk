@@ -77,7 +77,6 @@ pub(crate) fn run_editor(
     // a SIGTERM. Nothing between here and the end may restore it by hand.
     let mut guard = terminal::TerminalGuard::enter(&mut stdout)?;
 
-    let prompt_width = crate::width::width(prompt);
     let prefill_lines = text_ops::split_multi_line_prefill(prefill);
     // What the task holds now: line endings unified and tabs expanded.
     // Everything that asks "did the user change anything?" — the dirty
@@ -91,17 +90,89 @@ pub(crate) fn run_editor(
         None => prefill_lines.clone(),
     };
 
-    let init_size = view::term_size();
-    let initial_vw = view::editor_text_layout(init_size.0 as usize, prompt_width).0;
+    let initial_vw = view::editor_text_layout(view::term_size().0 as usize, crate::width::width(prompt)).0;
     let mut state = state::EditorState::from_prefill(&opening_lines, cursor_at_start, initial_vw);
+    let mut autosave = draft::Autosave::default();
 
+    let end = event_loop(&mut stdout, prompt, &prefill_lines, &baseline, &extras, &mut state, &mut autosave)
+        // A terminal that is gone fails the next frame, and is a SIGHUP as well.
+        .or_else(|error| terminal::caught_signal().map(End::Signal).ok_or(error));
+
+    // Whatever ended it, the text is in the draft before anything else happens.
+    // After a save too: the caller removes the draft once the database holds
+    // the text, and a save that fails leaves it right here.
+    if !matches!(end, Ok(End::Cancel)) {
+        draft::flush(&extras, &state.lines, &baseline, &mut autosave);
+    } else if let Some(slot) = &extras.draft {
+        // Discarded on purpose: there is nothing unsaved left.
+        draft::remove(slot);
+    }
+    guard.finish(&mut stdout);
+
+    match end {
+        Ok(End::Save) => {
+            warn_about_drafts(&autosave);
+            Ok(state.joined())
+        }
+        Ok(End::Cancel) => {
+            warn_about_drafts(&autosave);
+            Err(if allow_skip {
+                crate::error::AppError::SkipTask.into()
+            } else {
+                crate::error::AppError::UserCancel.into()
+            })
+        }
+        Ok(End::Abort) => {
+            // Aborting already: nothing more to do about an output that fails.
+            // One blank line, as under an error (REVIEW section 4: there were two).
+            crate::out!("\n").ok();
+            if let Some(note) = draft_note(&extras, &autosave) {
+                crate::errln!("{note}");
+            }
+            Err(crate::error::AppError::UserAbort.into())
+        }
+        Ok(End::Signal(signum)) => {
+            terminal::exit_after_signal(signum, draft_note(&extras, &autosave).as_deref())
+        }
+        Err(error) => Err(match draft_note(&extras, &autosave) {
+            Some(note) => anyhow::anyhow!("{error:#}. {note}"),
+            None => error,
+        }),
+    }
+}
+
+/// What ends an editor, but for an error of the terminal.
+#[cfg(feature = "interactive")]
+enum End {
+    Save,
+    Cancel,
+    /// Ctrl+C. It ends the session on the spot, which is what it is for, but
+    /// not by throwing away what was typed: the next `rusk edit` offers it.
+    Abort,
+    /// A SIGTERM from a window that was closed, a SIGHUP from a connection
+    /// that dropped: the terminal goes back the way it was and the buffer is
+    /// kept, exactly as a Ctrl+C would.
+    Signal(i32),
+}
+
+/// The editor at work: an event, what it does, a frame. Keeping the text and
+/// giving the terminal back is for [`run_editor`], whichever way this is left,
+/// a `?` included.
+#[cfg(feature = "interactive")]
+fn event_loop(
+    stdout: &mut io::Stdout,
+    prompt: &str,
+    prefill_lines: &[String],
+    baseline: &str,
+    extras: &EditorExtras,
+    state: &mut state::EditorState,
+    autosave: &mut draft::Autosave,
+) -> Result<End> {
+    let prompt_width = crate::width::width(prompt);
     let mut history = history::History::new();
     let mut clipboard = clipboard::EditorClipboard::new();
     let mut click_tracker = mouse::ClickTracker::default();
     let mut find = find::Find::default();
-    let mut autosave = draft::Autosave::default();
-
-    let first_line_colored = extras.first_line_colored.clone();
 
     let render = |stdout: &mut io::Stdout,
                   state: &mut state::EditorState,
@@ -109,14 +180,14 @@ pub(crate) fn run_editor(
                   term_size: (u16, u16)|
      -> Result<()> {
         let selection = state.selection_range();
-        let dirty = state.dirty_vs(&baseline);
+        let dirty = state.dirty_vs(baseline);
         view::render(
             stdout,
             view::RenderInput {
                 prompt,
                 prompt_width,
                 term_size,
-                first_line_colored: first_line_colored.as_deref(),
+                first_line_colored: extras.first_line_colored.as_deref(),
                 lines: &state.lines,
                 cursor_row: state.row,
                 cursor_col: state.col,
@@ -130,18 +201,13 @@ pub(crate) fn run_editor(
         )
     };
 
-    render(&mut stdout, &mut state, &find, init_size)?;
+    render(stdout, state, &find, view::term_size())?;
 
     'events: loop {
-        draft::tick(&extras, &state.lines, &baseline, &mut autosave);
+        draft::tick(extras, &state.lines, baseline, autosave);
 
-        // A SIGTERM from a window that was closed, a SIGHUP from a
-        // connection that dropped: the terminal goes back the way it was
-        // and the buffer is kept, exactly as a Ctrl+C would.
         if let Some(signum) = terminal::caught_signal() {
-            draft::flush(&extras, &state.lines, &baseline, &mut autosave);
-            guard.finish(&mut stdout);
-            terminal::exit_after_signal(signum, draft_note(&extras, &autosave).as_deref());
+            return Ok(End::Signal(signum));
         }
 
         let Some(ev) = poll_event(Duration::from_millis(500))? else {
@@ -156,7 +222,7 @@ pub(crate) fn run_editor(
             editor_row: view::vertical_layout(cols, rows).0,
             cols,
             rows,
-            prefill_lines: &prefill_lines,
+            prefill_lines,
         };
 
         let action = match ev {
@@ -166,24 +232,24 @@ pub(crate) fn run_editor(
                 Action::Continue
             }
             // An open find line has the first word on each of them.
-            Event::Key(k) => match find.handle_key(k, &mut state, &mut history, &mut clipboard, &ctx) {
+            Event::Key(k) => match find.handle_key(k, state, &mut history, &mut clipboard, &ctx) {
                 Some(action) => action,
-                None => input::handle_key(k, &mut state, &mut history, &mut clipboard, &ctx)?,
+                None => input::handle_key(k, state, &mut history, &mut clipboard, &ctx)?,
             },
-            Event::Mouse(m) => match find.handle_mouse(&m, &mut state, &mut clipboard, &ctx) {
+            Event::Mouse(m) => match find.handle_mouse(&m, state, &mut clipboard, &ctx) {
                 Some(action) => action,
                 None => input::handle_mouse(
                     m,
-                    &mut state,
+                    state,
                     &mut history,
                     &mut clipboard,
                     &mut click_tracker,
                     &ctx,
                 )?,
             },
-            Event::Paste(s) => match find.handle_paste(&s, &mut state, &ctx) {
+            Event::Paste(s) => match find.handle_paste(&s, state, &ctx) {
                 Some(action) => action,
-                None => input::handle_paste(s, &mut state, &mut history, &ctx)?,
+                None => input::handle_paste(s, state, &mut history, &ctx)?,
             },
             _ => Action::Continue,
         };
@@ -191,23 +257,14 @@ pub(crate) fn run_editor(
         match action {
             Action::Continue => {}
             Action::ShowHelp => {
-                terminal::show_help(&mut stdout)?;
+                terminal::show_help(stdout)?;
                 // Overlays block on read() and swallow resize events, so the
                 // pre-overlay size may be stale by the time they return.
                 term_size = view::term_size();
             }
-            Action::Save => {
-                let joined = state.joined();
-                // The draft stays until the text is somewhere safer: the
-                // caller removes it once the database holds it, and a save
-                // that fails afterwards leaves the text right here.
-                draft::flush(&extras, &state.lines, &baseline, &mut autosave);
-                guard.finish(&mut stdout);
-                warn_about_drafts(&extras, &autosave);
-                return Ok(joined);
-            }
+            Action::Save => return Ok(End::Save),
             Action::Cancel => {
-                while state.dirty_vs(&baseline) {
+                while state.dirty_vs(baseline) {
                     let fr = view::footer_row_for_state(
                         &state.lines,
                         state.view_top,
@@ -215,65 +272,28 @@ pub(crate) fn run_editor(
                         term_size,
                     );
                     let dr = view::discard_dialog_row(fr, term_size.1);
-                    match terminal::confirm_discard(&mut stdout, dr)? {
+                    match terminal::confirm_discard(stdout, dr)? {
                         terminal::Discard::No => {
                             term_size = view::term_size();
-                            render(&mut stdout, &mut state, &find, term_size)?;
+                            render(stdout, state, &find, term_size)?;
                             continue 'events;
                         }
-                        terminal::Discard::Abort => {
-                            return abort(&mut guard, &mut stdout, &extras, &state, &baseline, &mut autosave);
-                        }
+                        terminal::Discard::Abort => return Ok(End::Abort),
                         terminal::Discard::Resized => {
                             term_size = view::term_size();
                             stdout.queue(Clear(ClearType::All))?;
-                            render(&mut stdout, &mut state, &find, term_size)?;
+                            render(stdout, state, &find, term_size)?;
                         }
                         terminal::Discard::Yes => break,
                     }
                 }
-                // Discarded on purpose: there is nothing unsaved left.
-                if let Some(slot) = &extras.draft {
-                    draft::remove(slot);
-                }
-                guard.finish(&mut stdout);
-                warn_about_drafts(&extras, &autosave);
-                return Err(if allow_skip {
-                    crate::error::AppError::SkipTask.into()
-                } else {
-                    crate::error::AppError::UserCancel.into()
-                });
+                return Ok(End::Cancel);
             }
-            Action::Abort => {
-                return abort(&mut guard, &mut stdout, &extras, &state, &baseline, &mut autosave);
-            }
+            Action::Abort => return Ok(End::Abort),
         }
 
-        render(&mut stdout, &mut state, &find, term_size)?;
+        render(stdout, state, &find, term_size)?;
     }
-}
-
-/// Ctrl+C. It ends the session on the spot — that is what it is for — but
-/// not by throwing away what was typed: the buffer goes to the draft first,
-/// so the next `rusk edit` can offer it back.
-#[cfg(feature = "interactive")]
-fn abort(
-    guard: &mut terminal::TerminalGuard,
-    stdout: &mut io::Stdout,
-    extras: &EditorExtras,
-    state: &state::EditorState,
-    baseline: &str,
-    autosave: &mut draft::Autosave,
-) -> Result<String> {
-    draft::flush(extras, &state.lines, baseline, autosave);
-    guard.finish(stdout);
-    // Aborting already: nothing more to do about an output that fails.
-    // One blank line, as under an error (REVIEW section 4: there were two).
-    crate::out!("\n").ok();
-    if let Some(note) = draft_note(extras, autosave) {
-        crate::errln!("{note}");
-    }
-    Err(crate::error::AppError::UserAbort.into())
 }
 
 /// What to say about the draft once the terminal is back: that the typed
@@ -292,8 +312,7 @@ fn draft_note(extras: &EditorExtras, autosave: &draft::Autosave) -> Option<Strin
 /// An autosave that failed is worth one line, once the editor is no longer
 /// holding the screen.
 #[cfg(feature = "interactive")]
-fn warn_about_drafts(extras: &EditorExtras, autosave: &draft::Autosave) {
-    let _ = extras;
+fn warn_about_drafts(autosave: &draft::Autosave) {
     if let Some(error) = &autosave.error {
         crate::backend::warn_once(&format!("Warning: {error}"));
     }

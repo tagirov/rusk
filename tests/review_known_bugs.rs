@@ -3132,23 +3132,33 @@ fn the_help_of_the_editor_says_when_there_is_more_of_it() {
 
 /// The window closed, the connection dropped: an editor without a terminal
 /// ran on for ever, a processor to itself, and what had been typed last was
-/// in no draft. With the help up it waits for a key in a loop of its own.
+/// in no draft. With the help up it waits for a key in a loop of its own, and
+/// the text is drawn once more when that is over: more than a kilobyte of it
+/// does not wait in a buffer, so it failed there, and the draft was forgotten.
 #[test]
 #[cfg(all(unix, feature = "interactive"))]
 fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
     use common::PtyStep::{HangUp, Keys, Signal};
-    for (what, keys) in [("the text", &b""[..]), ("the help", b"\x07"), ("the find line", b"\x06")] {
-        for (how, last, code) in [
-            ("the terminal is gone", HangUp(300), 128 + 1),
-            ("SIGTERM", Signal(300, "SIGTERM"), 128 + 15),
-        ] {
-            let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
-            let steps = [Keys(150, b"typed at "), Keys(150, keys), last];
+    const TEXT: (&str, &[u8]) = ("the text", b"");
+    const HELP: (&str, &[u8]) = ("the help", b"\x07");
+    const FIND: (&str, &[u8]) = ("the find line", b"\x06");
+    const QUESTION: (&str, &[u8]) = ("the question", b"\x1b");
+    const HANG_UP: (&str, common::PtyStep, i32) = ("the terminal is gone", HangUp(300), 128 + 1);
+    const SIGTERM: (&str, common::PtyStep, i32) = ("SIGTERM", Signal(300, "SIGTERM"), 128 + 15);
+    let screenful = format!("one{}", format!("\n{}", "é".repeat(70)).repeat(40));
+    for (text, places, ends) in [
+        ("one", [TEXT, HELP, FIND], [HANG_UP, SIGTERM].as_slice()),
+        (screenful.as_str(), [TEXT, HELP, QUESTION], &[HANG_UP]),
+    ] {
+        for ((what, keys), (how, last, code)) in places.iter().flat_map(|place| ends.iter().map(move |end| (place, end))) {
+            let sb = Sandbox::with_db(&serde_json::json!([{ "id": 1, "text": text }]).to_string());
+            let steps = [Keys(150, b"typed at "), Keys(150, keys), *last];
             let Some(run) = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false) else {
                 return;
             };
-            assert_eq!(run.code, Some(code), "{how}, in {what}");
-            let draft = fs::read_to_string(sb.db_dir().join("editor-tasks.json-task-1.draft")).unwrap();
+            assert_eq!(run.code, Some(*code), "{how}, in {what}");
+            let draft = fs::read_to_string(sb.db_dir().join("editor-tasks.json-task-1.draft"))
+                .unwrap_or_else(|e| panic!("{how}, in {what}: {e}"));
             assert!(draft.contains("typed at one"), "{how}, in {what}: {draft}");
         }
     }

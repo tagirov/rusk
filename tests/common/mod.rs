@@ -370,6 +370,7 @@ impl Sandbox {
 /// a signal sent (`"SIGTERM"`), or the terminal gone, as when its window is
 /// closed (the last step).
 #[cfg(unix)]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub enum PtyStep<'a> {
     Keys(u64, &'a [u8]),

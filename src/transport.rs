@@ -757,6 +757,13 @@ pub(crate) const STALL_SECONDS: &str = "30";
 /// `rusk serve` whose database it is — forever (review of R28).
 const MOST_SECONDS: &str = "600";
 
+/// The same for curl where no more than `time` is left. Whole seconds: curl
+/// before 7.87 reads a number as the locale writes it, and refuses `30.000`
+/// where the decimal point is a comma. Never 0, which means no limit.
+fn max_time(time: Option<Duration>) -> String {
+    time.map_or(MOST_SECONDS.to_string(), |time| time.as_secs().max(1).to_string())
+}
+
 /// One curl call. `method` of `None` is a plain GET; a JSON `body` is sent
 /// with the right Content-Type; `auth` becomes the `Authorization` header,
 /// handed to curl in a file; `if_match` makes the request conditional on
@@ -797,8 +804,7 @@ pub fn http_request(
     // `-g`: a URL is an address, never a curl glob pattern (`[…]`, `{…}`).
     cmd.args(["-sS", "-i", "-g", "--connect-timeout", STALL_SECONDS]);
     cmd.args(["--speed-limit", "1", "--speed-time", STALL_SECONDS]);
-    let most = time.map_or(MOST_SECONDS.to_string(), |time| format!("{:.3}", time.as_secs_f64()));
-    cmd.args(["--max-time", &most]);
+    cmd.args(["--max-time", &max_time(time)]);
     cmd.args(["--max-filesize", &MAX_REPLY_BYTES.to_string()]);
     if let Some(method) = method {
         cmd.args(["-X", method]);
@@ -1656,6 +1662,15 @@ mod tests {
             }
         });
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// Nothing but digits, in every locale, and no 0.
+    #[test]
+    fn curl_is_told_whole_seconds() {
+        assert_eq!(max_time(None), MOST_SECONDS);
+        for (left, told) in [(30_000, "30"), (29_999, "29"), (10, "1")] {
+            assert_eq!(max_time(Some(Duration::from_millis(left))), told);
+        }
     }
 
     /// The server behind a `rusk serve` is told what is left of the time.

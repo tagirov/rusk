@@ -470,11 +470,11 @@ fn apply_setting(
         "sync_remote" => config.sync_remote = Some(value.to_string()),
         "sync_token" => config.sync_token = Some(value.to_string()),
         // Space- or comma-separated tokens; an empty value (`keywords =`)
-        // disables highlighting.
+        // disables highlighting. Any whitespace is a space here: a keyword
+        // ends at one in the text of a task, so it can have none in it.
         "keywords" => {
             config.keywords = value
-                .split([',', ' '])
-                .map(str::trim)
+                .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect();
@@ -1185,6 +1185,7 @@ mod tests {
         // Space- and comma-separated forms are equivalent.
         assert_eq!(cfg("keywords = BUG HACK\n").keywords, vec!["BUG", "HACK"]);
         assert_eq!(cfg("keywords = BUG, HACK\n").keywords, vec!["BUG", "HACK"]);
+        assert_eq!(cfg("keywords = BUG\tHACK,\t XXX\u{a0}WIP\n").keywords, vec!["BUG", "HACK", "XXX", "WIP"]);
         // An empty value disables highlighting, silently (`""` works too);
         // other settings still reject empty values.
         let outcome = parse("keywords =\n");

@@ -107,8 +107,8 @@ jobs:
           cp "target/$TARGET/release/rusk.exe" pack/
           cd pack && 7z a "../rusk-$TARGET.zip" rusk.exe LICENSE README.md
         else
-          cp "target/$TARGET/release/rusk" pack/
-          tar -C pack -czf "rusk-$TARGET.tar.gz" rusk LICENSE README.md
+          cp "target/$TARGET/release/rusk" man/rusk.1 pack/
+          tar -C pack -czf "rusk-$TARGET.tar.gz" rusk rusk.1 LICENSE README.md
         fi
     - name: Try what was packed
       run: |

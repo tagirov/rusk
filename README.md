@@ -59,7 +59,8 @@
 
 A [release](https://github.com/tagirov/rusk/releases) comes with one file per
 system. It holds the program with everything in it, SQLite databases
-included. `SHA256SUMS` beside them has the checksums.
+included, and for Linux and macOS the manual page. `SHA256SUMS` beside them
+has the checksums.
 
 | System | Intel/AMD | ARM |
 |---|---|---|
@@ -70,9 +71,10 @@ included. `SHA256SUMS` beside them has the checksums.
 Linux/macOS, in the directory of the downloaded file:
 
 ```bash
-tar -xzf rusk-*.tar.gz rusk
-sudo mkdir -p /usr/local/bin
+tar -xzf rusk-*.tar.gz rusk rusk.1
+sudo mkdir -p /usr/local/bin /usr/local/share/man/man1
 sudo install -m 755 rusk /usr/local/bin
+sudo install -m 644 rusk.1 /usr/local/share/man/man1 # for `man rusk`
 ```
 
 macOS blocks a program that a browser has downloaded. Allow this one with
@@ -99,12 +101,17 @@ The binary lands in `$HOME/.cargo/bin/rusk` (Windows:
 yay -S rusk
 ```
 
+SQLite databases, the completions for bash, zsh and fish and `man rusk` are
+part of the package.
+
 ### Nix (flake)
 
 ```bash
 nix run github:tagirov/rusk             # try it without installing
-nix profile install github:tagirov/rusk # bash, zsh and fish completions come with it
+nix profile install github:tagirov/rusk
 ```
+
+The completions for bash, zsh and fish and `man rusk` come with it.
 
 ### Termux (Android)
 
@@ -698,8 +705,8 @@ export RUSK_NO_COLOR=1
 | [completions/README.md](completions/README.md) | shell completion, per shell |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the code is laid out |
 
-`man rusk` comes with the Arch (AUR) and Nix packages. Its source is
-[man/rusk.1](man/rusk.1).
+`man rusk` comes with the Arch (AUR) and Nix packages and with the ready-made
+builds for Linux and macOS. Its source is [man/rusk.1](man/rusk.1).
 
 <br />
 

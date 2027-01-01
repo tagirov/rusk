@@ -41,8 +41,8 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
 The installed script is a copy that an upgrade of rusk leaves as it is. Install
 it again to have the commands and flags of the new version completed.
 
-The Nix package brings the scripts for bash, zsh and fish with it: nothing is
-to be installed for these three.
+The Arch (AUR) and Nix packages bring the scripts for bash, zsh and fish with
+them: nothing is to be installed for these three.
 
 ## What is completed
 

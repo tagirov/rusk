@@ -1,6 +1,8 @@
 #[cfg(feature = "interactive")]
 mod dialogs;
 mod editor;
+#[cfg(feature = "interactive")]
+mod events;
 mod formatter;
 mod handlers;
 mod last;

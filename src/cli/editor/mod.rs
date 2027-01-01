@@ -44,7 +44,7 @@ pub(crate) use draft::EditorExtras;
 #[cfg(feature = "interactive")]
 use anyhow::Result;
 #[cfg(feature = "interactive")]
-use crossterm::event::{self, Event};
+use crossterm::event::Event;
 #[cfg(feature = "interactive")]
 use crossterm::{
     QueueableCommand,
@@ -210,7 +210,7 @@ fn event_loop(
             return Ok(End::Signal(signum));
         }
 
-        let Some(ev) = poll_event(Duration::from_millis(500))? else {
+        let Some(ev) = terminal::next_event(Duration::from_millis(500))? else {
             continue;
         };
         // One terminal-size read per event: input dispatch and render share the
@@ -315,15 +315,6 @@ fn draft_note(extras: &EditorExtras, autosave: &draft::Autosave) -> Option<Strin
 fn warn_about_drafts(autosave: &draft::Autosave) {
     if let Some(error) = &autosave.error {
         crate::backend::warn_once(&format!("Warning: {error}"));
-    }
-}
-
-#[cfg(feature = "interactive")]
-fn poll_event(timeout: Duration) -> Result<Option<Event>> {
-    if event::poll(timeout)? {
-        Ok(Some(event::read()?))
-    } else {
-        Ok(None)
     }
 }
 

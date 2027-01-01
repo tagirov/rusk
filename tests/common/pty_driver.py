@@ -106,7 +106,8 @@ while time.time() < deadline:
 timed_out = status is None
 if timed_out:
     try:
-        os.kill(pid, 9)
+        # What it started as well: nobody else would end that.
+        os.killpg(pid, 9)
     except ProcessLookupError:
         pass
     _, status = os.waitpid(pid, 0)

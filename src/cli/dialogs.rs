@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use colored::*;
 use crossterm::{
-    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, read},
+    event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{disable_raw_mode, enable_raw_mode},
 };
 
 use super::HandlerCLI;
+use super::events::{self, Came};
 use super::formatter::TEXT_BLOCK_MARGIN;
 use super::report::{self, What};
 use crate::config::theme;
@@ -91,14 +92,15 @@ impl HandlerCLI {
     /// that started rusk among them) are no answer.
     fn read_key() -> Result<(KeyCode, KeyModifiers)> {
         loop {
-            if let Event::Key(KeyEvent {
-                code,
-                modifiers,
-                kind: KeyEventKind::Press,
-                ..
-            }) = read()?
-            {
-                return Ok((code, modifiers));
+            match events::next(std::time::Duration::from_secs(600))? {
+                Came::Event(Event::Key(KeyEvent {
+                    code,
+                    modifiers,
+                    kind: KeyEventKind::Press,
+                    ..
+                })) => return Ok((code, modifiers)),
+                Came::Event(_) | Came::Nothing => {}
+                Came::HangUp => anyhow::bail!("the terminal is gone, and the question was not answered"),
             }
         }
     }

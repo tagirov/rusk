@@ -9,7 +9,7 @@ use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
-        MouseEventKind, read,
+        MouseEventKind,
     },
     style::Print,
     terminal::{
@@ -20,6 +20,7 @@ use crossterm::{
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cli::events::{self, Came};
 use crate::config::theme;
 
 struct ShowCursorOnDrop;
@@ -142,6 +143,20 @@ fn signal_pending() -> bool {
     false
 }
 
+/// The next event, waited for no longer than `timeout`. A terminal that is gone
+/// counts as a SIGHUP, whether that one is sent or not.
+pub(super) fn next_event(timeout: std::time::Duration) -> Result<Option<Event>> {
+    Ok(match events::next(timeout)? {
+        Came::Event(event) => Some(event),
+        Came::Nothing => None,
+        Came::HangUp => {
+            #[cfg(unix)]
+            signals::catch(libc::SIGHUP);
+            None
+        }
+    })
+}
+
 /// The next event — but never past a terminating signal. The editor's own
 /// loop is the one place that acts on those (it has the buffer to write
 /// out), so an overlay that would otherwise sit in `read()` forever hands
@@ -156,8 +171,8 @@ fn read_event() -> Result<Option<Event>> {
         if signal_pending() {
             return Ok(None);
         }
-        if crossterm::event::poll(std::time::Duration::from_millis(200))? {
-            return Ok(Some(read()?));
+        if let Some(event) = next_event(std::time::Duration::from_millis(200))? {
+            return Ok(Some(event));
         }
     }
 }
@@ -184,7 +199,8 @@ pub(super) fn exit_after_signal(signum: i32, note: Option<&str>) -> ! {
 /// and at once, and crossterm reads on until it has an event or is told that
 /// there is nothing to read for now. The editor ran on without a terminal, a
 /// processor to itself, deaf to a SIGTERM too, and what had been typed last
-/// was in no draft.
+/// was in no draft. (`events::next` does not let crossterm read such a
+/// terminal, but one can go in the middle of a read.)
 #[cfg(unix)]
 mod signals {
     use std::io::{PipeReader, PipeWriter};
@@ -199,7 +215,7 @@ mod signals {
 
     const WATCHED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
-    extern "C" fn catch(signum: libc::c_int) {
+    pub(super) extern "C" fn catch(signum: libc::c_int) {
         CAUGHT.store(signum, Ordering::Relaxed);
         let silence = SILENCE.load(Ordering::Relaxed);
         if silence >= 0 {
@@ -581,9 +597,7 @@ pub(super) fn show_help(stdout: &mut io::Stdout) -> Result<()> {
             _ => {}
         }
     }
-    while crossterm::event::poll(std::time::Duration::from_millis(0))? {
-        let _ = read()?;
-    }
+    while next_event(std::time::Duration::ZERO)?.is_some() {}
 
     stdout.queue(Clear(ClearType::All))?;
     stdout.flush().ok();

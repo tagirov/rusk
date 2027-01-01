@@ -76,6 +76,7 @@ src/
 │   ├── report.rs        # What a command says of tasks: `<What>: <ids>`, the words and their colors, id lists, counts
 │   ├── formatter.rs     # The list (format_task_list): rows as byte ranges (by cells), search highlight, compact row; ANSI stripping, terminal width
 │   ├── dialogs.rs       # Confirmation prompts (crossterm raw mode, only while a key is read)
+│   ├── events.rs        # Waiting for the terminal (crossterm), and noticing that it is gone
 │   └── editor/          # Interactive full-screen editor (crossterm): task text + first-line date
 │       ├── mod.rs       # Session loop: setup → poll → dispatch → render; save/cancel exits
 │       ├── state.rs     # EditorState: buffer, cursor, selection, snapshots
@@ -248,10 +249,12 @@ error, a panic, or a terminating signal), `terminal::TerminalGuard` gives
 the terminal back: raw mode off, alternate screen left, mouse reporting and
 bracketed paste off, cursor shown.
 
-- On unix it also catches SIGTERM / SIGHUP / SIGQUIT: a handler that does
-  nothing but set an atomic, which the loop notices within half a second.
-  The buffer is written out as a draft and the process exits
-  `128 + signal`.
+- On unix it also catches SIGTERM / SIGHUP / SIGQUIT: a handler that only
+  sets an atomic, which the loop notices within half a second, and puts a
+  silent pipe in the place of stdin, so that a read in progress ends. The
+  buffer is written out as a draft and the process exits `128 + signal`.
+- A terminal that is gone is a SIGHUP, sent or not: `events::next` polls it
+  before crossterm reads, because crossterm never comes back from it.
 - The panic hook is chained once per process and acts only while the
   terminal is the editor's, so a panic message is printed onto the restored
   screen rather than the one being torn down.

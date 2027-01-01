@@ -312,7 +312,8 @@ cursor shown. That holds:
   one being torn down);
 - on unix for `SIGTERM`, `SIGHUP` (the window was closed, the connection
   dropped) and `SIGQUIT`. Those also write the buffer out as a draft and exit
-  `128 + signal` (143 for `SIGTERM`);
+  `128 + signal` (143 for `SIGTERM`). A terminal that goes without a signal
+  (`trap '' HUP` in the shell) counts as a `SIGHUP`;
 - with the help screen or the `Discard changes?` overlay up. They hand
   control back to the editor's own loop rather than waiting for a key that
   is never coming.

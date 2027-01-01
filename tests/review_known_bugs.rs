@@ -3164,6 +3164,32 @@ fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
     }
 }
 
+/// The same where no SIGHUP says so: the shell ignores it and waits. The editor
+/// ran on until somebody ended it, and so did a question.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_terminal_that_goes_without_a_signal_ends_the_editor_and_a_question() {
+    use common::PtyStep::{HangUp, Keys};
+    for (command, wait_for, code) in [("edit", EDITOR_UP, 128 + 1), ("rm", &b"[y/N]"[..], 1)] {
+        let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+        let exit_code = sb.path().join("code");
+        let script = format!("trap '' HUP; \"$0\" {command} 1; echo $? > '{}'", exit_code.display());
+        let rusk = common::require_rusk_bin().unwrap();
+        let argv = ["/bin/sh", "-c", &script, rusk.to_str().unwrap()];
+        let steps = [Keys(150, if command == "edit" { b"typed at " } else { b"" }), HangUp(300)];
+        let Some(run) = sb.program_in_pty(&argv, &[], wait_for, &steps, false) else {
+            return;
+        };
+        assert!(run.code.is_some(), "`rusk {command}` runs on without a terminal");
+        assert_eq!(fs::read_to_string(&exit_code).unwrap().trim(), code.to_string(), "{command}");
+        assert!(sb.read_db().contains("one"), "{command}");
+        if command == "edit" {
+            let draft = fs::read_to_string(sb.db_dir().join("editor-tasks.json-task-1.draft")).unwrap();
+            assert!(draft.contains("typed at one"), "{draft}");
+        }
+    }
+}
+
 /// A save that gets stuck for longer than the others wait for it (ten
 /// seconds) used to overwrite what they had saved meanwhile, and both sides
 /// said "Added task". The process is stopped in the middle of its save,

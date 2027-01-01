@@ -41,6 +41,9 @@ const ML_FOOTER_VARIANTS: [&str; 4] = [
 ];
 /// Cells the dirty glyph takes after the hint: a space and the glyph.
 const STATUS_GLYPH_W: usize = 2;
+/// Cells the two arrows take before a hint that is centered: as many are left
+/// free on its other side.
+const ARROWS_W: usize = 4;
 /// Lower the footer vs the prior 5-row band (wide: less padding under footer; compact: more gap above).
 const ML_FOOTER_SHIFT_DOWN: usize = 2;
 /// Blank full rows between the footer line and the bottom row of the terminal (wide layout only).
@@ -485,7 +488,7 @@ fn render_footer(
 ) -> Result<()> {
     stdout.queue(MoveTo(0, footer_row))?;
     stdout.queue(Clear(ClearType::CurrentLine))?;
-    let footer_text = footer_hint(term_cols);
+    let footer_text = footer_hint(term_cols, has_up || has_down);
     let footer_width = crate::width::width(footer_text);
     let mut footer_x = term_cols.saturating_sub(footer_width) / 2;
 
@@ -593,13 +596,14 @@ fn render_find_line(
 
 /// The longest hotkey hint that fits into `term_cols` beside the dirty
 /// glyph; on a terminal too narrow even for the shortest, as much of it as
-/// fits.
-fn footer_hint(term_cols: usize) -> &'static str {
+/// fits. With `arrows` to show, the longest that leaves room for them, as long
+/// as it still says what `Esc` does.
+fn footer_hint(term_cols: usize, arrows: bool) -> &'static str {
+    let fits = |room| ML_FOOTER_VARIANTS.iter().copied().find(|v| crate::width::width(v) <= room);
     let room = term_cols.saturating_sub(STATUS_GLYPH_W);
-    ML_FOOTER_VARIANTS
-        .iter()
-        .find(|v| crate::width::width(v) <= room)
-        .copied()
+    let beside_arrows = fits(room.saturating_sub(ARROWS_W)).filter(|v| arrows && v.ends_with("Esc cancel"));
+    beside_arrows
+        .or_else(|| fits(room))
         .unwrap_or_else(|| {
             let shortest = ML_FOOTER_VARIANTS[ML_FOOTER_VARIANTS.len() - 1];
             // `prefix_within` always keeps one cluster; no room means none.
@@ -860,17 +864,28 @@ mod tests {
     /// dirty glyph was then drawn over one of its letters.
     #[test]
     fn the_footer_hint_shortens_to_fit_beside_the_glyph() {
-        assert_eq!(footer_hint(80), "^S save · ^F find · ^G help · Esc cancel");
-        assert_eq!(footer_hint(42), ML_FOOTER_VARIANTS[0]);
-        assert_eq!(footer_hint(41), ML_FOOTER_VARIANTS[1]);
-        assert_eq!(footer_hint(36), ML_FOOTER_VARIANTS[1]);
-        assert_eq!(footer_hint(35), ML_FOOTER_VARIANTS[2]);
-        assert_eq!(footer_hint(30), "^S · ^G · Esc");
-        assert_eq!(footer_hint(12), "^S · ^G");
-        assert_eq!(footer_hint(6), "^S");
-        assert_eq!(footer_hint(2), "");
-        for cols in 0..40 {
-            assert!(crate::width::width(footer_hint(cols)) + STATUS_GLYPH_W <= cols.max(STATUS_GLYPH_W));
+        let (bare, with_arrows) = (|cols| footer_hint(cols, false), |cols| footer_hint(cols, true));
+        assert_eq!(bare(80), "^S save · ^F find · ^G help · Esc cancel");
+        assert_eq!(bare(42), ML_FOOTER_VARIANTS[0]);
+        assert_eq!(bare(41), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(bare(36), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(bare(35), ML_FOOTER_VARIANTS[2]);
+        assert_eq!(bare(30), "^S · ^G · Esc");
+        assert_eq!(bare(12), "^S · ^G");
+        assert_eq!(bare(6), "^S");
+        assert_eq!(bare(2), "");
+        // At 42 to 45 columns the arrows were not shown, for want of room.
+        assert_eq!(with_arrows(46), ML_FOOTER_VARIANTS[0]);
+        assert_eq!(with_arrows(45), ML_FOOTER_VARIANTS[1]);
+        assert_eq!(with_arrows(39), ML_FOOTER_VARIANTS[2]);
+        assert_eq!(with_arrows(36), ML_FOOTER_VARIANTS[2]);
+        assert_eq!(with_arrows(35), ML_FOOTER_VARIANTS[2]);
+        assert_eq!(with_arrows(31), "^S · ^G · Esc");
+        assert_eq!(with_arrows(6), "^S");
+        for cols in 0..50 {
+            for hint in [bare(cols), with_arrows(cols)] {
+                assert!(crate::width::width(hint) + STATUS_GLYPH_W <= cols.max(STATUS_GLYPH_W));
+            }
         }
     }
 

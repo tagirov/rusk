@@ -189,11 +189,13 @@ pub(super) fn exit_after_signal(signum: i32, note: Option<&str>) -> ! {
 mod signals {
     use std::io::{PipeReader, PipeWriter};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     static CAUGHT: AtomicI32 = AtomicI32::new(0);
     /// The descriptor of [`Stdin::silence`]; -1 when there is none.
     static SILENCE: AtomicI32 = AtomicI32::new(-1);
+    /// Whether a signal has put that pipe in the place of stdin.
+    static SILENCED: AtomicBool = AtomicBool::new(false);
 
     const WATCHED: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
@@ -204,6 +206,7 @@ mod signals {
             // SAFETY: a signal handler may call `dup2`, and the pipe is open
             // for as long as `SILENCE` names it.
             unsafe { libc::dup2(silence, libc::STDIN_FILENO) };
+            SILENCED.store(true, Ordering::Relaxed);
         }
     }
 
@@ -246,8 +249,15 @@ mod signals {
     impl Restore {
         /// Stdin is the terminal again, for whoever has to put that one
         /// back in order.
+        ///
+        /// Left alone when no signal has taken it. On macOS and the BSDs a
+        /// `dup2` onto stdin, of the very same terminal too, ends what kqueue
+        /// watches there, and crossterm asks kqueue once in a process: the
+        /// next editor (`rusk edit 1,2`) got no key any more.
         pub(super) fn give_stdin_back(&self) {
-            if let Some(stdin) = &self.stdin {
+            if let Some(stdin) = &self.stdin
+                && SILENCED.swap(false, Ordering::Relaxed)
+            {
                 // SAFETY: both descriptors are open.
                 unsafe { libc::dup2(stdin.own.as_raw_fd(), libc::STDIN_FILENO) };
             }
@@ -263,7 +273,13 @@ mod signals {
             self.give_stdin_back();
             SILENCE.store(-1, Ordering::Relaxed);
             self.stdin = None;
-            CAUGHT.store(0, Ordering::Relaxed);
+            // One that came after the editor's loop had its last look, when
+            // the text was in the draft already or given up. It was for rusk,
+            // not for this editor: dropped here, it let the next one open.
+            if let Some(signum) = taken() {
+                // SAFETY: what answers it is what did before the editor.
+                unsafe { libc::raise(signum) };
+            }
         }
     }
 
@@ -639,5 +655,76 @@ pub(super) fn confirm_discard(stdout: &mut io::Stdout, dialog_row: Option<u16>) 
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::signals;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Mutex, MutexGuard};
+
+    /// The signals and stdin are those of the whole process.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// What stdin is at the moment.
+    fn stdin_is() -> (u64, u64) {
+        let file = std::fs::File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
+        let meta = file.metadata().unwrap();
+        (meta.dev(), meta.ino())
+    }
+
+    /// On macOS and the BSDs the second editor of `rusk edit 1,2` got no key
+    /// once stdin had been replaced, if only by itself. `dup2` leaves a trace
+    /// that shows anywhere: it clears the close-on-exec flag.
+    #[test]
+    fn stdin_is_left_alone_when_no_signal_came() {
+        let _alone = alone();
+        // SAFETY: a flag of stdin, which is open.
+        assert_eq!(unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, libc::FD_CLOEXEC) }, 0);
+        let mut restore = signals::watch();
+        restore.give_stdin_back();
+        restore.undo();
+        drop(restore);
+        // SAFETY: as above.
+        let flags = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) };
+        // SAFETY: as above.
+        unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
+    }
+
+    /// A signal may come when the editor has had its last look and puts the
+    /// terminal back: whoever handled it before the editor hears of it then,
+    /// and stdin is what it was.
+    #[test]
+    fn a_signal_the_editor_did_not_take_is_not_lost() {
+        static HEARD: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn hear(signum: libc::c_int) {
+            HEARD.store(signum, Ordering::Relaxed);
+        }
+        let _alone = alone();
+        let hear = hear as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: a handler that only stores a number.
+        let before = unsafe { libc::signal(libc::SIGQUIT, hear) };
+        let stdin = stdin_is();
+
+        let mut restore = signals::watch();
+        // SAFETY: caught, by the handler `watch` has set.
+        unsafe { libc::raise(libc::SIGQUIT) };
+        assert!(signals::pending());
+        assert_ne!(stdin_is(), stdin, "the pipe is in the place of stdin");
+        assert_eq!(HEARD.load(Ordering::Relaxed), 0);
+        restore.undo();
+
+        assert_eq!(HEARD.load(Ordering::Relaxed), libc::SIGQUIT);
+        assert_eq!(stdin_is(), stdin);
+        assert!(!signals::pending());
+        // SAFETY: putting back what `signal` handed out.
+        unsafe { libc::signal(libc::SIGQUIT, before) };
     }
 }

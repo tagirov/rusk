@@ -106,6 +106,10 @@ rusk list --o|--only
 rusk list --сро|--срочно
 rusk list --срочно|--срочно
 rusk list --nothing|
+# A word is compared as it is: no pattern, no regular expression.
+rusk list --x[|
+rusk list --c+|
+rusk list --.|
 rusk list x|
 # A flag on the line is not offered again, nor its other spelling.
 rusk list --todo |-h --help -c --compact --no-compact --json --срочно --x -o --only
@@ -148,10 +152,12 @@ rusk serve --host |
 rusk serve --port |
 rusk serve --port 8080 |-h --help --host --port
 rusk sync |-h --help push pull
+rusk sync -h |-h --help push pull
 rusk sync push |-h --help --force
 rusk sync pull |-h --help --force
 rusk completions |-h --help install show
 rusk c |-h --help install show
+rusk completions -h |-h --help install show
 rusk completions install |-h --help bash zsh fish nu powershell elvish xonsh
 rusk completions show |-h --help bash zsh fish nu powershell elvish xonsh
 rusk completions install bash |-h --help zsh fish nu powershell elvish xonsh

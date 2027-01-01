@@ -127,7 +127,7 @@ function __rusk_has_install_or_show
     set -l cmdline (__rusk_get_cmdline)
     for i in (seq 2 (count $cmdline))
         set -l arg $cmdline[$i]
-        if test "$arg" = "install" -o "$arg" = "show"
+        if contains -- "$arg" install show
             return 0
         end
     end
@@ -146,7 +146,7 @@ function __rusk_complete_flags
     if __rusk_is_flag "$current_word"
         # Filter flags that match current word
         for flag in $flags
-            if string match -qr "^$current_word" -- "$flag"
+            if test (string sub -l (string length -- "$current_word") -- "$flag") = "$current_word"
                 echo $flag
             end
         end
@@ -774,7 +774,7 @@ function __rusk_has_push_or_pull
     set -l cmdline (__rusk_get_cmdline)
     for i in (seq 2 (count $cmdline))
         set -l arg $cmdline[$i]
-        if test "$arg" = "push" -o "$arg" = "pull"
+        if contains -- "$arg" push pull
             return 0
         end
     end
@@ -853,7 +853,7 @@ function __rusk_get_available_shells
     set -l install_show_index 0
     for i in (seq 2 (count $cmdline))
         set -l arg $cmdline[$i]
-        if test "$arg" = "install" -o "$arg" = "show"
+        if contains -- "$arg" install show
             set install_show_index $i
             break
         end

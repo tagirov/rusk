@@ -113,6 +113,9 @@ fn only_leaves_the_other_tasks_out() {
     assert_eq!(ids(&sb, "", &["list", "--todo", "--only"]), [2, 5]);
     assert_eq!(ids(&sb, "", &["list", "-o", "--wip", "--todo"]), [6, 2, 5]);
     assert_eq!(shown_ids(&printed(&sb, "", &["list", "-co", "--todo"])), [2, 5]);
+    // An alias may hold them already, and any other switch of the list.
+    assert_eq!(ids(&sb, "", &["list", "--json", "--todo", "-o", "--only", "-oo"]), [2, 5]);
+    assert_eq!(shown_ids(&printed(&sb, "", &["list", "-c", "--todo", "-co"])), [2, 5]);
 
     // Not "No tasks": there are some.
     assert_eq!(printed(&sb, "", &["list", "--plan", "-o"]), "No matching tasks\n");

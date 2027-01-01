@@ -500,18 +500,19 @@ rusk mark 1 -p"
         #[arg(
             short = 'c',
             long,
-            overrides_with = "no_compact",
+            overrides_with_all = ["compact", "no_compact"],
             help = "Compact view: one row per task, its first line with trailing punctuation cut; `…` marks a task that goes on"
         )]
         compact: bool,
         #[arg(
             long,
-            overrides_with = "compact",
+            overrides_with_all = ["compact", "no_compact"],
             help = "Full view for this run, even with `compact = true` in the config"
         )]
         no_compact: bool,
         #[arg(
             long,
+            overrides_with = "json",
             conflicts_with_all = ["compact", "no_compact"],
             help = "Print the tasks as JSON lines, one task per line, as `rusk <IDS> --json` does"
         )]
@@ -524,6 +525,7 @@ rusk mark 1 -p"
             long,
             help_heading = crate::plugins::HELP_HEADING,
             display_order = 1000,
+            overrides_with = "only",
             help = "Only the tasks these flags pick, without the others"
         )]
         only: bool,

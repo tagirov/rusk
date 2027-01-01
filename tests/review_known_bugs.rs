@@ -3152,7 +3152,9 @@ fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
     ] {
         for ((what, keys), (how, last, code)) in places.iter().flat_map(|place| ends.iter().map(move |end| (place, end))) {
             let sb = Sandbox::with_db(&serde_json::json!([{ "id": 1, "text": text }]).to_string());
-            let steps = [Keys(150, b"typed at "), Keys(150, keys), *last];
+            // Pasted: one frame, where nine keys are nine, too many of a full
+            // screen for a busy machine before the terminal goes.
+            let steps = [Keys(150, b"\x1b[200~typed at \x1b[201~"), Keys(150, keys), *last];
             let Some(run) = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false) else {
                 return;
             };

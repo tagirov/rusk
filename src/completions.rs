@@ -186,7 +186,7 @@ impl Shell {
                     .and_then(|completions| completions.parent())
                     .map(|dir| dir.join("config.nu").display().to_string())
                     .unwrap_or_else(|| "config.nu".to_string());
-                format!("Add to your config.nu ({}):\n  # Load rusk completions module\n  use ($nu.config-path | path dirname | path join \"completions\" \"rusk.nu\") *\n\n  $env.config.completions.external = {{\n    enable: true\n    completer: {{|spans|\n      if ($spans.0 == \"rusk\") {{\n        try {{\n          rusk-completions-main $spans\n        }} catch {{\n          []\n        }}\n      }} else {{\n        []\n      }}\n    }}\n  }}", config_path)
+                format!("Add to your config.nu ({}):\n  # Load rusk completions module\n  use ($nu.config-path | path dirname | path join \"completions\" \"rusk.nu\") *\n\n  # The completer there was goes on with the other commands. With none, `null`\n  # leaves them to nu, which completes file names\n  let completer_before_rusk = $env.config.completions.external?.completer?\n  $env.config.completions.external = {{\n    enable: true\n    completer: {{|spans|\n      if ($spans.0 == \"rusk\") {{\n        try {{\n          rusk-completions-main $spans\n        }} catch {{\n          []\n        }}\n      }} else if $completer_before_rusk != null {{\n        do $completer_before_rusk $spans\n      }} else {{\n        null\n      }}\n    }}\n  }}", config_path)
             }
             Shell::PowerShell => {
                 let profile_path = if cfg!(windows) {

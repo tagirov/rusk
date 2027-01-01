@@ -1249,6 +1249,44 @@ fn sandbox_with_completions_of(shell: &str) -> (common::Sandbox, String) {
     (sb, path)
 }
 
+/// The lines for config.nu make one completer for all commands. Those that are
+/// not rusk's keep what completed them: a completer that was set before, or nu
+/// itself, which an empty list (and not `null`) keeps from its file names.
+#[cfg(unix)]
+#[test]
+fn the_lines_for_config_nu_leave_other_commands_alone() {
+    if !installed("nu", "--version") {
+        eprintln!("nu is not installed: skipped");
+        return;
+    }
+    let (sb, path) = sandbox_with_completions_of("nu");
+    let printed = sb.cmd().args(["completions", "install", "nu"]).output().unwrap();
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    let lines = &printed[printed.find("  # Load rusk").expect("the lines for config.nu")..];
+    let readme = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/completions/README.md")).unwrap();
+    let script = Shell::Nu.get_script().replace("\n#", "\n").replace("\n      ", "\n");
+    let from = |text: &str| {
+        let at = text.find("let completer_before_rusk").expect("the lines for config.nu");
+        text[at..].split_inclusive("\n}\n").next().unwrap().to_string()
+    };
+    assert_eq!(from(&readme), from(&(lines.replace("\n  ", "\n") + "\n")), "README.md says something else");
+    assert_eq!(from(&script), from(&readme), "rusk.nu says something else");
+
+    let config = sb.path().join("home/.config/nushell/config.nu");
+    let own = "$env.config.completions.external = {enable: true, completer: {|spans| [$'mine: ($spans.0)']}}\n";
+    for (before, others) in [("", "null"), (own, "[\"mine: cat\"]")] {
+        fs::write(&config, format!("{before}{lines}\n")).unwrap();
+        let ask = "let complete = $env.config.completions.external.completer\n\
+                   print (do $complete [cat pa] | to nuon) (do $complete [rusk la] | get value | to nuon) \
+                     (do $complete [rusk gen -o pa] | to nuon)";
+        let mut nu = Command::new("nu");
+        common::shell_at_home_in(&mut nu, &sb.path().join("home"));
+        let out = nu.env("PATH", &path).arg("--config").arg(&config).args(["-c", ask]).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert_eq!(said, format!("{others}\n[last]\nnull\n"), "{before:?}");
+    }
+}
+
 /// A file name that bash offers after `gen -o` comes back as it is, whatever
 /// is in it: one with a space was two candidates, one with a quote was put on
 /// the line as it is. What bash adds itself (quotes, a `/`) takes a terminal.

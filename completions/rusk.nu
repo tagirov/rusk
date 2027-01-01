@@ -18,6 +18,9 @@
 #      # Load rusk completions module
 #      use ($nu.config-path | path dirname | path join "completions" "rusk.nu") *
 #
+#      # The completer there was goes on with the other commands. With none, `null`
+#      # leaves them to nu, which completes file names
+#      let completer_before_rusk = $env.config.completions.external?.completer?
 #      $env.config.completions.external = {
 #        enable: true
 #        completer: {|spans|
@@ -27,8 +30,10 @@
 #            } catch {
 #              []
 #            }
+#          } else if $completer_before_rusk != null {
+#            do $completer_before_rusk $spans
 #          } else {
-#            []
+#            null
 #          }
 #        }
 #      }
@@ -664,10 +669,10 @@ def complete-search [cur: string] {
   []
 }
 
-# Complete gen command (-o/--output value is a free-form file path: no candidates)
+# Complete gen command (-o/--output value is a file path: `null` leaves it to nu)
 def complete-gen [cur: string, prev: string] {
   if $prev == "-o" or $prev == "--output" {
-    return []
+    return null
   }
   if ($cur == "") or ($cur | str starts-with "-") {
     return (complete-flags ((get-gen-flags) | append (get-common-flags)) $cur)

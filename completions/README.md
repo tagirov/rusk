@@ -210,6 +210,9 @@ Linux), to enable external completions:
 # Load the rusk completions module
 use ($nu.config-path | path dirname | path join "completions" "rusk.nu") *
 
+# The completer there was goes on with the other commands. With none, `null`
+# leaves them to nu, which completes file names
+let completer_before_rusk = $env.config.completions.external?.completer?
 $env.config.completions.external = {
   enable: true
   completer: {|spans|
@@ -219,8 +222,10 @@ $env.config.completions.external = {
       } catch {
         []
       }
+    } else if $completer_before_rusk != null {
+      do $completer_before_rusk $spans
     } else {
-      []
+      null
     }
   }
 }

@@ -10,6 +10,7 @@ rust-version = "1.89"
 description = "A cross-platform terminal task/prompt manager with a minimalist interface"
 license = "GPL-3.0-only"
 repository = "https://github.com/tagirov/rusk"
+homepage = "https://rusk.tg.deno.net"
 
 [lib]
 name = "rusk"

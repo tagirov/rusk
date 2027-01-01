@@ -11,6 +11,8 @@
   <img src="rusk.gif" alt="rusk demo" width="860">
 </p>
 
+<p align="center"><a href="https://rusk.tg.deno.net">Try rusk in your browser</a></p>
+
 <br />
 
 - One binary for Linux, macOS and Windows.

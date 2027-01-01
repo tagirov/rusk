@@ -462,12 +462,18 @@ function taskTag(t) {
 // for its turn at the database (20 s, `TURN_WITHIN` in server.rs); the CLI
 // gives curl the same. (`RUSK.timeoutMs` is for tests.)
 const timeoutMs = () => RUSK.timeoutMs || 30000;
-const TIMED_OUT = "The server did not answer in time. If you were changing something, it may still "
-  + "have gone through - check the list before repeating it.";
 
 // One request. `opts.expect` says what the answer has to look like: a 200
 // from something else than rusk (a captive portal) is not a success.
 async function api(path, opts = {}) {
+  // No answer, or none from rusk. A change may have been made all the same,
+  // and whoever takes this for a refusal makes it twice: see mutate().
+  const unanswered = (msg, status) => {
+    const e = new ApiError(msg, status);
+    e.unanswered = !!opts.method;
+    if (e.unanswered) e.message += ". The change may still have gone through - check the list before repeating it.";
+    return e;
+  };
   const headers = { "Content-Type": "application/json" };
   if (opts.ifMatch) headers["If-Match"] = '"' + opts.ifMatch + '"';
   // Without a time limit one request that is never answered (the server
@@ -480,7 +486,7 @@ async function api(path, opts = {}) {
     timer = setTimeout(() => {
       // In this order: aborting rejects the request too, and the race is
       // to be won by the reason, not by the browser's "aborted".
-      reject(new ApiError(TIMED_OUT));
+      reject(unanswered("The server did not answer in time"));
       ctl.abort();
     }, timeoutMs());
   });
@@ -495,7 +501,7 @@ async function api(path, opts = {}) {
     } catch (e) {
       // The browser's own wording ("Failed to fetch", "Load failed") says
       // nothing to the user.
-      throw e instanceof ApiError ? e : new ApiError("Cannot reach the server");
+      throw e instanceof ApiError ? e : unanswered("Cannot reach the server");
     }
     if (res.status === 401) {
       // The token changed or the cookie is gone. A reload shows the sign-in
@@ -508,21 +514,25 @@ async function api(path, opts = {}) {
     }
     if (!res.ok) {
       let msg = "The server answered HTTP " + res.status;
+      // A proxy in front of rusk that got no answer knows nothing of the
+      // change. rusk says so when it has not made it.
+      let unknown = res.status >= 502 && res.status <= 504;
       try {
         const body = await inTime(res.json());
         if (body && typeof body.error === "string" && body.error) msg = body.error;
+        if (body && body.nothing_changed === true) unknown = false;
       } catch (e) {}
-      throw new ApiError(msg, res.status);
+      throw unknown ? unanswered(msg, res.status) : new ApiError(msg, res.status);
     }
     let value = null;
     if (res.status !== 204) {
       try {
         value = await inTime(res.json());
       } catch (e) {
-        throw e instanceof ApiError ? e : new ApiError("Bad response from the server");
+        throw e instanceof ApiError ? e : unanswered("Bad response from the server");
       }
     }
-    if (opts.expect && !opts.expect(value)) throw new ApiError("Bad response from the server");
+    if (opts.expect && !opts.expect(value)) throw unanswered("Bad response from the server");
     return value;
   } finally {
     clearTimeout(timer);
@@ -585,6 +595,8 @@ function mutate(run, opts = {}) {
           try { await refresh(); } catch (e2) { e.reread = e2; }
         }
         if (opts.fail) opts.fail(e); else bannerFor(e);
+        // Made or not, the list shows it, if it can be had.
+        if (e.unanswered) await refresh().catch(() => {});
       }
     } finally {
       if (id != null) {

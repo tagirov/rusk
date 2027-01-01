@@ -335,7 +335,7 @@ enum HelpRow {
 const HELP_TITLE: &str = "Rusk Interactive Editor";
 const HELP_HINT: &str = "press any key to return";
 /// The hint where not all of it fits: these keys do not return.
-const HELP_HINT_SCROLL: &str = "↑ ↓ PageUp PageDown scroll, any other key returns";
+const HELP_HINT_SCROLL: &str = "↑ ↓ PageUp PageDown Home End scroll, any other key returns";
 
 const HELP_ROWS: &[HelpRow] = &[
     HelpRow::Section("Navigation"),

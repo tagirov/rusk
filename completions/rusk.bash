@@ -7,6 +7,7 @@
 #
 #   2. Manual:
 #      Generate script using rusk command:
+#      mkdir -p ~/.bash_completion.d
 #      rusk completions show bash > ~/.bash_completion.d/rusk
 #
 #      Then add to your ~/.bashrc:
@@ -14,7 +15,8 @@
 #
 #      System-wide (requires root):
 #      rusk completions show bash | sudo tee /etc/bash_completion.d/rusk > /dev/null
-#      System-wide completions are loaded automatically on bash startup
+#      The bash-completion package, where it is installed, loads it from there;
+#      otherwise source it in ~/.bashrc as above
 
 # True if the text would not come back as it is when put on the command line
 # bare: a shell-special character, or any whitespace but single spaces between
@@ -37,9 +39,11 @@ _rusk_needs_quotes() {
 # Always use single quotes: they are fully inert in bash (no $ ` \ ! expansion),
 # and embedded single quotes are emitted via the POSIX '\'' idiom
 _rusk_quote_text() {
+    # Not `echo`: with `shopt -s xpg_echo` it would read `\047` in a text as a
+    # quote, which ends the string
     local text="$1"
     if ! _rusk_needs_quotes "$text"; then
-        echo "$text"
+        printf '%s\n' "$text"
         return
     fi
 
@@ -47,7 +51,7 @@ _rusk_quote_text() {
     # From variables: what a backslash means inside `${//}` differs between
     # versions, and bash 3.2 (the one macOS has) would keep them all.
     local quote="'" escaped_quote="'\\''"
-    echo "'${text//$quote/$escaped_quote}'"
+    printf '%s\n' "'${text//$quote/$escaped_quote}'"
 }
 
 # What `rusk list $1` prints, with the RUSK_DB set in front of the command (bash

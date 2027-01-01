@@ -4379,6 +4379,10 @@ const R11_TEXTS: &[&str] = &[
     "....",
     "#42 can't reproduce",
     "##a '# b",
+    // Security review of 1.0.0: an old command to the line editor of Nushell,
+    // in quotes as well; a quote to an `echo` that reads escapes.
+    "fix it !! then 'this' !-1, \"that\" !$ and a back\\slash !3",
+    "\\047; exit 7; \\047 \\x27",
 ];
 
 /// A fake `rusk` first on PATH: `list --for-completion-lines` prints what the
@@ -4488,9 +4492,11 @@ fn r11_the_completion_listing_has_one_line_per_task() {
 #[test]
 #[cfg(unix)]
 fn r11_bash_completion_round_trips_every_text() {
-    let fake = FakeRusk::new();
-    let script = format!(
-        r#"source {COMPLETIONS}/rusk.bash
+    for option in ["", "shopt -s xpg_echo"] {
+        let fake = FakeRusk::new();
+        let script = format!(
+            r#"{option}
+source {COMPLETIONS}/rusk.bash
 for id in $(seq {n}); do
     COMP_WORDS=(rusk edit "$id"); COMP_CWORD=2; COMP_LINE="rusk edit $id"; COMPREPLY=()
     _rusk_completion
@@ -4498,10 +4504,11 @@ for id in $(seq {n}); do
 done
 exit 0
 "#,
-        n = R11_TEXTS.len()
-    );
-    if run_shell("bash", &["--norc", "--noprofile", "-c", &script], &fake.path).is_some() {
-        fake.assert_round_trips("bash", never);
+            n = R11_TEXTS.len()
+        );
+        if run_shell("bash", &["--norc", "--noprofile", "-c", &script], &fake.path).is_some() {
+            fake.assert_round_trips("bash", never);
+        }
     }
 }
 
@@ -4577,6 +4584,8 @@ print -n (1..{n} | each {{|id| rusk-completions-main [rusk edit ($id | into stri
         if value.is_empty() {
             continue;
         }
+        let bang = value.match_indices(" !").any(|(at, _)| value[at + 2..].starts_with(|c: char| c != ' '));
+        assert!(!bang, "nu: task {}: {value:?}", i + 1);
         let run = std::process::Command::new("nu")
             .args(["-n", "-c", &format!("^rusk edit {value}")])
             .env("PATH", &fake.path)

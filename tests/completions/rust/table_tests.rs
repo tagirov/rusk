@@ -668,9 +668,10 @@ fn zsh_reads_in_the_line_which_database_it_is() {
     path.extend(path_without_plugins(&[]));
     let (plain, other, work) =
         ("1 db tasks.json conf rusk.conf", "1 db other conf rusk.conf", "1 db work conf rusk.conf");
-    let alias = "NAME=tasks\nalias rw='RUSK_DB=~/work rusk' rr=rw rr2='cd /; rr' rw2='noglob rw'\n";
+    let alias = "NAME=tasks\nwork() { export RUSK_DB=work }\nalias rw='RUSK_DB=~/work rusk' rr=rw rr2='cd /; rr' rw2='noglob rw'\n";
     let function = "rusk() { RUSK_DB=work command rusk \"$@\"; }\n";
-    let tables: [(&str, &[(&str, &str)]); 2] = [
+    let autocd = "setopt autocd\n";
+    let tables: [(&str, &[(&str, &str)]); 3] = [
         (
             alias,
             &[
@@ -716,6 +717,26 @@ fn zsh_reads_in_the_line_which_database_it_is() {
                 ("for i in 1 2; do true; done; rusk edit 1", plain),
                 ("export RUSK_DB=$(touch pwned); rusk edit 1", ""),
                 ("NAME=$(touch pwned); rusk edit 1", plain),
+                // Somewhere else the default database is another one, and so is a
+                // relative RUSK_DB. A file or a function may set anything.
+                ("cd /; rusk edit 1", ""),
+                ("cd / && RUSK_DB=./other rusk edit 1", ""),
+                ("export RUSK_DB=other; pushd /; rusk edit 1", ""),
+                ("cd / && RUSK_DB=~/other rusk edit 1", other),
+                ("cd /; RUSK_DB=\"$HOME/other\" rusk edit 1", other),
+                ("cd /; rw edit 1", work),
+                ("cd /; RUSK_DB=~+/other rusk edit 1", ""),
+                ("builtin cd /; rusk edit 1", ""),
+                ("/; rusk edit 1", plain),
+                ("(cd /; rusk edit 1", ""),
+                ("(cd /; ls); rusk edit 1", plain),
+                ("(export RUSK_DB=other; cd /); ( rusk edit 1", plain),
+                ("ls; rusk edit 1", plain),
+                ("source env; rusk edit 1", ""),
+                (". ./env; RUSK_DB=other rusk edit 1", ""),
+                ("eval $NAME; rusk edit 1", ""),
+                ("work; rusk edit 1", ""),
+                ("echo work cd; rusk edit 1", plain),
                 // A command within another one is a line of its own.
                 ("echo $(rusk edit 1", plain),
                 ("cat <(RUSK_DB=other rusk edit 1", other),
@@ -743,6 +764,15 @@ fn zsh_reads_in_the_line_which_database_it_is() {
                 ("! rusk edit 1", work),
                 ("command rusk edit 1", plain),
                 ("env rusk edit 1", plain),
+            ],
+        ),
+        (
+            autocd,
+            &[
+                ("/; rusk edit 1", ""),
+                (".. && rusk edit 1", ""),
+                ("~; rusk edit 1", ""),
+                ("ls /; rusk edit 1", plain),
             ],
         ),
     ];

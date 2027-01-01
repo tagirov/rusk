@@ -57,8 +57,9 @@ _rusk_quote_text() {
 # zsh has put that one in before it completes, but not in LBUFFER. What an
 # earlier command of the line sets for the shell counts as well:
 # `export RUSK_DB=x; rusk edit 1`. Nothing is asked when the line cannot tell:
-# behind ssh or sudo, for a value that takes a command to run, or after one that
-# may not have been set: `false && export RUSK_DB=x; rusk edit 1`. Its messages
+# behind ssh or sudo, for a value that takes a command to run, after one that
+# may not have been set (`false && export RUSK_DB=x; rusk edit 1`), or after a
+# `cd` or anything else that may change what the database is. Its messages
 # are not for the command line: a mistake in the config, or a $1 that an older
 # rusk does not know.
 _rusk_ask_list() {
@@ -67,8 +68,11 @@ _rusk_ask_list() {
     # `rusk_after`: what stands between this command and the one before it.
     # `rusk_maybe`: something was set behind a `&&`, so only if that was reached
     # `rusk_branch`: from here on a command may run later, or not at all
-    local rusk_after=";" rusk_maybe="" rusk_branch=""
-    # `rusk_subs`: how much was set in front of each `(` that is open
+    local rusk_after=";" rusk_maybe="" rusk_branch="" rusk_moved=""
+    # `rusk_moved`: the shell may be in another directory by then, or have got
+    # other variables
+    # `rusk_subs`: how much was set in front of each `(` that is open, and
+    # `rusk_lost` and `rusk_moved` there
     local -a rusk_line rusk_vars rusk_aliases rusk_set rusk_subs
     rusk_line=(${(z)${:-"$PREBUFFER$LBUFFER"}})
     while (( ${#rusk_line} )); do
@@ -92,13 +96,14 @@ _rusk_ask_list() {
             [[ "$rusk_word" == (';'|'||') && -n "$rusk_maybe" ]] && rusk_lost=1
             # `RUSK_DB=x && true &` sets it in the background only
             [[ "$rusk_word" == ('&'|'&|'|'&!') && "${rusk_set[*]}" == *RUSK_* ]] && rusk_lost=1
-            [[ "$rusk_word" == '(' ]] && rusk_subs+=(${#rusk_set})
+            [[ "$rusk_word" == '(' ]] && rusk_subs+=(${#rusk_set} "$rusk_lost" "$rusk_moved")
             rusk_after="$rusk_word"
             rusk_at=front rusk_call="" rusk_export="" rusk_vars=() rusk_aliases=()
         elif [[ "$rusk_word" == ')' ]] && (( ${#rusk_subs} )); then
-            # What a subshell has set is gone with it
-            rusk_set=("${(@)rusk_set[1,${rusk_subs[-1]}]}")
-            rusk_subs[-1]=()
+            # What a subshell has set is gone with it, and where it went
+            rusk_set=("${(@)rusk_set[1,${rusk_subs[-3]}]}")
+            rusk_lost="${rusk_subs[-2]}" rusk_moved="${rusk_subs[-1]}"
+            rusk_subs[-3,-1]=()
             rusk_at=other rusk_maybe=""
         elif [[ "$rusk_at" == unknown && ! "$rusk_word" =~ '^[A-Za-z_][A-Za-z0-9_]*[+]?=' ]]; then
             rusk_at=other
@@ -122,8 +127,16 @@ _rusk_ask_list() {
             rusk_call+="$rusk_word "
         elif (( ! ${reswords[(Ie)$rusk_word]} )); then
             rusk_at=other
+            # The default database is that of the directory, and a function may
+            # export anything
+            [[ "$rusk_word" == (cd|chdir|pushd|popd|source|.|eval|builtin) ]] \
+                || [[ -o autocd && ( "$rusk_word" == (*/*|\~*) || -d "$rusk_word" ) ]] \
+                || (( ${+functions[$rusk_word]} )) && rusk_moved=1
         fi
     done
+    # Unless the command names a database that is the same one everywhere (`~+`,
+    # `~-` and `~1` are not)
+    [[ -n "$rusk_moved" && "${rusk_vars[*]}" != *RUSK_DB=(|\")(/|\~[^-+0-9]|\$HOME/)* ]] && rusk_lost=1
     [[ "$rusk_at" == rusk && -z "$rusk_lost" ]] && whence rusk >/dev/null || return
     (
         for rusk_word in "${rusk_set[@]}"; do

@@ -289,9 +289,23 @@ def needs-quotes [text: string] {
 # string r#'...'#, which ends at the first ' followed by its hashes, so it
 # gets one # more than the longest run of them after a ' in the text. The '
 # that opens it counts as well, for a text that begins with #
+#
+# After a space the line editor takes `!!`, `!-1`, `!3` or `!$` for an old
+# command when the line is entered, in quotes as well. That command would bring
+# quotes of its own and end the string, and the rest of the text would run. So a
+# text with one has its ! written as \u{21}, which double quotes read
 def quote-if-needed [text: string] {
   if not (needs-quotes $text) {
     return $text
+  }
+  if ($text =~ '\s!\S') {
+    let escaped = (
+      $text
+      | str replace --all '\' '\\'
+      | str replace --all '"' '\"'
+      | str replace --all '!' '\u{21}'
+    )
+    return $'"($escaped)"'
   }
   if not ($text | str contains "'") {
     return $"'($text)'"

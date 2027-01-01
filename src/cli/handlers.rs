@@ -896,7 +896,8 @@ impl HandlerCLI {
     pub fn handle_list_tasks_for_old_completion(tasks: &[Task]) -> Result<()> {
         let mut listing = String::new();
         for task in tasks {
-            let lines: Vec<&str> = task.text.lines().collect();
+            let text = if fits_a_command_line(&task.text) { task.text.as_str() } else { "" };
+            let lines: Vec<&str> = text.lines().collect();
             if let Some(first) = lines.first() {
                 listing.push_str(&format!("{}\t{}\n", task.id, first));
                 for line in lines.iter().skip(1) {
@@ -919,16 +920,24 @@ impl HandlerCLI {
     }
 }
 
+/// Whether a shell may put `text` on its command line: a NUL cannot be passed
+/// as an argument at all, and DEL and the C1 controls go to the terminal as
+/// they are in bash, fish and nu, which obeys them at once (security review of
+/// 1.0.0). The other controls every shell shows as `^[` or the like.
+fn fits_a_command_line(text: &str) -> bool {
+    !text.contains(|c: char| c == '\0' || c.is_control() && c >= '\x7f')
+}
+
 /// A task as the completion scripts read it: `<id>\t<text>\n`, and the
 /// line holds nothing else. In the text a backslash is `\\`, a line feed
 /// `\n`, a carriage return `\r` and a tab `\t` — what `printf %b` and its
 /// like in every shell decode — so no part of a text can be read as a line
 /// of its own, and the first tab of a line is the one after the id. A text
-/// with a NUL cannot be passed as an argument at all: its field is left
-/// empty, and the scripts offer nothing for it.
+/// [no command line takes](fits_a_command_line) has an empty field, and the
+/// scripts offer nothing for it.
 pub(crate) fn completion_line(task: &Task) -> String {
     let mut line = format!("{}\t", task.id);
-    if !task.text.contains('\0') {
+    if fits_a_command_line(&task.text) {
         for c in task.text.chars() {
             match c {
                 '\\' => line.push_str("\\\\"),
@@ -971,6 +980,11 @@ mod tests {
             "7\ta\\\\nb \\\\\\\\ c\\r\\nd\\n\n"
         );
         assert_eq!(completion_line(&task(9, "nul\0byte")), "9\t\n");
+        // What a shell would hand to the terminal as it is.
+        for text in ["csi\u{9b}2J", "osc\u{9d}0;title\u{9c}", "del\x7f"] {
+            assert_eq!(completion_line(&task(9, text)), "9\t\n", "{text:?}");
+        }
+        assert_eq!(completion_line(&task(9, "esc\x1b[2J \u{a0}é")), "9\tesc\x1b[2J \u{a0}é\n");
     }
 
     /// A failed save says the text was kept only if the draft is there; if

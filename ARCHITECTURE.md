@@ -974,6 +974,9 @@ looking at a snapshot:
   `eval` of bash and zsh. A module of nu or Elvish does not see the user's
   functions, and Xonsh would have to run one in a thread of its own: nu and
   Xonsh offer no text then, Elvish is told by `$rusk:program~`.
+- Behind sudo, ssh and env the rest of the line is completed as a line of its
+  own. bash and fish tell of it in the stack of their functions only
+  (`_comp_command_offset`, `__fish_complete_subcommand`), zsh in `LBUFFER`.
 - zsh gives its script the words from `rusk` on. The variables in front of
   it, and an alias that zsh has put in, are only in `LBUFFER`:
   `_rusk_ask_list` reads the last command there as the shell would, and asks

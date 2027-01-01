@@ -78,6 +78,13 @@ it again to have the commands and flags of the new version completed.
   task that the line changes.
   - nu and Xonsh offer no text then. `rusk edit 1` opens the editor.
   - Elvish has to be told (see [Elvish](#elvish)).
+- **Behind another command**: `sudo rusk edit 1<tab>` and
+  `ssh server rusk edit 1<tab>` offer no text in bash (where the bash-completion
+  package completes them), zsh and fish: the line changes another database.
+  - Nor does `env RUSK_DB=… rusk edit 1<tab>` in bash and fish, which do not tell
+    a script what `env` sets.
+  - Elvish and Xonsh do not tell a script of the `sudo`: the text is the one of
+    your own database there.
 
 - **Variables in front of the command**: `RUSK_CONFIG=other.conf rusk list <tab>`
   offers the flags of that config, `RUSK_DB=other.json rusk edit 1<tab>` the

@@ -185,16 +185,22 @@ fn batch_script(shell: &str, script: &Path, first: &str, cases: &[Case]) -> Stri
     let mut out = if shell == "elvish" { String::new() } else { first.to_string() };
     match shell {
         "bash" => {
-            out.push_str(&format!("source '{script}'\n"));
+            // Behind sudo it is the bash-completion package that calls the
+            // script, as if the line began with the words after it.
+            out.push_str(&format!("source '{script}'\n_comp_command_offset() {{ _rusk_completion; }}\n"));
             for (i, case) in cases.iter().enumerate() {
-                let w = words(&case.line);
+                let (call, line) = match case.line.strip_prefix("sudo ") {
+                    Some(line) => ("_comp_command_offset", line),
+                    None => ("_rusk_completion", case.line.as_str()),
+                };
+                let w = words(line);
                 let quoted: Vec<String> = w.iter().map(|w| single_quoted(w)).collect();
                 out.push_str(&format!(
                     "COMP_WORDS=({}); COMP_CWORD={}; COMP_LINE={}; COMP_POINT=${{#COMP_LINE}}; COMPREPLY=(); \
-                     _rusk_completion; printf '{i}\\t'; printf '%s\\x1f' \"${{COMPREPLY[@]}}\"; echo\n",
+                     {call}; printf '{i}\\t'; printf '%s\\x1f' \"${{COMPREPLY[@]}}\"; echo\n",
                     quoted.join(" "),
                     w.len() - 1,
-                    single_quoted(&case.line)
+                    single_quoted(line)
                 ));
             }
         }
@@ -771,6 +777,43 @@ fn the_rusk_that_the_line_would_run_is_asked() {
             }
         }
         wrong
+    });
+}
+
+/// Behind sudo the line changes the database of another user, behind ssh that
+/// of another machine; the text of this one's task has no place there. (nu and
+/// PowerShell do not complete rusk there. Elvish and Xonsh do behind sudo, and
+/// do not tell the script.)
+#[test]
+#[cfg(unix)]
+fn no_text_of_this_database_is_offered_behind_sudo() {
+    in_every_shell(|shell| {
+        let lines = match shell.name {
+            "bash" => "rusk edit 1|\"1 buy milk\"\nsudo rusk edit 1|\nsudo rusk edit -|-h --help",
+            "zsh" => "rusk edit 1|\"1 buy milk\"\nsudo rusk edit 1|\nssh server rusk edit 1|\nsudo rusk edit -|-h --help",
+            "fish" => {
+                "rusk edit 1 |\"buy milk\"\n\
+                 command rusk edit 1 |\"buy milk\"\n\
+                 sudo rusk edit 1 |-h --help -d --date -a --after\n\
+                 ssh server rusk edit 1 |-h --help -d --date -a --after\n\
+                 rusk list --o|--one\n\
+                 env RUSK_DB=other rusk list --o|"
+            }
+            _ => return Vec::new(),
+        };
+        let sb = common::Sandbox::new();
+        sb.add_program("rusk", "#!/bin/sh\ncase $2 in *-lines) printf '1\\tbuy milk\\n';; *) echo --one;; esac\n");
+        // fish completes the commands that are there.
+        sb.add_program("sudo", "#!/bin/sh\n");
+        sb.add_program("ssh", "#!/bin/sh\n");
+        let mut path = vec![sb.programs_dir()];
+        path.extend(path_without_plugins(&[]));
+        // Without a config (-N) fish 3 does not look for its own completions.
+        let first = match shell.name {
+            "fish" => "set -q fish_complete_path[1]; or set fish_complete_path $__fish_data_dir/completions\n",
+            _ => "",
+        };
+        wrong_answers_after(first, shell, &cases(lines), &sb, &path)
     });
 }
 

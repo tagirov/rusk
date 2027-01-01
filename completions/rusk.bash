@@ -57,6 +57,9 @@ _rusk_quote_text() {
 # are not for the command line: a mistake in the config, or a $1 that an older
 # rusk does not know.
 _rusk_ask_list() {
+    # What bash-completion hands over from behind sudo, env and the like is
+    # without them: it may be for the database of root, or for one that env sets
+    [[ " ${FUNCNAME[*]} " == *command_offset* ]] && return
     type rusk >/dev/null 2>&1 || return
     (
         [[ "$COMP_LINE" =~ RUSK_DB=([^\ ]+) ]] && export RUSK_DB="${BASH_REMATCH[1]}"

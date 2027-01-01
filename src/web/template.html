@@ -559,6 +559,7 @@ async function refresh() {
 //              costs what was typed
 //   opts.fail  shows the error where the user is looking; the banner by
 //              default
+//   opts.saves false where there is nothing to save
 //
 // Resolves to whether the change went through; never rejects.
 let pending = Promise.resolve();
@@ -587,7 +588,7 @@ function mutate(run, opts = {}) {
       if (applied) {
         // The change is on the server, only the look at the result failed.
         // Said so, or the user would make the change once more.
-        bannerFor(e, "Saved, but the list could not be re-read: ");
+        bannerFor(e, (opts.saves === false ? "The" : "Saved, but the") + " list could not be re-read: ");
       } else {
         if (e.status === 412) {
           // What the page showed was out of date and nothing was changed:
@@ -614,9 +615,9 @@ function mutate(run, opts = {}) {
   return outcome;
 }
 
-// Re-reads the list: a change that changes nothing.
+// Re-reads the list: a change that changes nothing, and does not say "Saved".
 function reload() {
-  return mutate(async () => {});
+  return mutate(async () => {}, { saves: false });
 }
 
 function findTask(id) {

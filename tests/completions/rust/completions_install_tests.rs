@@ -1249,6 +1249,41 @@ fn sandbox_with_completions_of(shell: &str) -> (common::Sandbox, String) {
     (sb, path)
 }
 
+/// A file name that bash offers after `gen -o` comes back as it is, whatever
+/// is in it: one with a space was two candidates, one with a quote was put on
+/// the line as it is. What bash adds itself (quotes, a `/`) takes a terminal.
+#[cfg(unix)]
+#[test]
+fn bash_quotes_the_file_names_it_completes() {
+    use common::PtyStep::Keys;
+    if !installed("bash", "--version") {
+        eprintln!("bash is not installed: skipped");
+        return;
+    }
+    let sb = common::Sandbox::new();
+    fs::create_dir(sb.path().join("two words")).unwrap();
+    for name in ["my page.html", "it's.html", "$HOME.html", "two words/page.html"] {
+        fs::write(sb.path().join(name), "").unwrap();
+    }
+    let rc = sb.path().join("bashrc");
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/completions/rusk.bash");
+    let rusk = "rusk() { printf '%s\\n' \"$3\" >> args; }";
+    fs::write(&rc, format!("PS1='ready> '\nsource '{script}'\n{rusk}\n")).unwrap();
+    let steps = [
+        Keys(300, b"rusk gen -o my\t\r"),
+        Keys(300, b"rusk gen -o it\t\r"),
+        Keys(300, b"rusk gen -o \\$\t\r"),
+        Keys(300, b"rusk gen -o \"my\t\r"),
+        Keys(300, b"rusk gen --output two\tpa\t\r"),
+        Keys(300, b"exit\r"),
+    ];
+    let argv = ["/usr/bin/env", "bash", "--noprofile", "--rcfile", rc.to_str().unwrap(), "-i"];
+    let Some(run) = sb.program_in_pty(&argv, &[("INPUTRC", "/dev/null")], b"ready> ", &steps, false) else { return };
+    let screen = String::from_utf8_lossy(&run.screen).into_owned();
+    let args = fs::read_to_string(sb.path().join("args")).unwrap_or_default();
+    assert_eq!(args, "my page.html\nit's.html\n$HOME.html\nmy page.html\ntwo words/page.html\n", "{screen}");
+}
+
 /// What the instructions say is enough: `use rusk` in rc.elv, and Tab puts
 /// the text of the task on the line. The module compiles in an interactive
 /// Elvish only, so this takes a terminal.

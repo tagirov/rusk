@@ -513,8 +513,16 @@ _rusk_completion() {
 
         gen|g)
             if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
-                # Output value is a file path: offer filesystem completion
-                COMPREPLY=($(compgen -f -- "$cur"))
+                # Output value is a file path: offer filesystem completion,
+                # each name as it is. Told that they are file names, bash
+                # quotes them for the line and puts a `/` after a directory.
+                local path
+                while IFS= read -r path; do
+                    [[ -n "$path" ]] && COMPREPLY+=("$path")
+                done <<< "$(compgen -f -- "$cur")"
+                # bash 3.2 has no compopt: a compgen of files in this shell,
+                # not in a subshell, tells it the same
+                compopt -o filenames 2>/dev/null || compgen -f /nowhere/ >/dev/null
             elif [[ -z "$cur" ]] || [[ "$cur" == -* ]]; then
                 _rusk_complete_gen_flags
             fi

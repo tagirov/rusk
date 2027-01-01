@@ -54,28 +54,67 @@ _rusk_quote_text() {
 # The text of a task has to be the one that the line changes, and another
 # database may be picked by a function or an alias called rusk, by the variables
 # in front of it, or by those of an alias like `rw='RUSK_DB=~/work.json rusk'`:
-# zsh has put that one in before it completes, but not in LBUFFER. Nothing is
-# asked when the line cannot tell: behind ssh or sudo, or for a value that takes
-# a command to run. Its messages are not for the command line: a mistake in the
-# config, or a $1 that an older rusk does not know.
+# zsh has put that one in before it completes, but not in LBUFFER. What an
+# earlier command of the line sets for the shell counts as well:
+# `export RUSK_DB=x; rusk edit 1`. Nothing is asked when the line cannot tell:
+# behind ssh or sudo, for a value that takes a command to run, or after one that
+# may not have been set: `false && export RUSK_DB=x; rusk edit 1`. Its messages
+# are not for the command line: a mistake in the config, or a $1 that an older
+# rusk does not know.
 _rusk_ask_list() {
     # `rusk_at`: in front of the name of the command, or what the name is
-    local rusk_word rusk_call="" rusk_at=front
-    local -a rusk_line rusk_vars rusk_aliases
+    local rusk_word rusk_call="" rusk_at=front rusk_export="" rusk_lost=""
+    # `rusk_after`: what stands between this command and the one before it.
+    # `rusk_maybe`: something was set behind a `&&`, so only if that was reached
+    # `rusk_branch`: from here on a command may run later, or not at all
+    local rusk_after=";" rusk_maybe="" rusk_branch=""
+    # `rusk_subs`: how much was set in front of each `(` that is open
+    local -a rusk_line rusk_vars rusk_aliases rusk_set rusk_subs
     rusk_line=(${(z)${:-"$PREBUFFER$LBUFFER"}})
     while (( ${#rusk_line} )); do
         rusk_word="${rusk_line[1]}"
         rusk_line[1]=()
-        if [[ "$rusk_word" == (';'|'&'|'&&'|'||'|'|'|'|&'|'&|'|'&!'|'(') ]]; then
-            # What stands in front of one command is not for the next one
-            rusk_at=front rusk_call="" rusk_vars=() rusk_aliases=()
-        elif [[ "$rusk_at" != front ]]; then
-            continue
-        elif [[ "$rusk_word" == rusk ]]; then
-            rusk_at=rusk
+        [[ "$rusk_word" == (then|else|elif|do|case|function|*'()') ]] && rusk_branch=1
+        if (( ! ${#rusk_line} )) && [[ "$rusk_word" == *('`'|'$('|[\<\>=]'(')* ]]; then
+            # The cursor is in a command of its own: `echo $(rusk edit 1`
+            rusk_at=front rusk_call="" rusk_export="" rusk_vars=() rusk_aliases=()
+            rusk_line=(${(z)rusk_word#*(\`|\$\(|[\<\>=]\()})
+        elif [[ "$rusk_word" == (';'|'&'|'&&'|'||'|'|'|'|&'|'&|'|'&!'|'(') ]]; then
+            # What stands in front of one command is not for the next one, but
+            # with no command behind it, it is for the shell
+            if [[ "$rusk_word" == (';'|'&&'|'||') && "$rusk_at" == (front|unknown) && -z "$rusk_call" ]]; then
+                if [[ "${rusk_vars[*]}" == *RUSK_* ]]; then
+                    [[ "$rusk_at" == unknown || -n "$rusk_branch" || "$rusk_after" == ('||'|'|'|'|&') ]] && rusk_lost=1
+                    [[ "$rusk_after" == '&&' ]] && rusk_maybe=1
+                fi
+                [[ "$rusk_at" == front ]] && rusk_set+=("${rusk_vars[@]}")
+            fi
+            [[ "$rusk_word" == (';'|'||') && -n "$rusk_maybe" ]] && rusk_lost=1
+            # `RUSK_DB=x && true &` sets it in the background only
+            [[ "$rusk_word" == ('&'|'&|'|'&!') && "${rusk_set[*]}" == *RUSK_* ]] && rusk_lost=1
+            [[ "$rusk_word" == '(' ]] && rusk_subs+=(${#rusk_set})
+            rusk_after="$rusk_word"
+            rusk_at=front rusk_call="" rusk_export="" rusk_vars=() rusk_aliases=()
+        elif [[ "$rusk_word" == ')' ]] && (( ${#rusk_subs} )); then
+            # What a subshell has set is gone with it
+            rusk_set=("${(@)rusk_set[1,${rusk_subs[-1]}]}")
+            rusk_subs[-1]=()
+            rusk_at=other rusk_maybe=""
+        elif [[ "$rusk_at" == unknown && ! "$rusk_word" =~ '^[A-Za-z_][A-Za-z0-9_]*[+]?=' ]]; then
+            rusk_at=other
+        elif [[ "$rusk_at" != (front|unknown) ]]; then
+            # `unset RUSK_DB`, or `then export RUSK_DB=x`
+            [[ "$rusk_at" == other && "$rusk_word" == *RUSK_* ]] && rusk_lost=1
+        elif [[ "$rusk_word" == export ]]; then
+            rusk_export=1
+        elif [[ -n "$rusk_export" && "$rusk_word" =~ '^[A-Za-z_][A-Za-z0-9_]*$' ]]; then
+            rusk_vars+=("export $rusk_word")
         elif [[ "$rusk_word" =~ '^[A-Za-z_][A-Za-z0-9_]*[+]?=' ]]; then
             [[ "$rusk_word" == *('`'|'$('|'${('|[\<\>=]'(')* ]] && rusk_at=unknown
             rusk_vars+=("$rusk_word")
+            [[ -n "$rusk_export" ]] && rusk_vars+=("export ${rusk_word%%[+=]*}")
+        elif [[ "$rusk_word" == rusk ]]; then
+            rusk_at=rusk
         elif [[ -z "$rusk_call" ]] && (( ${+aliases[$rusk_word]} && ! ${rusk_aliases[(Ie)$rusk_word]} )); then
             rusk_aliases+=("$rusk_word")
             rusk_line=(${(z)aliases[$rusk_word]} "${rusk_line[@]}")
@@ -85,8 +124,11 @@ _rusk_ask_list() {
             rusk_at=other
         fi
     done
-    [[ "$rusk_at" == rusk ]] && whence rusk >/dev/null || return
+    [[ "$rusk_at" == rusk && -z "$rusk_lost" ]] && whence rusk >/dev/null || return
     (
+        for rusk_word in "${rusk_set[@]}"; do
+            eval "$rusk_word"
+        done
         # The shell reads the quotes, the `~` and the `$HOME` of a value
         for rusk_word in "${rusk_vars[@]}"; do
             eval "$rusk_word; export ${rusk_word%%[+=]*}"

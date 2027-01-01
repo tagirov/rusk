@@ -991,8 +991,9 @@ looking at a snapshot:
   (`_comp_command_offset`, `__fish_complete_subcommand`), zsh in `LBUFFER`.
 - zsh gives its script the words from `rusk` on. The variables in front of
   it, and an alias that zsh has put in, are only in `LBUFFER`:
-  `_rusk_ask_list` reads the last command there as the shell would, and asks
-  nothing when it cannot tell which rusk runs, or with which value.
+  `_rusk_ask_list` reads the last command there as the shell would (that of a
+  `$(…` still open), with what the line has set for the shell before it, and
+  asks nothing when it cannot tell which rusk runs, or with which value.
 - A Tab writes nothing: for `--for-completion*` a config that is missing is
   not made (`config::load`), and the defaults stand for it.
 - After `rusk list` the scripts offer the flags they know and what the hidden

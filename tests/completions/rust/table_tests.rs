@@ -237,7 +237,9 @@ fn batch_script(shell: &str, script: &Path, first: &str, cases: &[Case]) -> Stri
                  done; }\n",
             );
             for (i, case) in cases.iter().enumerate() {
-                let ends = ["; ", "& ", "| "].iter().filter_map(|end| case.line.rfind(end).map(|at| at + end.len()));
+                let ends = ["; ", "& ", "| ", "$("].iter().filter_map(|end| case.line.rfind(end).map(|at| at + end.len()));
+                // One that is closed again is a part of the command.
+                let ends = ends.filter(|&at| !case.line[..at].ends_with('(') || !case.line[at..].contains(')'));
                 let w = words(&case.line[ends.max().unwrap_or(0)..]);
                 let quoted: Vec<String> = w.iter().map(|w| single_quoted(w)).collect();
                 out.push_str(&format!(
@@ -694,6 +696,31 @@ fn zsh_reads_in_the_line_which_database_it_is() {
                 ("rr2 edit 1", work),
                 ("rw list; rusk edit 1", plain),
                 ("rusk edit rw; rusk edit 1", plain),
+                // What the line sets for the shell is there for a later command.
+                ("export RUSK_DB=other; rusk edit 1", other),
+                ("RUSK_DB=other && rusk edit 1", other),
+                ("(export RUSK_DB=other); rusk edit 1", plain),
+                ("list && export RUSK_DB=other && rusk edit 1", other),
+                ("(export RUSK_DB=other; true); rusk edit 1", plain),
+                ("export RUSK_DB=other; (true); rusk edit 1", other),
+                ("export RUSK_DB=other | cat; rusk edit 1", plain),
+                ("export RUSK_DB=other & rusk edit 1", plain),
+                // It may not have been set, or not be any more.
+                ("RUSK_DB=other && true & rusk edit 1", ""),
+                ("false && export RUSK_DB=other; rusk edit 1", ""),
+                ("true || export RUSK_DB=other; rusk edit 1", ""),
+                ("export RUSK_DB=other; unset RUSK_DB; rusk edit 1", ""),
+                ("if false; then export RUSK_DB=other; fi; rusk edit 1", ""),
+                ("if false; then true; export RUSK_DB=other; fi; rusk edit 1", ""),
+                ("f() { true; export RUSK_DB=other; }; rusk edit 1", ""),
+                ("for i in 1 2; do true; done; rusk edit 1", plain),
+                ("export RUSK_DB=$(touch pwned); rusk edit 1", ""),
+                ("NAME=$(touch pwned); rusk edit 1", plain),
+                // A command within another one is a line of its own.
+                ("echo $(rusk edit 1", plain),
+                ("cat <(RUSK_DB=other rusk edit 1", other),
+                ("RUSK_DB=other echo $(rusk edit 1", plain),
+                ("RUSK_DB=~/rusk rusk edit 1", "1 db rusk conf rusk.conf"),
                 // What runs there is another rusk, or this one for somebody else.
                 ("ssh server rusk edit 1", ""),
                 ("sudo RUSK_DB=other rusk edit 1", ""),

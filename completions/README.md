@@ -91,6 +91,7 @@ it again to have the commands and flags of the new version completed.
   text from that database.
   - In zsh, fish and Xonsh. In zsh and fish those of an alias count as well:
     `alias rw='RUSK_DB=~/work.json rusk'`, then `rw edit 1<tab>`.
+    In zsh so does what the line sets before: `export RUSK_DB=x; rusk edit 1<tab>`.
   - bash and nu do not tell a script of them. `RUSK_DB=other.json rusk edit 1<tab>`
     gives the text from the database without the variable there, which is not
     the task that the line changes: leave the `<tab>`, the editor opens.

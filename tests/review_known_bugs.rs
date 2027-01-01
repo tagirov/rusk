@@ -3130,6 +3130,36 @@ fn the_help_of_the_editor_says_when_there_is_more_of_it() {
     }
 }
 
+/// A directory that takes no draft: whatever ends the editor but a save or an
+/// `Esc`, the text goes to the terminal, as it does after a save that failed.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_text_that_no_draft_could_be_kept_of_is_printed() {
+    use common::PtyStep::{Keys, Signal};
+    use std::os::unix::fs::PermissionsExt;
+    for (end, code) in [(Keys(150, b"\x03"), 130), (Signal(300, "SIGTERM"), 128 + 15)] {
+        for (typed, printed) in [(b"typed ".as_slice(), true), (b"".as_slice(), false)] {
+            let sb = Sandbox::with_db(r#"[{"id":1,"text":"one\ntwo","done":false}]"#);
+            let dir = sb.db_dir();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let steps = [Keys(150, typed), end];
+            let run = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false);
+            let ignored = fs::write(dir.join("probe"), "").is_ok();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let Some(run) = run else { return };
+            if ignored {
+                eprintln!("skipping: running as a user that ignores directory modes (root?)");
+                return;
+            }
+            assert_eq!(run.code, Some(code));
+            let said = run.saw(b"Your text could not be kept as a draft; here it is:");
+            assert_eq!(said, printed, "{typed:?}");
+            // Once in the editor, and once more below the message.
+            assert!(!printed || run.saw(b"typed one\r\ntwo\r\n"), "{typed:?}");
+        }
+    }
+}
+
 /// The window closed, the connection dropped: an editor without a terminal
 /// ran on for ever, a processor to itself, and what had been typed last was
 /// in no draft. With the help up it waits for a key in a loop of its own, and

@@ -126,15 +126,15 @@ pub(crate) fn run_editor(
             // Aborting already: nothing more to do about an output that fails.
             // One blank line, as under an error (REVIEW section 4: there were two).
             crate::out!("\n").ok();
-            if let Some(note) = draft_note(&extras, &autosave) {
+            if let Some(note) = draft_note(&extras, &autosave, &state, &baseline) {
                 crate::errln!("{note}");
             }
             Err(crate::error::AppError::UserAbort.into())
         }
         Ok(End::Signal(signum)) => {
-            terminal::exit_after_signal(signum, draft_note(&extras, &autosave).as_deref())
+            terminal::exit_after_signal(signum, draft_note(&extras, &autosave, &state, &baseline).as_deref())
         }
-        Err(error) => Err(match draft_note(&extras, &autosave) {
+        Err(error) => Err(match draft_note(&extras, &autosave, &state, &baseline) {
             Some(note) => anyhow::anyhow!("{error:#}. {note}"),
             None => error,
         }),
@@ -297,11 +297,21 @@ fn event_loop(
 }
 
 /// What to say about the draft once the terminal is back: that the typed
-/// text was kept, or that it could not be.
+/// text was kept, or that it could not be. Then this is the one copy left, and
+/// it comes along, as after a save that failed.
 #[cfg(feature = "interactive")]
-fn draft_note(extras: &EditorExtras, autosave: &draft::Autosave) -> Option<String> {
+fn draft_note(
+    extras: &EditorExtras,
+    autosave: &draft::Autosave,
+    state: &state::EditorState,
+    baseline: &str,
+) -> Option<String> {
     if let Some(error) = &autosave.error {
-        return Some(format!("Warning: {error}"));
+        let text = state.joined();
+        if text == baseline {
+            return Some(format!("Warning: {error}"));
+        }
+        return Some(format!("Warning: {error}. Your text could not be kept as a draft; here it is:\n{text}"));
     }
     extras
         .draft

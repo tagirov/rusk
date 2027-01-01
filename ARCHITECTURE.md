@@ -673,7 +673,8 @@ from being no tasks.
   mistaken for content, and no failing `cat` for an absence. The script
   runs under `sh` and the path travels as its argument, which leaves the
   remote login shell (fish, csh, whatever the user has) one level of
-  quoting to undo, the one level every shell agrees about.
+  quoting to undo. `transport::shell_quote` writes that so that every shell
+  reads it alike: no backslash stands between quotes.
 - **Unreadable.** Everything that exists but cannot be read is an error and
   stops the command: no permission on the file or its directory, a
   directory in its place, an I/O failure, bytes that are no UTF-8 (never

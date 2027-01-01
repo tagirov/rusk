@@ -11,8 +11,19 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// `s` as one word for the shell that reads it, whichever it is. A backslash is
+/// put outside of the quotes, as a quote is: between them it is a backslash to
+/// most shells, but fish reads `\\` there as one, and `\'` as a quote.
 pub fn shell_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+    let mut quoted = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' | '\\' => quoted.extend(['\'', '\\', c, '\'']),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The most a tool may bring back on its stdout — a remote database, or
@@ -393,10 +404,8 @@ pub fn ssh_read_file(target: &str, path: &str) -> Result<Option<Vec<u8>>> {
 ///   says no while the link is right there, and a save would replace it.
 fn ssh_read_command(path: &str, fence: &str) -> String {
     // The path goes as an argument of the script, not inside it: that
-    // leaves one level of quoting for the login shell to undo, and one
-    // level is what every shell agrees about (fish and csh read a
-    // backslash inside single quotes differently than sh does, which a
-    // script quoted into a script would run into).
+    // leaves one level of quoting for the login shell to undo, which
+    // `shell_quote` writes so that every shell reads it alike.
     format!(
         "sh -c 'if test -e \"$1\" || test -L \"$1\" || \
          {{ test -d \"$2\" && test ! -x \"$2\"; }}; then \
@@ -1885,6 +1894,27 @@ mod tests {
         let out = spawn_tool_within(cmd, None, "sh", Answer::TaskList, 4096, None).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"answer\n");
+        assert_eq!(shell_quote(r"back\slash"), r"'back'\\'slash'");
+    }
+
+    /// Whatever shell the login has on the remote, the script gets each path as
+    /// it is. Two backslashes were one to fish: it was another file, in silence.
+    #[test]
+    #[cfg(unix)]
+    fn every_login_shell_reads_what_was_quoted() {
+        let texts = [
+            r"/two\\back.json", r"ends\", r"dir\/t.json", r"\'", r"it\\'s", "it's", r"\n\t", r"\\\\", "'", "''", "",
+            "a  b ", "$HOME `id` $(id)", "*?[a-z]{1,2}~", "\"#;&|<>()", "-n", "%s %%", "список 日本",
+        ];
+        let more = ["fish", "tcsh", "csh", "yash"];
+        let more = more.into_iter().filter(|shell| run_in(shell, "exit 0").is_ok_and(|o| o.status.success()));
+        for shell in shells().into_iter().chain(more) {
+            for text in texts {
+                let line = format!("sh -c 'printf %s \"$1\"' rusk {}", shell_quote(text));
+                let out = run_in(shell, &line).unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), text, "{shell}: {line}");
+            }
+        }
         let kept = b"rusk: the reason\nrusk: and a warning\n";
         assert_eq!(out.stderr.len() as u64, KEPT_STDERR_BYTES + kept.len() as u64);
         assert!(out.stderr.starts_with(b"complaint\n"));

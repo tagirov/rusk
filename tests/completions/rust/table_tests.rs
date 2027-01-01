@@ -223,11 +223,19 @@ fn batch_script(shell: &str, script: &Path, first: &str, cases: &[Case]) -> Stri
                      if (( unfiltered )) || [[ $c == ${PREFIX}* ]]; then candidates+=(\"$c\"); fi; \
                    done; }\n",
             );
+            // `words` are those of the command under the cursor, with an
+            // alias put in; only LBUFFER is the line as it was typed.
+            out.push_str(
+                "put_in() { local w; for w in \"$@\"; do \
+                   if [[ $w != rusk ]] && (( ${+aliases[$w]} )); then put_in ${(z)aliases[$w]}; else words+=(\"$w\"); fi; \
+                 done; }\n",
+            );
             for (i, case) in cases.iter().enumerate() {
-                let w = words(&case.line);
+                let ends = ["; ", "& ", "| "].iter().filter_map(|end| case.line.rfind(end).map(|at| at + end.len()));
+                let w = words(&case.line[ends.max().unwrap_or(0)..]);
                 let quoted: Vec<String> = w.iter().map(|w| single_quoted(w)).collect();
                 out.push_str(&format!(
-                    "() {{ local -a words candidates; words=({}); local CURRENT=${{#words}}; \
+                    "() {{ local -a words candidates; put_in {}; local CURRENT=${{#words}}; \
                      local PREFIX=${{words[CURRENT]}} SUFFIX=''; local LBUFFER={}; \
                      _rusk; printf '{i}\\t'; printf '%s\\x1f' \"${{candidates[@]}}\"; echo }}\n",
                     quoted.join(" "),
@@ -617,6 +625,7 @@ fn the_variables_in_front_of_the_command_are_those_of_the_rusk_asked() {
                 "RUSK_DB=other rusk list --o|--other\n\
                  RUSK_CONFIG=page.html rusk list --p|--page.html\n\
                  RUSK_CONFIG=~/own.conf RUSK_DB=other rusk list --o|--other --own.conf\n\
+                 RUSK_CONFIG=\"$HOME/own.conf\" rusk list --o|--own.conf\n\
                  RUSK_CONFIG= rusk list --rusk|"
             }
             "bash" | "nu" => "RUSK_DB=other rusk list --o|--other",
@@ -627,8 +636,6 @@ fn the_variables_in_front_of_the_command_are_those_of_the_rusk_asked() {
             _ => return Vec::new(),
         };
         let sb = common::Sandbox::new();
-        std::fs::create_dir_all(sb.path().join("home")).unwrap();
-        std::fs::write(sb.path().join("home/own.conf"), "").unwrap();
         sb.add_program("rusk", "#!/bin/sh\necho \"--$RUSK_DB\"\necho \"--${RUSK_CONFIG##*/}\"\n");
         let mut path = vec![sb.programs_dir()];
         path.extend(path_without_plugins(&[]));
@@ -636,23 +643,88 @@ fn the_variables_in_front_of_the_command_are_those_of_the_rusk_asked() {
     });
 }
 
-/// rusk writes a config that is missing. zsh gives the script the value as it
-/// is typed, and in quotes it names another file.
+/// zsh tells a completer the words of the command, not what stands in front of
+/// it. That is in the line: the variables of this command, not of an earlier
+/// one, and those of an alias. The text is offered when the line tells whose it
+/// is, and a Tab runs nothing of the line to find out.
 #[test]
 #[cfg(unix)]
-fn a_tab_does_not_name_a_config_that_is_not_there() {
+fn zsh_reads_in_the_line_which_database_it_is() {
     let Some(shell) = shell("zsh") else { return };
     let sb = common::Sandbox::new();
-    sb.add_program("rusk", "#!/bin/sh\necho \"--${RUSK_CONFIG##*/}\"\n");
+    sb.add_program(
+        "rusk",
+        "#!/bin/sh\nprintf '1\\tdb %s conf %s\\n' \"${RUSK_DB##*/}\" \"${RUSK_CONFIG##*/}\"\n",
+    );
     let mut path = vec![sb.programs_dir()];
     path.extend(path_without_plugins(&[]));
-    let lines = cases(
-        "RUSK_CONFIG=~/new.conf rusk list --n|--no-compact\n\
-         RUSK_CONFIG=\"page.html\" rusk list --p|\n\
-         RUSK_CONFIG=new.conf rusk list --r|--rusk.conf",
-    );
-    let wrong = wrong_answers(shell, &lines, &sb, &path);
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (plain, other, work) =
+        ("1 db tasks.json conf rusk.conf", "1 db other conf rusk.conf", "1 db work conf rusk.conf");
+    let alias = "NAME=tasks\nalias rw='RUSK_DB=~/work rusk' rr=rw rr2='cd /; rr' rw2='noglob rw'\n";
+    let function = "rusk() { RUSK_DB=work command rusk \"$@\"; }\n";
+    let tables: [(&str, &[(&str, &str)]); 2] = [
+        (
+            alias,
+            &[
+                ("rusk edit 1", plain),
+                ("RUSK_DB=other rusk edit 1", other),
+                ("RUSK_DB=other rusk list; rusk edit 1", plain),
+                ("RUSK_CONFIG=other rusk list && rusk edit 1", plain),
+                ("RUSK_DB=other rusk add --json & rusk edit 1", plain),
+                ("rusk 1 --json | RUSK_DB=other rusk add --json || rusk edit 1", plain),
+                ("RUSK_DB=work rusk list; RUSK_DB=other rusk edit 1", other),
+                ("if RUSK_DB=other rusk edit 1", other),
+                ("(RUSK_DB=other rusk edit 1", other),
+                ("RUSK_DB=work; X=1 RUSK_DB=other command rusk edit 1", other),
+                ("env RUSK_DB=other rusk edit 1", other),
+                ("RUSK_DB=work RUSK_DB=other rusk edit 1", other),
+                ("RUSK_DB=~/my/other rusk edit 1", other),
+                ("RUSK_DB=\"$HOME/my $NAME\" rusk edit 1", "1 db my tasks conf rusk.conf"),
+                ("RUSK_DB='my $NAME' rusk edit 1", "1 'db my $NAME conf rusk.conf'"),
+                ("RUSK_CONFIG=\"$HOME/$NAME\" rusk edit 1", "1 db tasks.json conf tasks"),
+                ("rw edit 1", work),
+                ("RUSK_DB=other rw edit 1", work),
+                ("rr edit 1", work),
+                ("rr2 edit 1", work),
+                ("rw list; rusk edit 1", plain),
+                ("rusk edit rw; rusk edit 1", plain),
+                // What runs there is another rusk, or this one for somebody else.
+                ("ssh server rusk edit 1", ""),
+                ("sudo RUSK_DB=other rusk edit 1", ""),
+                ("env -i rusk edit 1", ""),
+                ("rw2 edit 1", ""),
+                // What the value is, only the command in it can tell.
+                ("RUSK_DB=$(touch pwned) rusk edit 1", ""),
+                ("RUSK_DB=\"`touch pwned`\" rusk edit 1", ""),
+                ("RUSK_DB=<(touch pwned) rusk edit 1", ""),
+                ("RUSK_DB==(touch pwned) rusk edit 1", ""),
+                ("RUSK_DB=${NAME:-$(touch pwned)} rusk edit 1", ""),
+            ],
+        ),
+        (
+            function,
+            &[
+                ("rusk edit 1", work),
+                ("RUSK_DB=other rusk edit 1", work),
+                ("noglob rusk edit 1", work),
+                ("! rusk edit 1", work),
+                ("command rusk edit 1", plain),
+                ("env rusk edit 1", plain),
+            ],
+        ),
+    ];
+    for (first, table) in tables {
+        let table: Vec<Case> = table
+            .iter()
+            .map(|(line, text)| Case {
+                line: line.to_string(),
+                candidates: Some(text.to_string()).filter(|text| !text.is_empty()).into_iter().collect(),
+            })
+            .collect();
+        let wrong = wrong_answers_after(first, shell, &table, &sb, &path);
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    assert!(!sb.path().join("pwned").exists());
 }
 
 /// `rusk` may be a function or an alias of the user's: with another database,

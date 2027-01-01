@@ -50,33 +50,51 @@ _rusk_quote_text() {
     print -r -- "'$escaped'"
 }
 
-# What `rusk list $1` prints, with the RUSK_DB and the RUSK_CONFIG set in front
-# of the command. Asked is what the line would run: a function or an alias
-# called rusk may pick another database, and the text of a task has to be the
-# one that the line changes. Its messages are not for the command line: a
-# mistake in the config, or a $1 that an older rusk does not know.
+# What `rusk list $1` prints, asked the way the line under the cursor calls rusk.
+# The text of a task has to be the one that the line changes, and another
+# database may be picked by a function or an alias called rusk, by the variables
+# in front of it, or by those of an alias like `rw='RUSK_DB=~/work.json rusk'`:
+# zsh has put that one in before it completes, but not in LBUFFER. Nothing is
+# asked when the line cannot tell: behind ssh or sudo, or for a value that takes
+# a command to run. Its messages are not for the command line: a mistake in the
+# config, or a $1 that an older rusk does not know.
 _rusk_ask_list() {
-    local word config
-    local -a assigned
-    for word in ${(z)LBUFFER}; do
-        case "$word" in
-            RUSK_DB=?*) assigned+=("$word") ;;
-            RUSK_CONFIG=*)
-                config="${word#*=}"
-                [[ "$config" == "~/"* ]] && config="$HOME/${config:2}"
-                # rusk writes a config that is missing: that is not for a Tab to do
-                [[ -z "$config" || -e "$config" ]] && assigned+=("RUSK_CONFIG=$config")
-                ;;
-        esac
+    # `rusk_at`: in front of the name of the command, or what the name is
+    local rusk_word rusk_call="" rusk_at=front
+    local -a rusk_line rusk_vars rusk_aliases
+    rusk_line=(${(z)${:-"$PREBUFFER$LBUFFER"}})
+    while (( ${#rusk_line} )); do
+        rusk_word="${rusk_line[1]}"
+        rusk_line[1]=()
+        if [[ "$rusk_word" == (';'|'&'|'&&'|'||'|'|'|'|&'|'&|'|'&!'|'(') ]]; then
+            # What stands in front of one command is not for the next one
+            rusk_at=front rusk_call="" rusk_vars=() rusk_aliases=()
+        elif [[ "$rusk_at" != front ]]; then
+            continue
+        elif [[ "$rusk_word" == rusk ]]; then
+            rusk_at=rusk
+        elif [[ "$rusk_word" =~ '^[A-Za-z_][A-Za-z0-9_]*[+]?=' ]]; then
+            [[ "$rusk_word" == *('`'|'$('|'${('|[\<\>=]'(')* ]] && rusk_at=unknown
+            rusk_vars+=("$rusk_word")
+        elif [[ -z "$rusk_call" ]] && (( ${+aliases[$rusk_word]} && ! ${rusk_aliases[(Ie)$rusk_word]} )); then
+            rusk_aliases+=("$rusk_word")
+            rusk_line=(${(z)aliases[$rusk_word]} "${rusk_line[@]}")
+        elif [[ "$rusk_word" == (command|noglob|env|exec) ]]; then
+            rusk_call+="$rusk_word "
+        elif (( ! ${reswords[(Ie)$rusk_word]} )); then
+            rusk_at=other
+        fi
     done
-    whence rusk >/dev/null || return
+    [[ "$rusk_at" == rusk ]] && whence rusk >/dev/null || return
     (
-        # Without arguments it would print them all
-        (( ${#assigned} )) && export "${assigned[@]}"
+        # The shell reads the quotes, the `~` and the `$HOME` of a value
+        for rusk_word in "${rusk_vars[@]}"; do
+            eval "$rusk_word; export ${rusk_word%%[+=]*}"
+        done
         # zsh completes with them off, and puts one in when it reads a line
         setopt aliases
-        eval 'rusk list "$1"' 2>/dev/null </dev/null
-    )
+        eval "$rusk_call"'rusk list "$1"'
+    ) 2>/dev/null </dev/null
 }
 
 # Sets REPLY to the text of task $1 from `rusk list --for-completion-lines`; fails

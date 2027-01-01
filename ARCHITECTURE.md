@@ -974,6 +974,10 @@ looking at a snapshot:
   `eval` of bash and zsh. A module of nu or Elvish does not see the user's
   functions, and Xonsh would have to run one in a thread of its own: nu and
   Xonsh offer no text then, Elvish is told by `$rusk:program~`.
+- zsh gives its script the words from `rusk` on. The variables in front of
+  it, and an alias that zsh has put in, are only in `LBUFFER`:
+  `_rusk_ask_list` reads the last command there as the shell would, and asks
+  nothing when it cannot tell which rusk runs, or with which value.
 - A Tab writes nothing: for `--for-completion*` a config that is missing is
   not made (`config::load`), and the defaults stand for it.
 - After `rusk list` the scripts offer the flags they know and what the hidden

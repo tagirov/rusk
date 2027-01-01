@@ -33,6 +33,8 @@
 }
 :root { /*__THEME__*/ }
 :root {
+  /* What the browser draws itself, such as the calendar of a date field. */
+  color-scheme: light dark;
   --bg: var(--rusk-web-bg, #111114);
   --card: var(--rusk-web-card, #1c1c21);
   --text: var(--rusk-web-text, #e8e8ea);
@@ -169,6 +171,8 @@ dialog {
   border-radius: 16px;
   padding: 16px;
   width: min(94vw, 480px);
+  /* Browsers keep more than a letter free on both sides, which a phone has not. */
+  max-width: none;
 }
 /* Translucent surfaces keep their opacity over a theme color. */
 dialog::backdrop { background: color-mix(in srgb, var(--rusk-web-backdrop, #000) 55%, transparent); }
@@ -195,8 +199,10 @@ dialog::backdrop { background: color-mix(in srgb, var(--rusk-web-backdrop, #000)
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.editactions { display: flex; gap: 8px; }
+.editactions { display: flex; flex-wrap: wrap; gap: 8px; }
 .editactions .spacer { flex: 1; }
+/* All three in one row on a narrow phone too, and never cut off. */
+.editactions .btn { flex: none; padding: 0 11px; }
 #banner {
   position: fixed;
   top: 0; left: 0; right: 0;

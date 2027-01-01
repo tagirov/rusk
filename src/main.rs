@@ -132,6 +132,15 @@ fn exit_if_unknown_command(cmd: &clap::Command, args: &[std::ffi::OsString]) {
     {
         return;
     }
+    // What upgrades from 0.7.3 have in their fingers and scripts. clap would
+    // propose `help` and `edit`. (A plugin of that name is a command by now.)
+    if word == "del" || word == "d" {
+        let message = format!(
+            "unrecognized subcommand '{word}'\n\n  tip: tasks are deleted with `rusk rm` (`rusk rm 3`, \
+             `rusk rm 1,2`), the completed ones with `rusk rm done`\n"
+        );
+        clap::Error::raw(clap::error::ErrorKind::InvalidSubcommand, message).with_cmd(cmd).exit();
+    }
     let commands = clap::Command::new("rusk")
         .color(output::colors().clap())
         .styles(config::theme().clap_styles())

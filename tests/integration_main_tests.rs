@@ -14,6 +14,7 @@ fn test_binary_del_help() {
         assert!(!out.status.success(), "{cmd}");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("unrecognized subcommand"), "{cmd}: {stderr}");
+        assert!(stderr.contains("rusk rm 3") && stderr.contains("rusk rm done"), "{cmd}: {stderr}");
     }
     let out = sb.cmd().args(["rm", "--help"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);

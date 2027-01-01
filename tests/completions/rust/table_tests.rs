@@ -866,8 +866,12 @@ fn no_text_of_this_database_is_offered_behind_sudo() {
         let mut path = vec![sb.programs_dir()];
         path.extend(path_without_plugins(&[]));
         // Without a config (-N) fish 3 does not look for its own completions.
+        // Those of ssh offer every host that this machine knows.
         let first = match shell.name {
-            "fish" => "set -q fish_complete_path[1]; or set fish_complete_path $__fish_data_dir/completions\n",
+            "fish" => {
+                "set -q fish_complete_path[1]; or set fish_complete_path $__fish_data_dir/completions\n\
+                 function __fish_print_hostnames; end\n"
+            }
             _ => "",
         };
         wrong_answers_after(first, shell, &cases(lines), &sb, &path)

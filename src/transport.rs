@@ -1897,10 +1897,11 @@ mod tests {
             assert!(out.status.success());
             assert_eq!(out.stderr, b"said\n");
         }
-        // Its stdin, which nobody reads to the end.
+        // Its stdin, which nobody reads to the end. (By another name: dash gives
+        // what runs in the background /dev/null for descriptor 0 first.)
         let dir = tempfile::tempdir().unwrap();
         let pid = dir.path().join("pid");
-        let script = format!("sleep 30 <&0 >/dev/null 2>&1 & echo $! > '{}'", pid.display());
+        let script = format!("exec 3<&0; sleep 30 <&3 >/dev/null 2>&1 & echo $! > '{}'", pid.display());
         let error = run(&script, Some(&data), None).unwrap_err();
         kill(&std::fs::read(&pid).unwrap());
         assert_eq!(format!("{error:#}"), "failed to stream data to ssh");

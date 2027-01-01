@@ -61,8 +61,7 @@ tests/completions/
 │   └── test_edit_after_id.fish       # Edit after ID tests
 └── nu/                          # Nu Shell completion tests
     ├── run_all.nu                    # Nu test runner
-    ├── test_basic.nu                 # Basic completion tests
-    └── test_edit_after_id.nu         # Edit after ID tests
+    └── test_basic.nu                 # Basic completion tests
 ```
 
 The Rust tests are included through `tests/completions.rs`, which references
@@ -91,7 +90,8 @@ Each shell's directory contains:
 
 - `run_all.{ext}`: the runner that executes all test files of that shell.
 - `test_*.{ext}`: the test files, one per scenario:
-  - `test_basic.{ext}`: basic completion functionality;
+  - `test_basic.{ext}` (PowerShell: `test_basic_completion.ps1`): basic
+    completion functionality;
   - `test_all_commands.ps1`: PowerShell's scenarios (the other shells' went
     into `cases.txt`);
   - `test_edit_after_id.{ext}`: the critical tests ensuring that task text
@@ -137,9 +137,10 @@ same in all seven shells unless the line names the shells it is for. In short:
 **Edit after an id** (`test_edit_after_id`):
 
 - `rusk e 1<TAB>` → the task text only (no date *values* in completions).
-- `rusk e 1 <tab>` / `rusk e 1 foo <tab>` → `-d`, `--date`, `-h`, `--help`
-  (the CLI date is optional; the TUI uses the first line).
-- `rusk e 1,2 <tab>` → empty (ids are not suggested).
+- `rusk e 1 <tab>` → `-d`, `--date`, `-h`, `--help` among the flags, no task
+  text (the CLI date is optional; the TUI uses the first line). fish gives the
+  text here.
+- `rusk e 1 2 <tab>` → neither a text nor ids.
 
 ## Adding new tests
 
@@ -154,8 +155,8 @@ same in all seven shells unless the line names the shells it is for. In short:
 installs zsh, fish, Elvish and Xonsh for it, and the image has bash and
 PowerShell; Nushell is not installed there, so its table is skipped (the test
 says so on stderr, which `cargo test -- --nocapture` shows). On macOS all seven
-are there. The shell suites run with
-`./tests/completions/run_all.sh`.
+are there; on Windows the table runs in PowerShell. CI does not run the shell
+suites: that is `./tests/completions/run_all.sh`.
 
 ## Notes
 

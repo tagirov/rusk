@@ -4999,6 +4999,8 @@ fn r18_a_refused_restore_leaves_no_copy() {
     let b = backend(&db);
     b.load().unwrap();
     b.save(&[task(1, "two")]).unwrap();
+    // Windows removes no file that is open.
+    drop(b);
     fs::remove_file(&db).unwrap();
     rusqlite::Connection::open(&db)
         .unwrap()

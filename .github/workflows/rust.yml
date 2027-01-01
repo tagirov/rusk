@@ -20,10 +20,12 @@ jobs:
     # tests/completions/README.md); bash and pwsh come with the image.
     - name: Shells for the completion tests
       run: sudo apt-get update && sudo apt-get install -y zsh fish elvish xonsh
+    # With SQLite, as the files of a release are built: its tests are left out
+    # of a build without it, and nothing else is.
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --verbose --features backend-sqlite
     - name: Run tests
-      run: cargo test --verbose --no-fail-fast
+      run: cargo test --verbose --no-fail-fast --features backend-sqlite
     # The vendored tiny_http is no workspace member: its own tests (the
     # changes rusk made to it, see vendor/README.md) run on request.
     - name: Run the vendored tiny_http tests
@@ -49,15 +51,14 @@ jobs:
         cargo check --no-default-features --features plugins
         cargo check --no-default-features --features sync
         cargo check --no-default-features --features web
-        cargo check --features backend-sqlite
+        cargo test
     - name: Check the build for Android
       run: |
         rustup target add aarch64-linux-android
         cargo check --target aarch64-linux-android
 
-  # REVIEW.md П2: nothing of rusk had been run on Windows before this job.
-  # The completion scripts run in the shells the image has (pwsh, and bash
-  # from Git for Windows).
+  # The completion scripts run in the pwsh of the image; the other shells are
+  # asked on Linux and macOS only.
   windows:
 
     runs-on: windows-latest
@@ -65,9 +66,9 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --verbose --features backend-sqlite
     - name: Run tests
-      run: cargo test --verbose --no-fail-fast
+      run: cargo test --verbose --no-fail-fast --features backend-sqlite
     - name: Run the vendored tiny_http tests
       run: cargo test -p tiny_http --lib --verbose
 
@@ -81,8 +82,8 @@ jobs:
     - name: Shells for the completion tests
       run: brew install fish nushell elvish xonsh
     - name: Build
-      run: cargo build --verbose
+      run: cargo build --verbose --features backend-sqlite
     - name: Run tests
-      run: cargo test --verbose --no-fail-fast
+      run: cargo test --verbose --no-fail-fast --features backend-sqlite
     - name: Run the vendored tiny_http tests
       run: cargo test -p tiny_http --lib --verbose

@@ -36,13 +36,14 @@ tests/
 ├── id_list_tests.rs                # Task id lists on the command line (parse_id_list, split_leading_ids, parse_id_args, parse_edit_args)
 ├── persistence_tests.rs            # Data persistence and save/load tests
 ├── restore_tests.rs                # Backup restore functionality tests
+├── rm_tests.rs                     # rusk rm done / all: the bounds --older and --newer, the day `rusk mark` records
 ├── last_tests.rs                   # rusk last: the time, what changed since the backup, files left as they are
 ├── find_tests.rs                   # Search in the interactive editor (Ctrl+F, F3), in a pty
 ├── output_tests.rs                 # What the commands print, and in which colors: the rows of the list, the reports
 ├── show_tests.rs                   # rusk <IDS>: the tasks by id, --json, and the copy through `rusk add --json`
 ├── plugin_tests.rs                 # The plugins: keywords and programs on PATH as flags of `rusk list`, programs as commands, --only, --json
 ├── review_urgent_tests.rs          # Regression tests for the urgent REVIEW.md fixes (№1, №6, №7, №154, №161)
-├── review_known_bugs.rs            # REVIEW.md repros by refactor cluster: #[ignore]d while open, regressions once closed (R1–R30)
+├── review_known_bugs.rs            # REVIEW.md repros by refactor cluster: #[ignore]d while open, regressions once closed (R1–R36)
 ├── unchanged_detection_tests.rs    # Unchanged task detection tests
 ├── web_tests.rs                    # `rusk serve` over HTTP: pages, the API, auth, sync against it
 └── completions.rs                  # Completion test entry point (tests/completions/rust/)
@@ -51,7 +52,8 @@ tests/
 ## Running the tests
 
 ```bash
-cargo test                                          # everything
+cargo test                                          # everything in the default features
+cargo test --all-features                           # with the SQLite backend
 cargo test --test cli_tests                         # one test file
 cargo test test_add_task                            # one test function
 cargo test edit                                     # every test whose name matches
@@ -63,17 +65,14 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
 
 ### Core functionality
 
-- **`lib_tests.rs`**: core library functions. Id generation
-  (`generate_next_id`), task management operations, task filtering and
-  querying, task validation. Date handling: absolute (DD-MM-YYYY), relative
-  from today (`2w`, `10d5w`), a leading `+` on edit for an offset from the
-  task's current due date (`+1w`), the first-line due date in interactive
-  `rusk edit`, the optional `rusk edit <id> -d <date>` (a bare `-d` is
-  invalid; see `rusk edit --help`).
+- **`lib_tests.rs`**: core library functions through `TaskManager`: id
+  generation (`generate_next_id`), finding, adding, deleting, marking and
+  editing tasks, ids no task has. The date syntax is unit-tested in
+  `src/parser/date.rs`.
 - **`cli_tests.rs`**: CLI command behavior via `TaskManager` (no
   subprocess): `add` with and without dates, `edit` of text and dates,
   `mark` done/undone, `rm`, the task data used by `list` (no TTY output
-  assertions here), `restore` from backups.
+  assertions here).
 - **`cli_utils_tests.rs`**: CLI utility functions: text wrapping by words
   (`wrap_text_by_words`), output formatting helpers, other helpers.
 - **`integration_main_tests.rs`**: the rusk binary with `RUSK_DB` set to a
@@ -81,7 +80,14 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   `--compact` omits the body lines after the first line of task text;
   `RUSK_NO_COLOR` / empty value behavior on stderr; the `--help` text
   mentions the date syntax (absolute, relative, and edit `+` from the
-  current due date).
+  current due date); `rusk edit <id> -d <date>`, where a bare `-d` is an
+  error; `--after`.
+- **`rm_tests.rs`**: `rusk rm done` and `rusk rm all` with and without
+  `--older` / `--newer`, the tasks without a day they keep and count, wrong
+  bounds, and the day `rusk mark` records for them.
+- **`show_tests.rs`**: `rusk <IDS>`, `rusk --json` and `rusk add --json`: ids
+  no task has, a mistyped command, a copy that lands with new ids, input that
+  is not all tasks.
 
 ### Data persistence
 
@@ -106,13 +112,16 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   directory paths, directory creation on save, backup file location, the
   debug/test build path (`rusk-<uid>/debug`, the user's own) and its
   interaction with `RUSK_DB`.
+- **`config_tests.rs`**: the config file through the binary: made when it is
+  missing (but not by a Tab), colors, `compact` and `backup` from it, warnings
+  with line numbers, `RUSK_CONFIG`. The parser is unit-tested in
+  `src/config.rs`.
 
 ### Command arguments
 
-- **`edit_parsing_tests.rs`**: edit command argument parsing: id
-  extraction, text extraction, date changes with an explicit date argument
-  (non-interactive `handle_edit_tasks`), unchanged task detection, save
-  behavior optimization.
+- **`edit_parsing_tests.rs`**: what an edit makes of its arguments: the words
+  joined to a text, valid and invalid dates (`validate_cli_date_edit_arg`), no
+  save when nothing changed.
 - **`id_list_tests.rs`**: task id lists on the command line
   (`src/parser/ids.rs`). One comma-separated list (`1,2,3`), blanks and
   empty parts tolerated, repeats dropped; words glued back across a comma
@@ -136,7 +145,7 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
   `rm` with every way to answer them, and what `edit` says of each task once
   its editor is closed.
 - **`mark_success_tests.rs`**: mark command success/failure reporting:
-  marking done, unmarking, already-marked tasks, not-found tasks, return
+  marking done, unmarking, the priority flag, not-found tasks, return
   values.
 
 ### The interactive editor
@@ -176,8 +185,9 @@ cargo test --test review_known_bugs -- --ignored    # the repros of open review 
 
 `common/mod.rs` holds the shared helpers:
 
-- `create_test_task(id, text, done)` and
-  `create_test_task_with_date(id, text, done, date)` create test tasks.
+- `create_test_task(id, text, done)`,
+  `create_test_task_with_date(id, text, done, date)` and
+  `create_test_task_with_priority(id, text, done, priority)` create test tasks.
 - `Sandbox` is a private world for one test that spawns the `rusk` binary:
   its own temp dir, database, HOME and config. `Sandbox::with_db(json)`
   seeds the database, `sb.cmd()` returns a `Command` bound to the sandbox,
@@ -234,8 +244,10 @@ terminal, R8 the draft lifecycle, R9 restore, R10/R13 reading a location
 value, R11 quoting in the completion scripts, R12 lost updates, R14 atomic
 writes, R15 the ssh protocol, R16 web UI, R18 the SQLite connection, R19
 output, terminals and messages, R20 `rusk serve`, R21 `rusk sync`, R22
-`git_backend`, R24 the editor's keys. R27 onwards close the leads of
-REVIEW.md section 4.
+`git_backend`, R23 the file formats, R24 the editor's keys, R25 config, dates
+and environment, R26 the completion table. R27 to R30 close the leads of
+REVIEW.md section 4, R31 to R36 what was left of `rusk serve` and the
+transports.
 
 Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
 (in `src/`):
@@ -362,6 +374,11 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
   terminal (the driver sets the window size, the kernel sends SIGWINCH).
   The Cyrillic keys, block deletion, the kill keys and the OSC 52 limit are
   unit-tested in `src/cli/editor/`, the bare `y` in `src/cli/dialogs.rs`.
+- **R31, R33–R36**: a real `rusk serve` and raw HTTP on its connections:
+  bodies left unread, connections that stall, the limit on them, chunked
+  bodies, upgrade requests, HTTP versions. The changes to tiny_http behind
+  them have tests of their own there (`cargo test -p tiny_http --lib`).
+- **R32**: answers larger than any task list, over http and ssh.
 
 ## Adding new tests
 
@@ -369,7 +386,7 @@ Where each cluster's checks live, black-box (`r<N>_*` tests here) and unit
    area.
 2. Use the helpers from `common/mod.rs` when creating test data.
 3. Follow the existing test patterns.
-4. Use descriptive test names starting with `test_`.
+4. Use descriptive test names.
 5. Test both success and failure cases.
 6. Use `tempfile` for temporary directories when testing file operations.
 
@@ -389,19 +406,16 @@ fn test_new_feature() {
 
 ## CI
 
-The tests are designed to run in CI/CD pipelines:
+`.github/workflows/rust.yml` runs for every push and pull request to `main`:
 
-```yaml
-# Example GitHub Actions step
-- name: Run tests
-  run: cargo test --all-features
+- `cargo test --features backend-sqlite` and `cargo test -p tiny_http --lib`
+  (the vendored tiny_http) on Linux, macOS and Windows;
+- `cargo test` with the default features and with none, and `cargo check` of
+  builds with single features, all with warnings as errors;
+- `cargo check` for Android.
 
-# With coverage
-- name: Run tests with coverage
-  run: |
-    cargo test --all-features
-    cargo test --test completions
-```
+The shell suites of the completions are not run there (see
+[completions/README.md](completions/README.md#ci)).
 
 ## Notes
 
@@ -409,8 +423,8 @@ The tests are designed to run in CI/CD pipelines:
   never affected.
 - Some tests require a specific environment (see the individual test
   files).
-- Tests are designed to run in parallel (use `cargo test --test-threads=1`
-  if needed).
+- Tests are designed to run in parallel (use
+  `cargo test -- --test-threads=1` if needed).
 - Tests never share a database: binary tests use a per-test `Sandbox`,
   library tests use `tempfile` dirs or `TaskManager::new_empty()` (a unique
   path per call).

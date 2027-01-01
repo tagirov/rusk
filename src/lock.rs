@@ -50,7 +50,7 @@
 //! half-way. A writer reads when it is its turn; whoever cannot make sense
 //! of what is there takes a turn as well, see `FileBackend::read`.)
 
-use crate::atomic::{Claim, CutOff, Replaced, Rival, STALE_TEMP_AGE, followed};
+use crate::atomic::{Claim, CutOff, Replaced, Rival, STALE_TEMP_AGE, followed, open_as_is, open_to_look};
 use crate::backend::warn_yellow;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -490,13 +490,17 @@ fn open(path: &Path, db_path: &Path) -> io::Result<File> {
     }
     #[cfg(not(unix))]
     let _ = db_path;
-    let created = options.open(path);
-    match created {
+    let file = match open_as_is(&mut options, path) {
         // Another user's lock file next to a shared database: being able
         // to read it is enough to lock it.
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => File::open(path),
-        other => other,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => open_to_look(path)?,
+        other => other?,
+    };
+    // A FIFO above all: nobody is at its other end.
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the lock path is not a regular file"));
     }
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -602,6 +606,50 @@ mod tests {
         assert!(!dir.path().join("tasks.json.lock").exists());
         let direct = acquire_within(&real_dir.join("tasks.json"), Duration::ZERO);
         assert!(direct.lock.is_none());
+    }
+
+    /// A FIFO in place of the lock file was opened for reading where it could
+    /// not be opened for both, and waited at for ever (security review of
+    /// 1.0.0).
+    #[cfg(unix)]
+    #[test]
+    fn nobody_waits_at_a_fifo_in_place_of_the_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.json");
+        let fifo = dir.path().join("tasks.json.lock");
+        crate::atomic::tests::make_fifo(&fifo);
+        for mode in [0o666, 0o444] {
+            fs::set_permissions(&fifo, fs::Permissions::from_mode(mode)).unwrap();
+            let started = Instant::now();
+            let mut lock = acquire(&db);
+            assert!(lock.lock.is_none(), "{mode:o}");
+            lock.claim().unwrap();
+            assert!(started.elapsed() < PATIENCE / 2, "{:?}", started.elapsed());
+        }
+    }
+
+    /// Security review of 1.0.0: what was cut off is completed in the file
+    /// that was compared with it, never in one a link leads to that has taken
+    /// its place since the database was found.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_cut_off_is_not_completed_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        cut_off(dir.path(), "half", MINUTE, "00000000000000aa");
+        let db = dir.path().join("tasks.json");
+        let victim = dir.path().join("profile");
+        fs::write(&victim, "half").unwrap();
+        // As `WriterLock::complete` does, once its turn has come.
+        let claim = Claim::make(&db, false).unwrap();
+        let rival = claim.rivals().unwrap().into_iter().next().unwrap();
+        fs::remove_file(&db).unwrap();
+        std::os::unix::fs::symlink(&victim, &db).unwrap();
+        let settled = claim.settle(&rival).unwrap();
+        assert!(matches!(settled, CutOff::Kept(_)), "{settled:?}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "half");
+        let kept = dir.path().join("tasks.json.00000000000000aa.unsaved");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "half and half");
     }
 
     #[cfg(unix)]

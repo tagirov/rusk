@@ -570,7 +570,10 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   being different everywhere. Best effort, and what fails leaves the file
 ///   too strict;
 /// - the `.backup` copy is made in the same way, and not of a database that
-///   holds nothing, as locally. Best effort: it is not worth losing a save.
+///   holds nothing, as locally. Nor of anything but the database (`same`): a
+///   link put in its place since it was looked at would give the owner of the
+///   directory any file the login can read. Best effort: it is not worth
+///   losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
     // inside quotes, and the login shell on the other side is whatever the
@@ -635,12 +638,24 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "rm -f -- \"$tmp\"; ",
         "echo \"rusk: only $got of $3 bytes reached $dst; it was left as it was\" >&2; ",
         "exit 22; fi; ",
+        // `same`: descriptor 0 is the file that `$dst` names, as one look at the
+        // name tells: a link that was put there and taken away again does not help.
+        // (The database of the login may be behind a second link of its own.)
+        // Without a name for the descriptor nothing is known, and the copy is for
+        // the login only, see below.
+        "what() { case $2 in l*) case $4 in 0|\"$me\") printf link ;; esac ;; ",
+        "-*) printf %s \"$1 $4 $5 $6\" ;; esac; }; ",
+        "same() { open=$(what $(ls -ldniL -- /proc/self/fd/0 2>/dev/null)); ",
+        "test -n \"$open\" || open=$(what $(ls -ldniL -- /dev/fd/0 2>/dev/null)); ",
+        "there=$(what $(ls -ldni -- \"$dst\" 2>/dev/null)); ",
+        "test -n \"$there\" && { test -z \"$open\" || test \"$there\" = link || ",
+        "test \"$there\" = \"$open\"; }; }; ",
         "if test -n \"$5\" && test -f \"$1\" && test -s \"$1\"; then ",
         // What it holds and its mode are those of one open file, descriptor 0: a
         // name could stand for another one a moment later. Without a name for that,
         // the copy is for the login only, unless the directory is the login's own.
         // (Not `cp`: that of busybox does not write to a file there already.)
-        "(set -C; umask 077; enter \"$1\" \"${1##*/}.backup\" && { { safe && cat >&3 && ",
+        "(set -C; umask 077; same && enter \"$1\" \"${1##*/}.backup\" && { { safe && cat >&3 && ",
         "if mine ..; then like /proc/self/fd/0 /dev/fd/0 \"../$name\"; ",
         "else like /proc/self/fd/0 /dev/fd/0; fi && mv -f -- \"$new\" ..; ",
         "} 3> \"$new\" || { rm -f -- \"$new\"; false; }; }; ",
@@ -1529,6 +1544,50 @@ mod tests {
             assert!(stderr_of(&out).contains("belongs to another user"), "{}", stderr_of(&out));
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "[v]", "{shell}");
             assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{shell}");
+        }
+    }
+
+    /// Nor is the `.backup` copied from behind one that was put there after
+    /// the script had looked at the database, while the data was on its way:
+    /// it would be in a directory of whoever did that, in the mode of a file
+    /// that only its own directory kept private. What was read has to be the
+    /// database by its name too. (The login is told to be another one, as
+    /// above.)
+    #[test]
+    #[cfg(unix)]
+    fn the_backup_is_no_copy_of_what_was_swapped_in() {
+        use std::os::unix::fs::symlink;
+        for (shell, system) in shells().into_iter().flat_map(|shell| SYSTEMS.map(|s| (shell, s))) {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let victim = elsewhere.path().join("notes");
+            std::fs::write(&victim, "[v]").unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            let backup = dir.path().join("tasks.json.backup");
+            std::fs::write(&backup, "[0]").unwrap();
+            let command = write_command_on(system, &db, true).replace("me=$(id -u)", "me=4294967");
+            let save = |swapped: bool| {
+                std::fs::write(&db, "[1]").unwrap();
+                let mut child = spawn_in(shell, &command).unwrap();
+                temp_file_in(dir.path());
+                if swapped {
+                    std::fs::remove_file(&db).unwrap();
+                    symlink(&victim, &db).unwrap();
+                }
+                child.stdin.take().unwrap().write_all(b"[2]").unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{shell}, {system:?}: {}", stderr_of(&out));
+                assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]", "{shell}, {system:?}");
+                assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{shell}, {system:?}");
+                stderr_of(&out)
+            };
+            let said = save(true);
+            assert!(said.contains("could not keep"), "{shell}, {system:?}: {said}");
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), "[0]", "{shell}, {system:?}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "[v]", "{shell}, {system:?}");
+
+            assert_eq!(save(false), "", "{shell}, {system:?}");
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), "[1]", "{shell}, {system:?}");
         }
     }
 

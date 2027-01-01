@@ -91,14 +91,37 @@ pub fn replace_aux_file(path: &Path, data: &[u8], mode: Mode) -> io::Result<()> 
 /// [`replace_aux_file`] with the content and the mode of `from`: a copy of
 /// the database (`.backup`) is never more readable than the database.
 pub fn copy_to_aux_file(from: &Path, to: &Path) -> io::Result<()> {
-    let mut source = File::open(from)?;
     // One open serves both the mode and the content: the path may be
     // swapped between two lookups.
-    let template = source.metadata()?;
+    let (mut source, template, links) = open_to_copy(from)?;
     replace(to, Perms::Template(template), Trust::OwnName, &REAL, &mut |out| {
+        refuse_foreign_symlinks(&links, out)?;
         io::copy(&mut source, out).map(drop)
     })
     .map(drop)
+}
+
+/// The database at `path`, to make a copy of it, with what the system says
+/// about the open file and the links that led there. The copy goes next to
+/// `path`: in a directory others can write to, a link put there since the
+/// save has looked would hand them any file the user can read, a private
+/// one in the mode it has inside a private directory (security review of
+/// 1.0.0). So what the name leads to is followed again, and the links are
+/// for [`refuse_foreign_symlinks`].
+fn open_to_copy(path: &Path) -> io::Result<(File, fs::Metadata, Vec<fs::Metadata>)> {
+    let (path, links) = resolve_symlink(path)?;
+    let file = open_to_look(&path)?;
+    let meta = regular(&file)?;
+    Ok((file, meta, links))
+}
+
+/// What the system says about an open file that is to be a regular one.
+fn regular(file: &File) -> io::Result<fs::Metadata> {
+    let meta = file.metadata()?;
+    if meta.is_file() {
+        return Ok(meta);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "it is not a regular file"))
 }
 
 /// [`copy_to_aux_file`] for a copy made from the content rather than the
@@ -118,9 +141,11 @@ pub fn replace_aux_file_like(to: &Path, data: &[u8], like: &Path) -> io::Result<
 /// an earlier copy is never overwritten. The mode follows `from`; the copy
 /// is fsynced before this returns, and removed again if it fails half-way.
 pub fn copy_to_new_file(from: &Path, to: &Path) -> io::Result<()> {
-    let mut source = File::open(from)?;
-    let template = source.metadata()?;
-    write_new_file(to, &template, &mut |out| io::copy(&mut source, out).map(drop))
+    let (mut source, template, links) = open_to_copy(from)?;
+    write_new_file(to, &template, &mut |out| {
+        refuse_foreign_symlinks(&links, out)?;
+        io::copy(&mut source, out).map(drop)
+    })
 }
 
 /// [`copy_to_new_file`] for a copy made from the content of `like` (see
@@ -175,16 +200,19 @@ const TEMP_NAME_ATTEMPTS: usize = 32;
 pub(crate) const STALE_TEMP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// The steps tests need to control: the rename (to exercise the in-place
-/// fallback), the temp name (to plant something exactly there) and the sync
-/// of the directory (to see what is there by then).
+/// fallback), what is then written to in place (to hold it up half-way),
+/// the temp name (to plant something exactly there) and the sync of the
+/// directory (to see what is there by then).
 struct Hooks {
     rename: fn(&Path, &Path) -> io::Result<()>,
+    rewrite: fn(&Path) -> io::Result<File>,
     unique: fn() -> u64,
     sync_dir: fn(&Path),
 }
 
 const REAL: Hooks = Hooks {
     rename: rename_over,
+    rewrite: |path| open_in_place(OpenOptions::new().write(true).create(true).truncate(true), path),
     unique,
     sync_dir,
 };
@@ -236,7 +264,7 @@ fn replace(
     let place = Place::of(path, trust)?;
     let (dest, dir) = (&place.path, place.dir());
 
-    let replaced = replaced_file_metadata(dest, trust);
+    let replaced = replaced_file_metadata(dest);
     // Never readable more widely than the final mode, not even while the
     // content is being written: only a brand-new `Keep` file is created
     // with the umask default it will end up with anyway.
@@ -256,13 +284,13 @@ fn replace(
                 && e.kind() == io::ErrorKind::PermissionDenied
                 && replaced.is_some() =>
         {
+            #[cfg(unix)]
+            refuse_links_of_others(&place.links, effective_user())?;
             return rewrite_without_temp(dest, e, fill);
         }
         Err(e) => return Err(no_temp_file(dir, &e)),
     };
-    if let Some(link) = &place.link {
-        refuse_foreign_symlink(link, &file)?;
-    }
+    refuse_foreign_symlinks(&place.links, &file)?;
     fill(&mut file)?;
     if let Some(template) = &template {
         apply_template(&file, template, dir);
@@ -280,7 +308,7 @@ fn replace(
         Err(rename_error)
             if trust == Trust::UserNamed && cannot_be_renamed_over(&rename_error) =>
         {
-            rewrite_in_place(File::open(temp.path()), &mut temp, dest, rename_error)
+            rewrite_in_place(File::open(temp.path()), &mut temp, dest, rename_error, hooks)
         }
         Err(rename_error) => Err(rename_error),
     }
@@ -326,16 +354,16 @@ fn no_temp_file(dir: &Path, error: &io::Error) -> io::Error {
 struct Place {
     path: PathBuf,
     name: OsString,
-    /// The symlink that was followed to it.
-    link: Option<fs::Metadata>,
+    /// The symlinks that were followed to it.
+    links: Vec<fs::Metadata>,
 }
 
 impl Place {
     fn of(path: &Path, trust: Trust) -> io::Result<Self> {
-        let (path, link) = if trust == Trust::UserNamed {
+        let (path, links) = if trust == Trust::UserNamed {
             resolve_symlink(path)?
         } else {
-            (path.to_path_buf(), None)
+            (path.to_path_buf(), Vec::new())
         };
         let name = path.file_name().map(OsStr::to_os_string).ok_or_else(|| {
             io::Error::new(
@@ -343,7 +371,7 @@ impl Place {
                 format!("'{}' has no file name", path.display()),
             )
         })?;
-        Ok(Self { path, name, link })
+        Ok(Self { path, name, links })
     }
 
     fn dir(&self) -> &Path {
@@ -417,16 +445,14 @@ impl Claim {
     fn at(place: Place, unlocked: bool, unique: fn() -> u64) -> io::Result<Self> {
         // As in `replace`: only a brand-new database is created with the
         // umask default it will end up with anyway.
-        let mode = match replaced_file_metadata(&place.path, Trust::UserNamed) {
+        let mode = match replaced_file_metadata(&place.path) {
             Some(_) => PRIVATE,
             None => UMASK_DEFAULT,
         };
         let suffix = if unlocked { UNLOCKED_TEMP } else { TEMP };
         let (temp, file, id) = create_temp(place.dir(), &place.name, suffix, mode, unique)
             .map_err(|e| no_temp_file(place.dir(), &e))?;
-        if let Some(link) = &place.link {
-            refuse_foreign_symlink(link, &file)?;
-        }
+        refuse_foreign_symlinks(&place.links, &file)?;
         Ok(Self {
             as_made: file.metadata().ok(),
             made: Instant::now(),
@@ -699,17 +725,23 @@ impl Claim {
     /// (the rewrite had not begun, or somebody has repaired the file), it
     /// stays as it is and the temp file is kept.
     ///
-    /// This writes to the database, so it takes the turn of this writer.
+    /// This writes to the database, so it takes the turn of this writer. And
+    /// what it writes to is the very file it has compared: the writer may have
+    /// waited for the marker to go, and whoever can make one can put a link to
+    /// another file of the user's in place of the database meanwhile.
     pub(crate) fn settle(&self, rival: &Rival) -> io::Result<CutOff> {
         let copy = self.copy_of(rival);
         if self.look_at(&copy).is_none() {
             return Ok(CutOff::Done);
         }
-        let all = open_to_look(&copy).and_then(|mut file| {
-            let mut data = Vec::new();
-            io::Read::read_to_end(&mut file, &mut data).map(|_| data)
-        });
-        let begun = fs::read(&self.place.path);
+        let all = open_to_look(&copy).and_then(|mut file| read_all(&mut file));
+        let mut in_place = open_in_place(OpenOptions::new().read(true).write(true), &self.place.path);
+        let begun = match &mut in_place {
+            Ok(database) => read_all(database),
+            // One that cannot be written to may still be complete.
+            Err(_) => open_to_look(&self.place.path)
+                .and_then(|mut database| regular(&database).and_then(|_| read_all(&mut database))),
+        };
         let rest = match (&all, &begun) {
             // An empty list was to be saved: there is nothing to keep.
             (Ok(all), _) if all.is_empty() => Some(&all[..]),
@@ -726,7 +758,7 @@ impl Claim {
         if !rest.is_empty() {
             // At its place, not "at the end": if the writer is alive after
             // all, both write the same bytes to the same place.
-            let mut database = OpenOptions::new().write(true).open(&self.place.path)?;
+            let mut database = in_place?;
             let at = begun.as_ref().map_or(0, Vec::len) as u64;
             io::Seek::seek(&mut database, io::SeekFrom::Start(at))?;
             io::Write::write_all(&mut database, rest)?;
@@ -753,7 +785,7 @@ impl Claim {
         }
         // Before the content: by now there may be a database that was not
         // there when the file was made, and a private one.
-        if let Some(template) = replaced_file_metadata(&self.place.path, Trust::UserNamed) {
+        if let Some(template) = replaced_file_metadata(&self.place.path) {
             apply_template(file, &template, self.place.dir());
         }
         io::Write::write_all(file, data)?;
@@ -809,7 +841,7 @@ impl Claim {
         let replaced = match open_to_look(&temp) {
             Ok(source) => {
                 let dest = &self.place.path;
-                rewrite_in_place(Ok(source), &mut self.temp, dest, rename_error).map(Some)
+                rewrite_in_place(Ok(source), &mut self.temp, dest, rename_error, hooks).map(Some)
             }
             Err(_) => Ok(None),
         };
@@ -852,15 +884,34 @@ impl Claim {
 /// Opens a file to find out whether it is there: what a network disk tells
 /// about one that is not opened may be old. If by now it is something else
 /// (a link, a FIFO), it is not followed, and nobody is waited for.
-fn open_to_look(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
+pub(crate) fn open_to_look(path: &Path) -> io::Result<File> {
+    open_as_is(OpenOptions::new().read(true), path)
+}
+
+/// Opens what is at `path` itself: no link is followed, and a FIFO is not
+/// waited at.
+pub(crate) fn open_as_is(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
+}
+
+/// Opens a file that is written to where it is. The links to it have been
+/// followed by now (see [`Place`]), so one at `path` is none the user knows
+/// of.
+fn open_in_place(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    let file = open_as_is(options, path)?;
+    regular(&file)?;
+    Ok(file)
+}
+
+fn read_all(file: &mut impl io::Read) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// Anything but a clear "not there" is a no.
@@ -904,15 +955,9 @@ fn rewrite_in_place(
     temp: &mut TempFile,
     dest: &Path,
     rename_error: io::Error,
+    hooks: &Hooks,
 ) -> io::Result<Replaced> {
-    let opened = source.and_then(|source| {
-        let out = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dest)?;
-        Ok((source, out))
-    });
+    let opened = source.and_then(|source| Ok((source, (hooks.rewrite)(dest)?)));
     let (mut source, mut out) = match opened {
         Ok(files) => files,
         // Nothing was touched yet: report the rename, drop the temp file.
@@ -940,7 +985,7 @@ fn rewrite_in_place(
 /// Generated output in a directory that allows no temp file next to it:
 /// the existing file is rewritten directly, as a plain `fs::write` would.
 fn rewrite_without_temp(dest: &Path, reason: io::Error, fill: Fill<'_>) -> io::Result<Replaced> {
-    let mut out = OpenOptions::new().write(true).truncate(true).open(dest)?;
+    let mut out = open_in_place(OpenOptions::new().write(true).truncate(true), dest)?;
     fill(&mut out)?;
     out.sync_all()?;
     Ok(Replaced::InPlace(reason))
@@ -955,19 +1000,19 @@ pub(crate) fn is_special_file(path: &Path) -> bool {
 
 /// A symlinked destination is replaced where it really lives, so the link
 /// stays a link (dotfiles, synced folders). Only an actual symlink is
-/// resolved; every other path is used exactly as given. Returns the link's
-/// own metadata along with the target when one was followed.
-fn resolve_symlink(path: &Path) -> io::Result<(PathBuf, Option<fs::Metadata>)> {
+/// resolved; every other path is used exactly as given. Returns what the
+/// system says about the links themselves along with the target.
+fn resolve_symlink(path: &Path) -> io::Result<(PathBuf, Vec<fs::Metadata>)> {
     match fs::symlink_metadata(path) {
         // Callers name the path in their own message.
         Ok(link) if link.file_type().is_symlink() => match fs::metadata(path) {
-            Ok(_) => Ok((followed(path), Some(link))),
+            Ok(_) => Ok(follow(path)),
             Err(e) => Err(io::Error::new(
                 e.kind(),
                 format!("it is a symbolic link whose target cannot be resolved ({e})"),
             )),
         },
-        _ => Ok((path.to_path_buf(), None)),
+        _ => Ok((path.to_path_buf(), Vec::new())),
     }
 }
 
@@ -982,44 +1027,76 @@ fn resolve_symlink(path: &Path) -> io::Result<(PathBuf, Option<fs::Metadata>)> {
 /// of its deleted-file holding area (`\\?\C:\$Extend\$Deleted\...`), where
 /// neither a lock file nor a temp file can be made.
 pub(crate) fn followed(path: &Path) -> PathBuf {
+    follow(path).0
+}
+
+/// [`followed`], with every link on the way: the first may be the user's own
+/// and lead to a directory where somebody else has put the next one.
+fn follow(path: &Path) -> (PathBuf, Vec<fs::Metadata>) {
     const HOPS: usize = 40;
+    let look = |path: &Path| fs::symlink_metadata(path).ok().filter(|meta| meta.file_type().is_symlink());
     let mut current = path.to_path_buf();
+    let mut links = Vec::new();
     for _ in 0..HOPS {
-        let is_link =
-            fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
-        if !is_link {
-            return current;
-        }
-        let Ok(target) = fs::read_link(&current) else {
-            return current;
+        let Some(link) = look(&current) else {
+            break;
         };
+        let Ok(target) = fs::read_link(&current) else {
+            break;
+        };
+        // What was read has to be what the link says whose owner counts.
+        if !look(&current).is_some_and(|now| is_same_link(&link, &now)) {
+            continue;
+        }
+        links.push(link);
         current = match current.parent() {
             Some(dir) if !target.is_absolute() && !dir.as_os_str().is_empty() => dir.join(target),
             _ => target,
         };
     }
-    current
+    (current, links)
 }
 
-/// A link is followed only when it is the user's own (or root's): in a
+#[cfg(unix)]
+fn is_same_link(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let told = |meta: &fs::Metadata| (meta.dev(), meta.ino(), meta.uid(), meta.ctime(), meta.ctime_nsec());
+    told(a) == told(b)
+}
+
+#[cfg(not(unix))]
+fn is_same_link(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+    true
+}
+
+/// Links are followed only when they are the user's own (or root's): in a
 /// directory other people can write to, anyone may have put a link to
 /// `~/.ssh/authorized_keys` where the database used to be. The owner of
 /// the temp file just created tells who "the user" is.
 #[cfg(unix)]
-fn refuse_foreign_symlink(link: &fs::Metadata, created_by_us: &File) -> io::Result<()> {
+fn refuse_foreign_symlinks(links: &[fs::Metadata], created_by_us: &File) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if may_follow(link.uid(), created_by_us.metadata()?.uid()) {
+    if links.is_empty() {
+        return Ok(());
+    }
+    refuse_links_of_others(links, created_by_us.metadata()?.uid())
+}
+
+#[cfg(not(unix))]
+fn refuse_foreign_symlinks(_links: &[fs::Metadata], _created_by_us: &File) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn refuse_links_of_others(links: &[fs::Metadata], user: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if links.iter().all(|link| may_follow(link.uid(), user)) {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "it is a symbolic link that belongs to another user; refusing to write through it",
+        "it is a symbolic link that belongs to another user, or leads to one; refusing to follow it",
     ))
-}
-
-#[cfg(not(unix))]
-fn refuse_foreign_symlink(_link: &fs::Metadata, _created_by_us: &File) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -1027,16 +1104,60 @@ fn may_follow(link_owner: u32, user: u32) -> bool {
     link_owner == user || link_owner == 0
 }
 
-/// Metadata of the regular file about to be replaced, if there is one. For
-/// a name rusk derived itself the entry is inspected without following it:
-/// a planted symlink must not lend its target's mode.
-fn replaced_file_metadata(dest: &Path, trust: Trust) -> Option<fs::Metadata> {
-    let meta = if trust == Trust::UserNamed {
-        fs::metadata(dest)
-    } else {
-        fs::symlink_metadata(dest)
-    };
-    meta.ok().filter(|m| m.file_type().is_file())
+/// The file behind `path`, for a writer that does not go through a
+/// [`Claim`] (SQLite writes to the database itself): links are followed
+/// under the same rule.
+#[cfg(feature = "backend-sqlite")]
+pub(crate) fn resolve_own_links(path: &Path) -> io::Result<PathBuf> {
+    let (path, links) = resolve_symlink(path)?;
+    #[cfg(unix)]
+    refuse_links_of_others(&links, effective_user())?;
+    #[cfg(not(unix))]
+    let _ = links;
+    Ok(path)
+}
+
+/// Whether `file`, which lies beside the database at `path` and is taken for
+/// a part of it, is something the owner of the database would not have there:
+/// no regular file, or one of somebody who may not change the database (see
+/// [`cannot_replace`]).
+#[cfg(feature = "backend-sqlite")]
+pub(crate) fn is_planted(file: &fs::Metadata, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner_and_mode = |meta: fs::Metadata| (meta.uid(), meta.mode());
+        let database = fs::metadata(path).ok().map(owner_and_mode);
+        if let Ok(dir) = fs::metadata(parent_dir(path)).map(owner_and_mode)
+            && cannot_replace(file.uid(), effective_user(), dir, database)
+        {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    !file.is_file()
+}
+
+/// Opens the database behind `path` to empty it, if it is a regular file.
+#[cfg(feature = "backend-sqlite")]
+pub(crate) fn empty_in_place(path: &Path) -> io::Result<()> {
+    open_in_place(OpenOptions::new().write(true).truncate(true), path)?.sync_all()
+}
+
+/// Who the user is where nothing has been created that would tell.
+#[cfg(unix)]
+fn effective_user() -> u32 {
+    // SAFETY: `geteuid` reads one process property and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Metadata of the regular file about to be replaced, if there is one. The
+/// entry is inspected without following it: the user's own links have been
+/// followed by now (see [`Place`]), and one that was planted must not lend
+/// its target's mode.
+fn replaced_file_metadata(dest: &Path) -> Option<fs::Metadata> {
+    fs::symlink_metadata(dest).ok().filter(|meta| meta.file_type().is_file())
 }
 
 pub(crate) fn parent_dir(path: &Path) -> &Path {
@@ -1376,6 +1497,15 @@ pub(crate) mod tests {
     /// fail: whether a FIFO can be synced is different everywhere.)
     #[cfg(unix)]
     static TOO_MUCH_FOR_A_FIFO: [u8; 1 << 20] = [b'n'; 1 << 20];
+
+    /// A rewrite in place that goes into a FIFO, which [`open_in_place`] would
+    /// not open: it waits for a reader, and fails when that is gone.
+    #[cfg(unix)]
+    const REFUSED_BUT_FOR_A_FIFO: Hooks = Hooks {
+        rename: refused_rename,
+        rewrite: |path| OpenOptions::new().write(true).open(path),
+        ..REAL
+    };
 
     /// See [`TOO_MUCH_FOR_A_FIFO`].
     #[cfg(unix)]
@@ -1863,6 +1993,74 @@ pub(crate) mod tests {
         assert_eq!(names_in(dir.path()), ["tasks.json"]);
     }
 
+    #[cfg(unix)]
+    fn rename_refused_and_a_link_put_there(_: &Path, to: &Path) -> io::Result<()> {
+        fs::remove_file(to)?;
+        std::os::unix::fs::symlink("victim", to)?;
+        refused_rename(to, to)
+    }
+
+    /// Security review of 1.0.0: in a directory others can write to, the
+    /// database can turn into a link to another file of the user's between
+    /// the look at it and a write in place.
+    #[test]
+    #[cfg(unix)]
+    fn nothing_is_rewritten_in_place_behind_a_link_put_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.json");
+        let victim = dir.path().join("victim");
+        fs::write(&path, "old").unwrap();
+        fs::write(&victim, "do not touch").unwrap();
+        let hooks = Hooks {
+            rename: rename_refused_and_a_link_put_there,
+            ..REAL
+        };
+
+        let err = save_with(&path, &hooks, b"new").unwrap_err();
+
+        assert!(err.to_string().contains("rewriting in place failed too"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
+        assert_eq!(names_in(dir.path()), ["tasks.json", "victim"]);
+    }
+
+    /// The first link of a chain may be the user's own and the next one not:
+    /// every one of them counts (security review of 1.0.0). Another user's
+    /// cannot be made here, so it is the user who is told to be another one.
+    #[test]
+    #[cfg(unix)]
+    fn every_link_on_the_way_has_to_be_the_users_own() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("tasks.json"), "[1]").unwrap();
+        symlink("tasks.json", at("second")).unwrap();
+        symlink("second", at("first")).unwrap();
+
+        let (path, links) = resolve_symlink(&at("first")).unwrap();
+        assert_eq!(path, at("tasks.json"));
+        let inodes: Vec<u64> = links.iter().map(|link| link.ino()).collect();
+        let inode = |name: &str| fs::symlink_metadata(at(name)).unwrap().ino();
+        assert_eq!(inodes, [inode("first"), inode("second")]);
+
+        let us = links[0].uid();
+        refuse_links_of_others(&links, us).unwrap();
+        let err = refuse_links_of_others(&links, us + 1);
+        assert!(us == 0 || err.unwrap_err().to_string().contains("another user"));
+        refuse_links_of_others(&[], us + 1).unwrap();
+        assert!(resolve_symlink(&at("tasks.json")).unwrap().1.is_empty());
+
+        // A copy of the database is made through them as well, and of nothing
+        // but a regular file.
+        copy_to_aux_file(&at("first"), &at("backup")).unwrap();
+        assert_eq!(fs::read_to_string(at("backup")).unwrap(), "[1]");
+        fs::remove_file(at("tasks.json")).unwrap();
+        make_fifo(&at("tasks.json"));
+        for copied in [copy_to_aux_file(&at("first"), &at("backup")), copy_to_new_file(&at("first"), &at("new"))] {
+            assert!(copied.unwrap_err().to_string().contains("not a regular file"));
+        }
+        assert_eq!(names_in(dir.path()), ["backup", "first", "second", "tasks.json"]);
+    }
+
     #[test]
     fn an_own_name_is_never_rewritten_in_place() {
         let dir = tempfile::tempdir().unwrap();
@@ -2306,7 +2504,7 @@ pub(crate) mod tests {
         std::thread::scope(|scope| {
             let _guard = NobodyIsLeftWaitingAt(&path);
             // It opens its copy, then the FIFO, and waits for a reader.
-            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED_BUT_FOR_A_FIFO));
             let deadline = Instant::now() + Duration::from_secs(10);
             while !marker.exists() || !is_open(&temp) {
                 assert!(Instant::now() < deadline, "{:?}", names_in(dir.path()));
@@ -2364,7 +2562,7 @@ pub(crate) mod tests {
 
         std::thread::scope(|scope| {
             let _guard = NobodyIsLeftWaitingAt(&path);
-            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED_BUT_FOR_A_FIFO));
             read_the_beginning(&path);
             let error = writer.join().unwrap().unwrap_err().to_string();
             assert!(error.contains(temp.to_str().unwrap()), "{error}");
@@ -2389,7 +2587,7 @@ pub(crate) mod tests {
 
         std::thread::scope(|scope| {
             let _guard = NobodyIsLeftWaitingAt(&path);
-            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED));
+            let writer = scope.spawn(move || claim.put_in_place_with(&REFUSED_BUT_FOR_A_FIFO));
             let watcher = claim_on(&path);
             let deadline = Instant::now() + Duration::from_secs(10);
             while !watcher.rivals().unwrap().iter().any(|rival| rival.in_place) {

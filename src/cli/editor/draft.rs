@@ -219,8 +219,28 @@ impl Draft {
     }
 }
 
+/// The most a draft file may hold. Nobody types that much, but the name of
+/// the file is easy to guess, and it is read into memory.
+const MAX_DRAFT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What is in the draft file at `path`. Whoever may write to the directory
+/// can put a link or a FIFO there, and the editor reads the file before each
+/// write to it: waiting for somebody at the other end, it would take no more
+/// keys and lose the text. So what is no regular file is no draft either,
+/// and the text goes into one beside it (see [`write`]).
+fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = crate::atomic::open_to_look(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    match crate::bounded::read_at_most(&mut file, MAX_DRAFT_BYTES)? {
+        (raw, false) => Ok(raw),
+        (_, true) => Err(std::io::Error::other("too large for a draft")),
+    }
+}
+
 fn load(path: &Path) -> Option<Draft> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&read_file(path).ok()?).ok()
 }
 
 /// Saves `text` as the session's draft: in the file of the task or, where that
@@ -239,13 +259,14 @@ pub fn write(slot: &mut Slot, text: &str) -> Result<()> {
         text: text.to_string(),
         timestamp: chrono::Local::now().to_rfc3339(),
     };
+    let data = serde_json::to_vec_pretty(&payload)?;
+    if data.len() as u64 > MAX_DRAFT_BYTES {
+        // It could not be read back, see `read_file`.
+        anyhow::bail!("the text is too long to keep a draft of it");
+    }
     // Atomic and owner-only: an autosave interrupted half-way must not
     // destroy the previous draft, and the text is as private as it gets.
-    crate::atomic::replace_aux_file(
-        &slot.path,
-        &serde_json::to_vec_pretty(&payload)?,
-        crate::atomic::Mode::Private,
-    )
+    crate::atomic::replace_aux_file(&slot.path, &data, crate::atomic::Mode::Private)
     .with_context(|| format!("Failed to write the draft at {}", slot.path.display()))?;
     slot.text = Some(payload.text);
     Ok(())
@@ -288,7 +309,7 @@ impl Saved {
 pub fn read(slot: &Slot) -> Vec<Saved> {
     take_over_unnamed(slot);
     let mut found = Vec::new();
-    if let Ok(raw) = std::fs::read(&slot.path) {
+    if let Ok(raw) = read_file(&slot.path) {
         match serde_json::from_slice::<Draft>(&raw) {
             Ok(draft) if draft.belongs_to(slot) => found.push(draft.saved(slot.path.clone())),
             Ok(_) => keep_aside(
@@ -385,6 +406,36 @@ mod tests {
         write(&mut four, "task four").unwrap();
         assert_eq!(texts(&three), ["first line\nsecond line"]);
         assert_ne!(three.path, four.path);
+    }
+
+    /// The name of a draft is easy to guess, and the directory may be one that
+    /// others can write to. The editor waited at a FIFO there, with the text
+    /// unsaved and no key taken any more, and read all that a link led to
+    /// (security review of 1.0.0).
+    #[test]
+    #[cfg(unix)]
+    fn what_is_no_regular_file_is_no_draft_and_holds_nothing_up() {
+        type Plant = fn(&Path);
+        let plants: [Plant; 3] = [
+            |path| crate::atomic::tests::make_fifo(path),
+            |path| std::os::unix::fs::symlink("/dev/zero", path).unwrap(),
+            |path| std::fs::create_dir(path).unwrap(),
+        ];
+        for plant in plants {
+            let dir = tempfile::tempdir().unwrap();
+            let mut three = slot(dir.path(), "task-3", "hello");
+            let planted = three.path.clone();
+            plant(&planted);
+            assert!(texts(&three).is_empty());
+            assert!(!three.holds("typed"));
+            write(&mut three, "typed").unwrap();
+            assert!(three.holds("typed"));
+            assert_ne!(three.path, planted);
+            assert_eq!(texts(&slot(dir.path(), "task-3", "hello")), ["typed"]);
+            remove(&three);
+            assert!(texts(&slot(dir.path(), "task-3", "hello")).is_empty());
+            assert!(planted.symlink_metadata().is_ok());
+        }
     }
 
     /// Two editors open on one task, or two `rusk add`, had one draft between

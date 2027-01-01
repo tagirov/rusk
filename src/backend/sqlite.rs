@@ -463,6 +463,30 @@ fn real_file(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// What SQLite keeps beside a database, by the end of the name.
+const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+/// SQLite goes by the name: what is called `-journal` or `-wal` beside the
+/// database is played into it when it is opened next, whoever has made it.
+/// In a directory like `/tmp`, where everybody may make files but not replace
+/// those of others, that would be a way to change the tasks of somebody else
+/// (security review of 1.0.0).
+fn refuse_planted_sidecars(path: &Path) -> Result<()> {
+    let real = real_file(path);
+    for suffix in SIDECARS {
+        let sidecar = with_suffix(&real, suffix);
+        if std::fs::symlink_metadata(&sidecar).is_ok_and(|meta| crate::atomic::is_planted(&meta, &real)) {
+            bail!(
+                "'{}' belongs to somebody who may not change the database, or is no regular file, \
+                 and SQLite would take it for a part of the database: remove it, or keep the \
+                 database in a directory of your own",
+                sidecar.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(suffix);
@@ -609,6 +633,10 @@ impl SqliteBackend {
     /// database, or a locked one, is found out by the first statement.
     fn open(&self, doing: Doing) -> Result<Connection> {
         let at = self.at(doing);
+        if doing == Doing::Saving {
+            self.refuse_links_of_others()?;
+        }
+        refuse_planted_sidecars(&self.path)?;
         let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         if doing == Doing::Saving {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
@@ -622,6 +650,15 @@ impl SqliteBackend {
         conn.pragma_update(None, "secure_delete", true)
             .map_err(at.failed("Failed to set up the connection"))?;
         Ok(conn)
+    }
+
+    /// As for a file database: a link to another file of the user's is easy
+    /// to put in place of the database where others can write to its
+    /// directory. Returns the file behind the user's own links. (A file that
+    /// is not there yet, or cannot be looked at, is for SQLite to report.)
+    fn refuse_links_of_others(&self) -> Result<PathBuf> {
+        crate::atomic::resolve_own_links(&self.path)
+            .with_context(|| format!("Failed to save the database file '{}'", self.path.display()))
     }
 
     /// What the header says about the file: one of a newer rusk, or of
@@ -713,6 +750,7 @@ impl SqliteBackend {
     /// database.)
     pub fn load_backup(&self) -> Result<Vec<Task>> {
         let at = self.at(Doing::ReadingBackup(BackupFor::Restoring));
+        refuse_planted_sidecars(&self.path)?;
         let conn = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -798,8 +836,7 @@ impl SqliteBackend {
             expected: Expected::Unchecked,
             file: None,
         };
-        let real = real_file(&self.path);
-        const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
+        let real = self.refuse_links_of_others()?;
         for suffix in SIDECARS {
             let sidecar = with_suffix(&real, suffix);
             if sidecar.exists() {
@@ -807,14 +844,9 @@ impl SqliteBackend {
                     .with_context(|| format!("Failed to keep a copy of '{}'", sidecar.display()))?;
             }
         }
-        std::fs::File::options()
-            .write(true)
-            .truncate(true)
-            .open(&real)
-            .and_then(|file| file.sync_all())
-            .with_context(|| {
-                format!("Failed to reset the unreadable database '{}'", self.path.display())
-            })?;
+        crate::atomic::empty_in_place(&real).with_context(|| {
+            format!("Failed to reset the unreadable database '{}'", self.path.display())
+        })?;
         for suffix in SIDECARS {
             let _ = std::fs::remove_file(with_suffix(&real, suffix));
         }
@@ -1276,6 +1308,64 @@ mod tests {
         SqliteBackend::new(path.clone()).save(&many[..3]).unwrap();
         assert!(backend.save(&many[..1]).unwrap_err().is::<StaleDatabase>());
         assert_eq!(SqliteBackend::new(path).load().unwrap().len(), 3);
+    }
+
+    /// What SQLite would play into the database is refused when it is no
+    /// regular file: a link, a directory, a FIFO (which would hold the open up
+    /// for good). Whose it may be is told in `atomic`.
+    #[cfg(unix)]
+    #[test]
+    fn what_lies_in_place_of_a_journal_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let backend = SqliteBackend::new(path.clone());
+        let tasks = [task(1, "mine")];
+        backend.save(&tasks).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "").unwrap();
+        for suffix in SIDECARS {
+            let sidecar = with_suffix(&path, suffix);
+            let refused = || {
+                for error in [
+                    SqliteBackend::new(path.clone()).load().unwrap_err(),
+                    SqliteBackend::new(path.clone()).save(&[]).unwrap_err(),
+                    SqliteBackend::new(path.clone()).load_backup().unwrap_err(),
+                ] {
+                    let error = format!("{error:#}");
+                    assert!(error.contains(suffix) && error.contains("part of the database"), "{error}");
+                }
+            };
+            std::os::unix::fs::symlink(&elsewhere, &sidecar).unwrap();
+            refused();
+            std::fs::remove_file(&sidecar).unwrap();
+            std::fs::create_dir(&sidecar).unwrap();
+            refused();
+            std::fs::remove_dir(&sidecar).unwrap();
+            let name = std::ffi::CString::new(sidecar.to_str().unwrap()).unwrap();
+            // SAFETY: `name` is a string that ends in a zero byte.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            refused();
+            std::fs::remove_file(&sidecar).unwrap();
+        }
+        assert_eq!(SqliteBackend::new(path).load().unwrap(), tasks);
+    }
+
+    /// The database behind a link of the user's own: what counts is what lies
+    /// beside the file, where SQLite looks for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_is_looked_for_beside_the_file_behind_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.db");
+        let link = dir.path().join("link.db");
+        SqliteBackend::new(real.clone()).save(&[task(1, "mine")]).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::create_dir(with_suffix(&link, "-journal")).unwrap();
+        SqliteBackend::new(link.clone()).save(&[task(1, "changed")]).unwrap();
+        assert_eq!(SqliteBackend::new(real.clone()).load().unwrap()[0].text, "changed");
+        std::fs::create_dir(with_suffix(&real, "-journal")).unwrap();
+        let error = SqliteBackend::new(link).load().unwrap_err().to_string();
+        assert!(error.contains("real.db-journal"), "{error}");
     }
 
     /// Contention is normal now; the error has to say that it was one.

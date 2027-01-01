@@ -492,8 +492,8 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   take the database away from its user. `ls` tells what they are, `stat`
 ///   being different everywhere. Best effort, and what fails leaves the file
 ///   too strict;
-/// - the `.backup` copy is made in the same way. Best effort: it is not worth
-///   losing a save.
+/// - the `.backup` copy is made in the same way, and not of a database that
+///   holds nothing, as locally. Best effort: it is not worth losing a save.
 fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // One line on purpose: csh and tcsh do not allow a literal newline
     // inside quotes, and the login shell on the other side is whatever the
@@ -558,7 +558,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "rm -f -- \"$tmp\"; ",
         "echo \"rusk: only $got of $3 bytes reached $dst; it was left as it was\" >&2; ",
         "exit 22; fi; ",
-        "if test -n \"$5\" && test -f \"$1\"; then ",
+        "if test -n \"$5\" && test -f \"$1\" && test -s \"$1\"; then ",
         // What it holds and its mode are those of one open file, descriptor 0: a
         // name could stand for another one a moment later. Without a name for that,
         // the copy is for the login only, unless the directory is the login's own.
@@ -1106,6 +1106,14 @@ mod tests {
                 .collect();
             left.sort();
             assert_eq!(left, ["tasks.json", "tasks.json.backup"], "{shell}");
+
+            // A file that holds nothing is no list to go back to: an empty one
+            // in Markdown, or what a full disk has left.
+            std::fs::write(&fresh, "").unwrap();
+            assert!(write(&fresh, "[3]", true).status.success(), "{shell}");
+            assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "[3]");
+            let backup = std::fs::read_to_string(format!("{fresh}.backup")).unwrap();
+            assert_eq!(backup, "[1]", "{shell}");
 
             // Without the backup flag, no copy is made.
             let plain = at("plain.json");

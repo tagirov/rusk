@@ -343,7 +343,7 @@ copy.
   saves are refused then, for an hour at the most, and the message names the
   files to look at.
 - An empty (zero-byte) database file is never copied over an existing
-  backup.
+  backup, be it a local one or one over SSH.
 - A database that cannot be read is never taken for an empty one: no
   permission, a directory in its place, a symlink whose target is gone,
   content that is not UTF-8. The command stops instead of starting from

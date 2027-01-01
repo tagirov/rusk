@@ -926,7 +926,9 @@ fn r2_xonsh_completion_puts_a_dash_text_after_double_dash() {
 
 /// Variables set for the one command reach the `rusk` that is asked for the
 /// text (`$RUSK_DB='x.json' rusk edit 1`): the fake one answers with the
-/// database it was given.
+/// database it was given. Another kind of value is for xonsh to work out: the
+/// script took `p'x.json'` for the name of a file, and offered the text of the
+/// default database where that was a config.
 #[test]
 #[cfg(unix)]
 fn xonsh_completion_honors_the_variables_of_the_command() {
@@ -937,12 +939,19 @@ fn xonsh_completion_honors_the_variables_of_the_command() {
     fs::set_permissions(&rusk, fs::Permissions::from_mode(0o755)).unwrap();
     let script = xonsh_prelude()
         + r#"$HOME = "/h"
-for value in ["readme", "'other db'", '"$HOME/db"', "r'$HOME db'", "one $RUSK_DB='two'"]:
+for value in ["readme", "'other db'", '"$HOME/db"', "r'$HOME db'", "one $RUSK_DB='two'", "'it (1)'"]:
     print("|".join(complete(f"$RUSK_DB={value} rusk edit 1")))
+
+for value in ["p'x'", "f'x'", "rp'x'", "@('x')", "@(x)", "$(echo x)", "`x`", "'a''b'", "'a'b", r"'a\tb'", "{x}", "a*", "one $RUSK_CONFIG=p'two'"]:
+    print(complete(f"$RUSK_DB={value} rusk edit 1"), end="")
 
 "#;
     if let Some(out) = run_shell("xonsh", &["--no-rc", "-c", &script], &path) {
-        assert_eq!(out, "1 readme \n1 other db \n1 '/h/db' \n1 r'$HOME db' \n1 two \n");
+        assert_eq!(
+            out,
+            "1 readme \n1 other db \n1 '/h/db' \n1 r'$HOME db' \n1 two \n1 'it (1)' \n".to_string()
+                + &"[]".repeat(13)
+        );
     }
 }
 

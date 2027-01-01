@@ -303,12 +303,27 @@ def _rusk_candidates(before, cur, assigned):
     return []
 
 
+def _rusk_value(word):
+    """What `word` is as the value of a variable, in `$RUSK_DB='x.json' rusk`:
+    a string, without escapes unless it is raw, or a bare word. None for what
+    is for xonsh to work out (`p'...'`, `f'...'`, `@(...)`, `$(...)`)."""
+    import re
+    from xonsh.tools import expand_path
+
+    string = re.fullmatch(r"(r?)(['\"])(.*)\2", word, re.DOTALL)
+    raw, special, text = string.groups() if string else ("", "'\"`(){}[]*?", word)
+    if string and not raw:
+        special += "\\"
+    if set(special) & set(text):
+        return None
+    return text if raw else expand_path(text)
+
+
 def _rusk_complete(context):
     """Completion for the command `rusk`"""
     import re
     from xonsh.built_ins import XSH
     from xonsh.completers.tools import RichCompletion
-    from xonsh.tools import expand_path
 
     command = context.command
     if command is None:
@@ -317,11 +332,14 @@ def _rusk_complete(context):
     # Variables for this one command: `$RUSK_DB='x.json' rusk edit 1`
     assigned = {}
     while given:
-        assignment = re.fullmatch(r"\$(\w+)=(?:(r)(?=['\"]))?(['\"]?)(.*)\3", given[0].value, re.DOTALL)
-        if not assignment:
+        name, equals, word = given[0].value.partition("=")
+        if not equals or not re.fullmatch(r"\$\w+", name):
             break
-        name, raw, _, value = assignment.groups()
-        assigned[name] = value if raw else expand_path(value)
+        value = _rusk_value(word)
+        if value is None:
+            # What is offered could be of another database.
+            return None
+        assigned[name[1:]] = value
         given = given[1:]
     if not given or given[0].raw_value != "rusk":
         return None

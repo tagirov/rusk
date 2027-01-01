@@ -294,8 +294,8 @@ Xonsh reads the files of `rc.d` by itself when it starts.
   has a line break or both kinds of quotes too, or ends with a `\`).
 - Variables set for the one command are honored:
   `$RUSK_DB='other.json' rusk edit 1<TAB>` gives the text from that database.
-  The value is a bare word, `'…'` or `r'…'`; with another kind of string
-  (`p'…'`, `@('…')`) nothing is offered.
+  The value is a bare word, `'…'` without a `\`, or `r'…'`; with any other one
+  (`p'…'`, `f'…'`, `@('…')`) nothing is offered.
 - Up to version 0.15 xonsh takes a quoted argument that is nothing but `>`
   or `2>1` for a redirection, for any command. A task with such a text is
   edited in the editor there.

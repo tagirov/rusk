@@ -45,8 +45,8 @@
           # Nix fetches all crates at the versions pinned there
           cargoLock.lockFile = ./Cargo.lock;
 
-          # installShellCompletion places the prebuilt completion files
-          # into the right locations inside $out
+          # installManPage and installShellCompletion place the manual page and
+          # the prebuilt completion files into the right locations inside $out
           nativeBuildInputs = [ pkgs.installShellFiles ];
 
           # Tools the test suite shells out to, none of them in the build sandbox
@@ -61,8 +61,9 @@
           ];
 
           # postInstall runs after `cargo install`:
-          # ship the completions next to the binary
+          # ship the manual page and the completions next to the binary
           postInstall = ''
+            installManPage man/rusk.1
             installShellCompletion \
               --bash completions/rusk.bash \
               --zsh completions/rusk.zsh \

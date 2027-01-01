@@ -693,3 +693,52 @@ pub enum CompletionAction {
         shell: Shell,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// The manual page knows the command line of this build: every command
+    /// with its alias, every long option, every variable of the environment.
+    #[test]
+    fn the_manual_page_has_every_command_and_option() {
+        let page = include_str!("../man/rusk.1").replace("\\-", "-");
+        // The words of a line, its markup and punctuation aside.
+        let words = |line: &str| -> Vec<String> {
+            let word = |c: char| c.is_alphanumeric() || "-_$%+".contains(c);
+            let line = line.replace("\\fB", " ").replace("\\fI", " ").replace("\\fR", " ");
+            line.split(|c| !word(c)).filter(|w| !w.is_empty()).map(str::to_string).collect()
+        };
+        let lines: Vec<Vec<String>> = page.lines().map(words).collect();
+        let has = |all: &[&str]| lines.iter().any(|line| all.iter().all(|word| line.iter().any(|w| w == word)));
+
+        fn walk(command: &clap::Command, path: &str, has: &dyn Fn(&[&str]) -> bool) {
+            for option in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                let Some(long) = option.get_long() else {
+                    continue;
+                };
+                let long = format!("--{long}");
+                let short = option.get_short().map(|short| format!("-{short}"));
+                let names: Vec<&str> = std::iter::once(long.as_str()).chain(short.as_deref()).collect();
+                assert!(has(&names), "{path} {names:?} is not in man/rusk.1");
+            }
+            for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+                let names: Vec<&str> = std::iter::once(sub.get_name()).chain(sub.get_visible_aliases()).collect();
+                assert!(has(&names), "{path} {names:?} is not in man/rusk.1");
+                walk(sub, &format!("{path} {}", sub.get_name()), has);
+            }
+        }
+        let mut command = Cli::command();
+        command.build();
+        walk(&command, "rusk", &has);
+
+        let help = root_after_long_help();
+        let variables = help.split(|c: char| !(c.is_ascii_uppercase() || c == '_')).filter(|word| {
+            word.starts_with("RUSK_") || word.contains("COLOR")
+        });
+        for variable in variables {
+            assert!(has(&[variable]), "{variable} is not in man/rusk.1");
+        }
+    }
+}

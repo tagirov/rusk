@@ -1,0 +1,485 @@
+'\" t
+.\" The manual page of rusk. A test in src/args.rs holds it to the command
+.\" line: every command and every long option has to be named here.
+.TH RUSK 1 2027-01-01 rusk "User Commands"
+.SH NAME
+rusk \- a terminal task/prompt manager with a minimalist interface
+.SH SYNOPSIS
+.nf
+\fBrusk\fR [\fB\-\-json\fR] [\fIIDS\fR]
+\fBrusk add\fR [\fB\-d\fR \fIDATE\fR] [\fB\-a\fR \fIIDS\fR] [\fITEXT\fR ...]
+\fBrusk add \-\-json\fR
+\fBrusk list\fR [\fB\-c\fR|\fB\-\-no\-compact\fR] [\fB\-\-json\fR] [\fB\-\-\fIKEYWORD\fR ... [\fB\-o\fR]]
+\fBrusk search\fR [\fB\-\-id\fR] \fIQUERY\fR ...
+\fBrusk mark\fR [\fB\-p\fR] \fIIDS\fR
+\fBrusk edit\fR [\fB\-d\fR \fIDATE\fR] [\fB\-a\fR \fIIDS\fR] \fIIDS\fR [\fITEXT\fR ...] [\fB\-\-\fR \fITEXT\fR ...]
+\fBrusk rm\fR [\fB\-y\fR] \fIIDS\fR
+\fBrusk rm\fR [\fB\-y\fR] [\fB\-\-older\fR \fIAGE\fR|\fIDATE\fR] [\fB\-\-newer\fR \fIAGE\fR|\fIDATE\fR] \fBdone\fR|\fBall\fR
+\fBrusk last\fR
+\fBrusk restore\fR
+\fBrusk gen\fR [\fB\-o\fR \fIPATH\fR]
+\fBrusk serve\fR [\fB\-\-host\fR \fIHOST\fR] [\fB\-\-port\fR \fIPORT\fR]
+\fBrusk sync\fR [\fBpush\fR|\fBpull\fR [\fB\-\-force\fR]]
+\fBrusk completions install\fR \fISHELL\fR ...
+\fBrusk completions show\fR \fISHELL\fR
+.fi
+.SH DESCRIPTION
+.B rusk
+keeps a list of tasks with due dates, priorities and dependencies.
+A task is a line, or as long a text as a prompt.
+Tasks are added, edited and marked on the command line, in a full-screen editor,
+or in the browser of a phone.
+.PP
+The tasks are in
+.I .rusk/tasks.json
+of the current directory, so that every project has a list of its own.
+.B RUSK_DB
+or the
+.B rusk_db
+setting point to another place; see
+.BR DATABASE .
+.PP
+Without a command,
+.B rusk
+prints the list, as
+.B rusk list
+does.
+With task
+.I IDS
+it prints those tasks.
+.PP
+.I IDS
+is one comma-separated list everywhere:
+.BR 3 ,
+or
+.BR 1,2,3 .
+.SH COMMANDS
+.TP
+.BR add ", " a
+Add a task.
+The words need no quotes.
+Without
+.I TEXT
+the editor opens; see
+.BR EDITOR .
+.RS
+.TP
+.BR \-d ", " \-\-date " \fIDATE\fR"
+The due date; see
+.BR DATES .
+In front of the editor it fills in the first line.
+.TP
+.BR \-a ", " \-\-after " \fIIDS\fR"
+The tasks this one depends on.
+They are shown after the text,
+.BR "deploy (19,22)" .
+This is a hint about the order:
+.B rusk mark
+is never held back by it.
+.TP
+.B \-\-json
+Add the tasks that come on standard input, one JSON object per line, as
+.B rusk
+.I IDS
+.B \-\-json
+prints them.
+Each gets a new id.
+A line that is not a task adds nothing at all.
+.RE
+.TP
+.BR list ", " l
+List all tasks.
+.RS
+.TP
+.BR \-c ", " \-\-compact
+One row per task.
+An ellipsis marks a task that goes on.
+.TP
+.B \-\-no\-compact
+The full view, even with
+.B compact = true
+in the configuration.
+.TP
+.BI \-\- KEYWORD
+The tasks that start with this keyword first, then the others:
+.BR \-\-todo ,
+.BR \-\-plan ,
+.BR \-\-wip ,
+.BR \-\-fixme ,
+.B \-\-info
+and
+.BR \-\-temp ,
+unless the
+.B keywords
+setting names others.
+Of several flags the first one given comes first.
+Plugins add flags of their own; see
+.BR PLUGINS .
+.TP
+.BR \-o ", " \-\-only
+Only the tasks that such a flag picks.
+.TP
+.B \-\-json
+Print the tasks as JSON lines.
+.RE
+.TP
+.BR search ", " s
+List the tasks whose text contains the words, as one phrase and in any case.
+.RS
+.TP
+.B \-\-id
+Print the ids only, one per line.
+.RE
+.TP
+.BR mark ", " m
+Mark tasks as done, or as open again.
+.RS
+.TP
+.BR \-p ", " \-\-priority
+Set or remove the priority instead.
+.RE
+.TP
+.BR edit ", " e
+Change tasks.
+With
+.I TEXT
+that is their new text; without text and options the editor opens, once per
+task.
+Everything after
+.B \-\-
+is text, word for word.
+.RS
+.TP
+.BR \-d ", " \-\-date " \fIDATE\fR"
+The new due date.
+.B +2w
+counts from the date the task has,
+.B _
+removes it.
+.TP
+.BR \-a ", " \-\-after " \fIIDS\fR"
+The new list of dependencies;
+.B _
+clears it.
+.RE
+.TP
+.B rm
+Delete tasks: those with the
+.IR IDS ,
+the completed ones
+.RB ( done ),
+or every task
+.RB ( all ).
+Each deletion is confirmed on the terminal first.
+.RS
+.TP
+.BR \-\-older " \fIAGE\fR|\fIDATE\fR"
+Only the tasks that were marked done on that day or earlier; with
+.BR all ,
+those that were due then or earlier.
+An
+.I AGE
+such as
+.B 7d
+or
+.B 1m2w
+counts back from today.
+.TP
+.BR \-\-newer " \fIAGE\fR|\fIDATE\fR"
+The same for that day and later.
+Both together are a range.
+A task without the day the bounds go by is kept, and counted.
+.TP
+.BR \-y ", " \-\-yes
+Delete without asking.
+Where there is no terminal to ask on, nothing is deleted without it.
+.RE
+.TP
+.B last
+Show when the tasks were last changed, and what the last save changed.
+.TP
+.BR restore ", " r
+Bring back the backup that every save keeps.
+What it replaces is kept as
+.IR tasks.json.before_restore .
+.TP
+.BR gen ", " g
+Write a read-only HTML page with all tasks.
+.RS
+.TP
+.BR \-o ", " \-\-output " \fIPATH\fR"
+The file to write
+.RI ( index.html
+by default);
+.B \-
+is standard output.
+.RE
+.TP
+.B serve
+Serve a web page that shows and changes the tasks, and a JSON API, on
+.BR http://127.0.0.1:7272 .
+.RS
+.TP
+.BR \-\-host " \fIHOST\fR"
+The address to listen on.
+Any other than a loopback address needs
+.B web_token
+in the configuration.
+.TP
+.BR \-\-port " \fIPORT\fR"
+The port;
+.B 0
+picks a free one.
+.RE
+.TP
+.B sync
+Bring the database and the one that
+.B sync_remote
+names to the same state.
+The remote is
+.I user@host:/path/tasks.json
+over ssh, or the
+.I https://host
+of a
+.BR "rusk serve" .
+Where both sides have changed, nothing is overwritten.
+.RS
+.TP
+.B push
+Upload the local tasks.
+.TP
+.B pull
+Replace the local tasks with the remote ones.
+.TP
+.B \-\-force
+With
+.B push
+or
+.BR pull :
+also when the other side has changes of its own, which are lost.
+.RE
+.TP
+.BR completions ", " c
+Tab completion for bash, zsh, fish, nu, powershell, elvish and xonsh.
+.B install
+puts the script where the shell looks for it,
+.B show
+prints it.
+.TP
+.B help
+Print the help, or that of the command it is given.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print the tasks as JSON lines, one task per line.
+.TP
+.BR \-h ", " \-\-help
+Print the help.
+.B rusk
+.I COMMAND
+.B \-\-help
+has the details and examples of a command.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH DATES
+.TP
+.BR 31\-12\-2027 ", " 31/12/27 ", " 1.3.27
+Day, month and year.
+.TP
+.BR 30\-apr\-27 ", " 1\-September\-2027
+The month as an English name.
+.TP
+.BR today ", " tomorrow
+.TQ
+.BR 2d ", " 2w ", " 5m ", " 3q ", " 1y ", " 10d5w
+Counted from today, in days, weeks, months, quarters and years.
+.TP
+.BR +2w
+With
+.BR edit :
+counted from the due date of the task.
+.TP
+.B _
+No date.
+.SH EDITOR
+.B rusk add
+and
+.B rusk edit
+.I ID
+without text open a full-screen editor.
+A date at the very start of the first line is the due date; it turns green, or
+red when it has passed.
+.PP
+.TS
+tab(|);
+lB l.
+Ctrl+S|save and leave
+Esc|leave without saving; asks when something has changed
+Ctrl+F, F3|search, next match
+Ctrl+Z, Ctrl+Y|undo, redo
+Ctrl+C, Ctrl+X, Ctrl+V|copy, cut, paste
+Ctrl+G, F1|all keys
+.TE
+.PP
+What is typed is saved as a draft every few seconds.
+After a crash or
+.B Ctrl+C
+the next
+.B rusk edit
+of the task offers it back.
+.SH DATABASE
+.B RUSK_DB
+and
+.B rusk_db
+take the path of a file or a directory.
+The extension of the file picks the format:
+.PP
+.TS
+tab(|);
+lI l.
+\&.json|JSON, also for any other name
+\&.csv|a table for a spreadsheet
+\&.md, .markdown|a task list in Markdown
+\&.txt|todo.txt
+\&.ndjson, .jsonl|one JSON object per line
+\&.ics|iCalendar
+\&.db, .sqlite, .sqlite3|SQLite, where rusk was built with it
+.TE
+.PP
+.I https://host
+is the database of a
+.B rusk serve
+there,
+.I user@host:/path
+a file over ssh.
+.PP
+Every save replaces the file as a whole and keeps the previous one as
+.IR tasks.json.backup .
+Commands that run at the same time take turns, and none undoes the change of
+another.
+.SH PLUGINS
+A program
+.BI rusk\- NAME
+on
+.B PATH
+is the command
+.B rusk
+.IR NAME .
+A program
+.BI rusk\-list\- NAME
+is the flag
+.BI \-\- NAME
+of
+.BR "rusk list" :
+it reads the tasks as JSON lines and prints the ids of those to put first.
+.SH ENVIRONMENT
+.TP
+.B RUSK_DB
+Where the tasks are.
+.TP
+.B RUSK_DB_TOKEN
+The token of an https database.
+.TP
+.B RUSK_CONFIG
+The configuration file to read.
+When empty, none is read.
+.TP
+.B RUSK_SYNC_REMOTE
+The remote of
+.BR "rusk sync" .
+.TP
+.B RUSK_SYNC_TOKEN
+The token of an https remote.
+.TP
+.B RUSK_CURL_CONFIG
+A configuration file for
+.BR curl (1),
+which makes the https requests, such as one with a client certificate.
+.I ~/.curlrc
+is not read.
+.TP
+.BR RUSK_NO_COLOR ", " NO_COLOR
+No colors when set, and not to nothing.
+.BR CLICOLOR ,
+.B CLICOLOR_FORCE
+and
+.B TERM=dumb
+are respected as well.
+.PP
+A variable wins over the setting of the same meaning in the configuration.
+.SH FILES
+.TP
+.I .rusk/tasks.json
+The tasks.
+.TP
+.I .rusk/tasks.json.backup
+The tasks before the last save.
+.TP
+.I ~/.config/rusk/cfg
+The configuration: colors, defaults, web and sync settings.
+It is created with every setting explained in it.
+On macOS it is
+.IR "~/Library/Application Support/rusk/cfg" ,
+on Windows
+.IR %APPDATA%\[rs]rusk\[rs]cfg .
+.SH EXIT STATUS
+.TP
+.B 0
+The command did what it was asked for, or was called off at a question.
+.TP
+.B 1
+It failed.
+.TP
+.B 2
+The command line was wrong.
+.TP
+.B 130
+The editor was left with
+.BR Ctrl+C .
+.SH EXAMPLES
+.nf
+rusk add Buy groceries
+rusk add Finish the report \-d tomorrow
+rusk add Deploy \-d 2w \-a 1,2
+rusk
+rusk mark 1
+rusk mark 2 \-p
+rusk edit 2 \-d +1w
+rusk edit 3
+rusk rm done \-\-older 1m
+.fi
+.PP
+One list everywhere, as a Markdown file:
+.PP
+.nf
+export RUSK_DB=~/tasks.md
+.fi
+.PP
+Copy two tasks into another list:
+.PP
+.nf
+rusk 3,5 \-\-json | RUSK_DB=~/work.json rusk add \-\-json
+.fi
+.PP
+The list on a phone, with
+.B web_token
+in the configuration:
+.PP
+.nf
+rusk serve \-\-host 0.0.0.0
+.fi
+.SH SEE ALSO
+.BR curl (1),
+.BR git (1),
+.BR ssh (1)
+.PP
+The full documentation:
+.I https://github.com/tagirov/rusk
+.SH BUGS
+.I https://github.com/tagirov/rusk/issues
+.SH COPYRIGHT
+License GPLv3: GNU GPL version 3,
+.IR https://gnu.org/licenses/gpl.html .
+This is free software: you are free to change and redistribute it.
+There is no warranty, to the extent permitted by law.

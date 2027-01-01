@@ -85,6 +85,13 @@ impl Query {
     /// Byte ranges of `text` the query matches, left to right, not
     /// overlapping.
     pub fn find_all(&self, text: &str) -> Vec<Range<usize>> {
+        self.find_all_around(text, text.len())
+    }
+
+    /// The same, but the first match from the byte `at` on is one of them, and
+    /// none that starts before it and reaches into it: of `ababa`, `aba` is
+    /// the second one for an `at` of 2.
+    pub fn find_all_around(&self, text: &str, at: usize) -> Vec<Range<usize>> {
         let n = self.folded.len();
         let mut found = Vec::new();
         if n == 0 {
@@ -97,19 +104,25 @@ impl Query {
             .chain([text.len()])
             .collect();
         let between_clusters = |at: usize| clusters.binary_search(&at).is_ok();
-        let mut i = 0;
-        while i + n <= hay.len() {
-            let window = &hay[i..i + n];
-            if window[0].first
+        let match_at = |i: usize| {
+            let window = hay.get(i..i + n)?;
+            (window[0].first
                 && window[n - 1].last
                 && window.iter().zip(&self.folded).all(|(unit, &ch)| unit.ch == ch)
                 && between_clusters(window[0].start)
-                && between_clusters(window[n - 1].end)
-            {
-                found.push(window[0].start..window[n - 1].end);
-                i += n;
-            } else {
-                i += 1;
+                && between_clusters(window[n - 1].end))
+            .then(|| window[0].start..window[n - 1].end)
+        };
+        let from = hay.partition_point(|unit| unit.start < at);
+        let taken = (from..hay.len()).find(|&i| match_at(i).is_some()).unwrap_or(hay.len());
+        let mut i = 0;
+        while i + n <= hay.len() {
+            match match_at(i) {
+                Some(range) if i + n <= taken || i >= taken => {
+                    found.push(range);
+                    i += n;
+                }
+                _ => i += 1,
             }
         }
         found
@@ -151,6 +164,26 @@ mod tests {
         assert_eq!(found("οδός", "ΟΔΌΣ"), ["ΟΔΌΣ"]);
         // Accents are not folded.
         assert_eq!(found("ΟΔΟΣ", "οδός"), Vec::<&str>::new());
+    }
+
+    /// The editor looks from the cursor on: what starts there is found, be
+    /// it a part of an earlier match.
+    #[test]
+    fn a_match_can_be_taken_before_the_ones_it_overlaps() {
+        let around = |query: &str, text: &str, at| -> Vec<(usize, usize)> {
+            Query::new(query).find_all_around(text, at).iter().map(|found| (found.start, found.end)).collect()
+        };
+        assert_eq!(around("aba", "ababa aba", 9), [(0, 3), (6, 9)]);
+        assert_eq!(around("aba", "ababa aba", 0), [(0, 3), (6, 9)]);
+        assert_eq!(around("aba", "ababa aba", 1), [(2, 5), (6, 9)]);
+        assert_eq!(around("aba", "ababa aba", 2), [(2, 5), (6, 9)]);
+        assert_eq!(around("aba", "ababa aba", 3), [(0, 3), (6, 9)]);
+        assert_eq!(around("--", "-------", 3), [(0, 2), (3, 5), (5, 7)]);
+        // The blanks of a query do not count, nor does a cursor in a match.
+        assert_eq!(around(" a b a", "a b a b a", 3), [(4, 9)]);
+        assert_eq!(around("milk", "milk", 2), [(0, 4)]);
+        assert_eq!(around("s", "ßs", 1), [(2, 3)]);
+        assert_eq!(around("", "a", 0), []);
     }
 
     #[test]

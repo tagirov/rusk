@@ -98,8 +98,9 @@ impl Place {
     }
 }
 
-/// Everything `query` matches in the text, in its order.
-fn find_in(lines: &[String], query: &str) -> Vec<Span> {
+/// Everything `query` matches in the text, in its order; the first match
+/// from `around` on is among it (see [`Query::find_all_around`]).
+fn find_in(lines: &[String], query: &str, around: Pos) -> Vec<Span> {
     let query = Query::new(query);
     if query.is_empty() {
         return Vec::new();
@@ -116,7 +117,7 @@ fn find_in(lines: &[String], query: &str) -> Vec<Span> {
         (row, at - starts[row])
     };
     query
-        .find_all(&lines.join("\n"))
+        .find_all_around(&lines.join("\n"), starts[around.0] + around.1)
         .into_iter()
         .map(|found| (pos(found.start), pos(found.end)))
         .collect()
@@ -246,7 +247,7 @@ impl FindLine {
     /// Looks for the query as it is now. Without a match the editor is back
     /// where it was when the line was opened.
     fn search(&mut self, state: &mut EditorState, vw: usize) {
-        self.matches = find_in(&state.lines, &self.query);
+        self.matches = find_in(&state.lines, &self.query, self.origin);
         self.current = first_from(&self.matches, self.origin);
         match self.current() {
             Some(found) => select(state, found, vw),
@@ -435,9 +436,9 @@ impl Find {
     /// to say that this one has no matches.
     fn again(&mut self, back: bool, state: &mut EditorState, history: &mut History, ctx: &EditorContext<'_>) {
         let vw = view::editor_text_layout(ctx.cols as usize, ctx.prompt_width).0;
-        let matches = find_in(&state.lines, &self.last);
         let cursor = (state.row, state.col);
         let (start, end) = state.selection_range().unwrap_or((cursor, cursor));
+        let matches = find_in(&state.lines, &self.last, if back { (0, 0) } else { end });
         let found = if back { last_before(&matches, start) } else { first_from(&matches, end) };
         let Some(i) = found else {
             let query = if self.last.is_empty() { self.suggestion(state) } else { self.last.clone() };
@@ -575,11 +576,11 @@ mod tests {
     #[test]
     fn a_phrase_is_found_across_a_line_break() {
         let lines: Vec<String> = ["buy", "", "Oat milk", "buy oat"].map(String::from).to_vec();
-        assert_eq!(find_in(&lines, "buy oat"), [((0, 0), (2, 3)), ((3, 0), (3, 7))]);
-        assert_eq!(find_in(&lines, "k b"), [((2, 7), (3, 1))]);
-        assert_eq!(find_in(&lines, "oat"), [((2, 0), (2, 3)), ((3, 4), (3, 7))]);
-        assert_eq!(find_in(&lines, "  "), []);
-        assert_eq!(find_in(&[String::new()], "a"), []);
+        assert_eq!(find_in(&lines, "buy oat", (0, 0)), [((0, 0), (2, 3)), ((3, 0), (3, 7))]);
+        assert_eq!(find_in(&lines, "k b", (0, 0)), [((2, 7), (3, 1))]);
+        assert_eq!(find_in(&lines, "oat", (0, 0)), [((2, 0), (2, 3)), ((3, 4), (3, 7))]);
+        assert_eq!(find_in(&lines, "  ", (0, 0)), []);
+        assert_eq!(find_in(&[String::new()], "a", (0, 0)), []);
     }
 
     #[test]
@@ -748,6 +749,15 @@ mod tests {
             assert_eq!(s.selected(), Some(((0, 4), (0, 8))), "looked for from the start of the selection");
             s.keys(&[ESC]);
         }
+        // Nor is one that reaches into the selection.
+        let mut s = Session::on("ababa x");
+        s.state.goto(0, 5, 72);
+        s.state.anchor = Some((0, 2));
+        s.ctrl('f');
+        assert_eq!((s.query(), s.selected()), ("aba", Some(((0, 2), (0, 5)))));
+        assert_eq!(s.shown(72), "Find: aba   1/1   Enter next · Esc close");
+        s.keys(&[ESC]).typed("Z");
+        assert_eq!(s.state.joined(), "abZ x");
     }
 
     #[test]
@@ -768,6 +778,15 @@ mod tests {
         // The text may have changed since.
         s.typed("X").keys(&[F3]);
         assert_eq!((at(&s), s.state.joined().as_str()), (6, "X tea milk tea milk"));
+        // What starts at the cursor comes next, be it a part of an earlier match.
+        let mut s = Session::on("milkmilkmilk");
+        s.ctrl('f').typed("milkmilk").keys(&[ESC]);
+        s.state.goto(0, 4, 72);
+        s.state.clear_selection();
+        for (modifiers, col) in [(NONE, 4), (SHIFT, 0)] {
+            s.press(F3, modifiers);
+            assert_eq!(at(&s), col);
+        }
     }
 
     #[test]

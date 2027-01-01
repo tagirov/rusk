@@ -69,7 +69,7 @@ pub(crate) fn run_editor(
     restored: Option<&str>,
     cursor_at_start: bool,
     allow_skip: bool,
-    extras: EditorExtras,
+    mut extras: EditorExtras,
 ) -> Result<String> {
     let mut stdout = io::stdout();
     // From here on the terminal is the editor's, and the guard is what
@@ -94,7 +94,7 @@ pub(crate) fn run_editor(
     let mut state = state::EditorState::from_prefill(&opening_lines, cursor_at_start, initial_vw);
     let mut autosave = draft::Autosave::default();
 
-    let end = event_loop(&mut stdout, prompt, &prefill_lines, &baseline, &extras, &mut state, &mut autosave)
+    let end = event_loop(&mut stdout, prompt, &prefill_lines, &baseline, &mut extras, &mut state, &mut autosave)
         // A terminal that is gone fails the next frame, and is a SIGHUP as well.
         .or_else(|error| terminal::caught_signal().map(End::Signal).ok_or(error));
 
@@ -102,7 +102,7 @@ pub(crate) fn run_editor(
     // After a save too: the caller removes the draft once the database holds
     // the text, and a save that fails leaves it right here.
     if !matches!(end, Ok(End::Cancel)) {
-        draft::flush(&extras, &state.lines, &baseline, &mut autosave);
+        draft::flush(extras.draft.as_deref_mut(), &state.lines, &baseline, &mut autosave);
     } else if let Some(slot) = &extras.draft {
         // Discarded on purpose: there is nothing unsaved left.
         draft::remove(slot);
@@ -164,7 +164,7 @@ fn event_loop(
     prompt: &str,
     prefill_lines: &[String],
     baseline: &str,
-    extras: &EditorExtras,
+    extras: &mut EditorExtras,
     state: &mut state::EditorState,
     autosave: &mut draft::Autosave,
 ) -> Result<End> {
@@ -204,7 +204,7 @@ fn event_loop(
     render(stdout, state, &find, view::term_size())?;
 
     'events: loop {
-        draft::tick(extras, &state.lines, baseline, autosave);
+        draft::tick(extras.draft.as_deref_mut(), &state.lines, baseline, autosave);
 
         if let Some(signum) = terminal::caught_signal() {
             return Ok(End::Signal(signum));
@@ -303,9 +303,10 @@ fn draft_note(extras: &EditorExtras, autosave: &draft::Autosave) -> Option<Strin
     if let Some(error) = &autosave.error {
         return Some(format!("Warning: {error}"));
     }
-    let slot = extras.draft.as_ref()?;
-    slot.path
-        .exists()
+    extras
+        .draft
+        .as_ref()?
+        .is_own()
         .then(|| "Your text was kept as a draft; the next edit of this task offers it back.".to_string())
 }
 

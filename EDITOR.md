@@ -352,6 +352,9 @@ once more whenever the editor stops with something unsaved in it.
 - If a draft cannot be written, rusk says so once the terminal is back.
 - Clearing the buffer is an edit like any other: an empty draft is kept, not
   skipped.
+- An editor writes and removes only its own draft. Two may be open on the same
+  task, or two `rusk add`: the one that finds the file taken uses
+  `editor-tasks.json-task-3.old-1.draft`, and the next edit offers both.
 
 **Payload.** JSON with the task key, the identity of the text the draft was
 typed against, a timestamp, and the text:
@@ -392,7 +395,8 @@ Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and…”)? [y
 - `y` loads the draft into the buffer. The task's stored text stays the
   baseline, so `●` shows at once, `Esc` asks before discarding, and `Ctrl+R`
   goes back to what the task actually holds.
-- Any other answer deletes the draft and opens the stored text.
+- Any other answer deletes the draft and opens the stored text. If there are
+  more drafts of the task, they are offered first, one after another.
 - A draft is pinned to the text and the due date it was typed against. One
   left over from a task that has since been deleted is never offered for the
   **new** task that reused its id, nor one typed before the task was changed

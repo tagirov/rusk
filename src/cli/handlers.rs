@@ -75,30 +75,34 @@ impl HandlerCLI {
             path: draft::path_for(&dir, &db, key),
             key: key.to_string(),
             base: draft::base_of(base),
+            text: None,
         })
     }
 
     /// Offers back the draft left by an editor session that ended without
-    /// storing anything. It says how old it is and what is in it, so that
-    /// answering is not a guess.
+    /// storing anything, one after another if there are several. It says how
+    /// old it is and what is in it, so that answering is not a guess. The one
+    /// restored is the new session's from now on.
     #[cfg(feature = "interactive")]
-    fn offer_draft(slot: &super::editor::draft::Slot, what: &str) -> Result<Option<String>> {
-        let Some(saved) = super::editor::draft::read(slot) else {
-            return Ok(None);
-        };
-        let age = saved.age().map_or(String::new(), |age| format!("{age}, "));
-        let prompt = format!(
-            "{} {} {}{} {}",
-            theme().accent.paint("Restore unsaved draft for"),
-            theme().emphasis.paint(what).bold(),
-            theme().notice.paint(&format!("({age}")),
-            theme().notice.paint(&format!("“{}”)?", saved.preview())),
-            Self::yn_hint()
-        );
-        if Self::read_keeping_confirmation(&prompt)? {
-            return Ok(Some(saved.text));
+    fn offer_draft(slot: &mut super::editor::draft::Slot, what: &str) -> Result<Option<String>> {
+        for saved in super::editor::draft::read(slot) {
+            let age = saved.age().map_or(String::new(), |age| format!("{age}, "));
+            let prompt = format!(
+                "{} {} {}{} {}",
+                theme().accent.paint("Restore unsaved draft for"),
+                theme().emphasis.paint(what).bold(),
+                theme().notice.paint(&format!("({age}")),
+                theme().notice.paint(&format!("“{}”)?", saved.preview())),
+                Self::yn_hint()
+            );
+            let restore = Self::read_keeping_confirmation(&prompt)?;
+            let offered = super::editor::draft::Slot { path: saved.path, text: Some(saved.text), ..slot.clone() };
+            if restore {
+                *slot = offered;
+                return Ok(slot.text.clone());
+            }
+            super::editor::draft::remove(&offered);
         }
-        super::editor::draft::remove(slot);
         Ok(None)
     }
 
@@ -145,12 +149,12 @@ impl HandlerCLI {
             cursor_at_start,
             allow_skip,
         } = session;
-        let slot = Self::draft_slot(draft_key, base)?;
-        let restored = Self::offer_draft(&slot, what)?
+        let mut slot = Self::draft_slot(draft_key, base)?;
+        let restored = Self::offer_draft(&mut slot, what)?
             .map(|text| Self::with_seed_date(text, seed_date));
 
         let extras = EditorExtras {
-            draft: Some(slot.clone()),
+            draft: Some(&mut slot),
             relative_date_base,
             ..Default::default()
         };
@@ -180,8 +184,7 @@ impl HandlerCLI {
         buffer: &str,
         retry_command: &str,
     ) -> anyhow::Error {
-        let kept = super::editor::draft::read(slot).is_some_and(|saved| saved.text == buffer);
-        if kept {
+        if slot.holds(buffer) {
             anyhow::anyhow!(
                 "{error:#}. Your text was kept as a draft: run `{retry_command}` to restore it"
             )
@@ -213,7 +216,7 @@ impl HandlerCLI {
             let task = &tm.tasks()[idx];
             slot.base = draft::base_of(&Self::edit_prefill(&task.text, task.date));
             // If that fails, the report below carries the text.
-            let _ = draft::write(&slot, buffer);
+            let _ = draft::write(&mut slot, buffer);
         }
         Self::draft_survives_failed_save(error, &slot, buffer, &format!("rusk edit {id}"))
     }
@@ -577,7 +580,7 @@ impl HandlerCLI {
             );
             // Nowhere for drafts means none to forget.
             if let Ok(slot) = slot {
-                super::editor::draft::remove(&slot);
+                super::editor::draft::forget(&slot);
             }
         }
         #[cfg(not(feature = "interactive"))]
@@ -976,29 +979,30 @@ mod tests {
     #[test]
     fn a_failed_save_tells_where_the_text_is() {
         let dir = tempfile::tempdir().unwrap();
-        let slot = crate::cli::editor::draft::Slot {
+        let mut slot = crate::cli::editor::draft::Slot {
             path: dir.path().join("editor-task-1.draft"),
             key: "task-1".into(),
             base: String::new(),
+            text: None,
         };
         let failed = || anyhow::anyhow!("Failed to write the database file");
 
-        let report = |buffer: &str| {
+        let report = |slot: &_, buffer: &str| {
             format!(
                 "{:#}",
-                HandlerCLI::draft_survives_failed_save(failed(), &slot, buffer, "rusk edit 1")
+                HandlerCLI::draft_survives_failed_save(failed(), slot, buffer, "rusk edit 1")
             )
         };
-        let told = report("typed text");
+        let told = report(&slot, "typed text");
         assert!(told.contains("could not be kept as a draft") && told.ends_with("\ntyped text"), "{told}");
 
         // A draft of an earlier session is no copy of this text.
-        crate::cli::editor::draft::write(&slot, "OLD DRAFT").unwrap();
-        let told = report("typed text");
+        crate::cli::editor::draft::write(&mut slot, "OLD DRAFT").unwrap();
+        let told = report(&slot, "typed text");
         assert!(told.contains("could not be kept as a draft") && told.ends_with("\ntyped text"), "{told}");
 
-        crate::cli::editor::draft::write(&slot, "typed text").unwrap();
-        let told = report("typed text");
+        crate::cli::editor::draft::write(&mut slot, "typed text").unwrap();
+        let told = report(&slot, "typed text");
         assert!(told.contains("kept as a draft: run `rusk edit 1`"), "{told}");
         assert!(!told.contains("typed text"), "{told}");
     }

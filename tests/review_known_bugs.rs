@@ -3164,6 +3164,23 @@ fn an_editor_that_is_asked_to_stop_ends_and_keeps_the_text() {
     }
 }
 
+/// What was typed is in a draft when the editor is left, and it is said to be:
+/// another rusk may have removed the one that was saved meanwhile.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_draft_that_another_rusk_removed_is_kept_at_the_end() {
+    use common::PtyStep::{Keys, Run};
+    let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+    let draft = || fs::read_to_string(sb.db_dir().join("editor-tasks.json-task-1.draft"));
+    // The draft is saved after three seconds.
+    let steps = [Keys(150, b"typed at "), Run(3500, &["rm", "1", "--yes"]), Keys(150, b"\x03")];
+    let Some(run) = sb.in_pty_steps(&["edit", "1"], &[], EDITOR_UP, &steps, false) else {
+        return;
+    };
+    assert!(run.after_editor().contains("Your text was kept as a draft"), "{}", run.after_editor());
+    assert!(draft().unwrap().contains("typed at one"), "{}", draft().unwrap());
+}
+
 /// The same where no SIGHUP says so: the shell ignores it and waits. The editor
 /// ran on until somebody ended it, and so did a question.
 #[test]

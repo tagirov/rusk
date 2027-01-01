@@ -274,6 +274,9 @@ bracketed paste off, cursor shown.
   (`.old-1.draft`), as the editor that opens writes and removes the file of its
   task. A save that is refused, as another process has changed the task, pins it
   to the task as it is now.
+- An editor writes and removes only what it has saved or restored itself
+  (`Slot::is_own`). A second one on the same task goes on in `.old-1.draft`,
+  and `draft::read` offers every draft that belongs to the task.
 - It outlives the editor and is removed by whoever stored the text, so a
   save that fails leaves it where the next edit looks.
 - One that cannot be parsed is kept as `.corrupt` rather than deleted.

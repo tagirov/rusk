@@ -14,6 +14,9 @@
 //!   from a task that has since been deleted is not offered for the *new*
 //!   task that reused its id; it is kept aside as `.old-1.draft` then, as
 //!   the editor that opens writes and removes the file of its task;
+//! * an editor writes and removes what is its own. Two may be open on one
+//!   task, or two `rusk add`: the one that finds the file taken goes on in
+//!   `.old-1.draft`, and the next edit offers both;
 //! * it outlives the editor and is removed by whoever stored the text —
 //!   the draft is the copy that survives a save that fails;
 //! * a draft that cannot be read is kept as `.corrupt`, not deleted: the
@@ -27,12 +30,12 @@ const AUTOSAVE_INTERVAL_MS: u64 = 3000;
 
 /// Optional inputs the caller can plumb into the editor:
 /// the colored first-line prompt, the autosave slot and the date base.
-#[derive(Clone, Default)]
-pub struct EditorExtras {
+#[derive(Default)]
+pub struct EditorExtras<'a> {
     /// Colored rendering of the first-line prompt (plain-width must match `prompt`).
     pub first_line_colored: Option<String>,
     /// Where autosave drafts go; `None` disables autosave.
-    pub draft: Option<Slot>,
+    pub draft: Option<&'a mut Slot>,
     /// Task due date before edit: first-line tokens starting with `+` resolve relative to this.
     pub relative_date_base: Option<chrono::NaiveDate>,
 }
@@ -45,6 +48,22 @@ pub struct Slot {
     pub key: String,
     /// Identity of the text the draft was started from (see [`base_of`]).
     pub base: String,
+    /// What the session has restored from the file or saved last. A file with
+    /// another text is that of another editor. An empty text is a buffer the
+    /// user cleared, an edit like any other.
+    pub text: Option<String>,
+}
+
+impl Slot {
+    /// Whether the draft in the file is this session's.
+    pub fn is_own(&self) -> bool {
+        load(&self.path).is_some_and(|draft| Some(draft.text) == self.text)
+    }
+
+    /// Whether `text` is safe in the file.
+    pub fn holds(&self, text: &str) -> bool {
+        self.text.as_deref() == Some(text) && self.is_own()
+    }
 }
 
 /// What a draft is pinned to: the stored task as the editor lays it out.
@@ -57,28 +76,40 @@ pub fn base_of(text: &str) -> String {
 
 /// Periodic autosave tick. Call once per event-loop iteration; the function
 /// rate-limits itself internally so it's safe to call on every tick.
-pub(super) fn tick(extras: &EditorExtras, lines: &[String], prefill: &str, state: &mut Autosave) {
+pub(super) fn tick(slot: Option<&mut Slot>, lines: &[String], prefill: &str, state: &mut Autosave) {
     if state.last_attempt.elapsed() < Duration::from_millis(AUTOSAVE_INTERVAL_MS) {
         return;
     }
     state.last_attempt = Instant::now();
-    save(extras, lines, prefill, state);
+    if slot.as_ref().is_some_and(|slot| slot.text.as_ref() != Some(&lines.join("\n"))) {
+        flush(slot, lines, prefill, state);
+    }
 }
 
 /// Writes the buffer out now, whatever the interval says: the editor is
-/// about to stop and this is the last chance to keep what is in it.
-pub(super) fn flush(extras: &EditorExtras, lines: &[String], prefill: &str, state: &mut Autosave) {
-    save(extras, lines, prefill, state);
+/// about to stop and this is the last chance to keep what is in it. What was
+/// saved before may be gone: another rusk asks whether to restore it, and
+/// removes it on a "no".
+pub(super) fn flush(slot: Option<&mut Slot>, lines: &[String], prefill: &str, state: &mut Autosave) {
+    let Some(slot) = slot else {
+        return;
+    };
+    let joined = lines.join("\n");
+    // Back to where it started: there is nothing unsaved to keep, and a
+    // draft still lying around would be offered back as if there were.
+    if joined == prefill {
+        remove(slot);
+        slot.text = Some(joined);
+    } else if !slot.holds(&joined)
+        && let Err(e) = write(slot, &joined)
+    {
+        state.error.get_or_insert_with(|| format!("{e:#}"));
+    }
 }
 
 /// Autosave bookkeeping for one editor session.
 pub(super) struct Autosave {
     last_attempt: Instant,
-    /// What the draft file holds, as far as this session knows. `None`
-    /// until it has written or removed anything — an empty string is a
-    /// buffer the user cleared, which is an edit like any other and must
-    /// not be mistaken for "nothing has happened yet".
-    last_written: Option<String>,
     /// What went wrong the first time a draft could not be written. Kept
     /// rather than printed: the terminal belongs to the editor, so the
     /// warning waits until it has been given back.
@@ -89,39 +120,25 @@ impl Default for Autosave {
     fn default() -> Self {
         Self {
             last_attempt: Instant::now(),
-            last_written: None,
             error: None,
         }
     }
 }
 
-fn save(extras: &EditorExtras, lines: &[String], prefill: &str, state: &mut Autosave) {
-    let Some(slot) = &extras.draft else {
-        return;
-    };
-    let joined = lines.join("\n");
-    if state.last_written.as_deref() == Some(joined.as_str()) {
-        return;
-    }
-    // Back to where it started: there is nothing unsaved to keep, and a
-    // draft still lying around would be offered back as if there were.
-    if joined == prefill {
+/// Remove the session's draft. Called once the text is somewhere safer —
+/// stored in the database, or deliberately discarded.
+pub fn remove(slot: &Slot) {
+    if slot.is_own() {
         let _ = std::fs::remove_file(&slot.path);
-        state.last_written = Some(joined);
-        return;
-    }
-    match write(slot, &joined) {
-        Ok(()) => state.last_written = Some(joined),
-        Err(e) => {
-            state.error.get_or_insert_with(|| format!("{e:#}"));
-        }
     }
 }
 
-/// Remove the draft. Called once the text is somewhere safer — stored in
-/// the database, or deliberately discarded.
-pub fn remove(slot: &Slot) {
+/// Remove the drafts of a task that is deleted, whoever wrote them.
+pub fn forget(slot: &Slot) {
     let _ = std::fs::remove_file(&slot.path);
+    for saved in kept_beside(slot) {
+        let _ = std::fs::remove_file(&saved.path);
+    }
 }
 
 /// Where the drafts of a database live.
@@ -191,9 +208,25 @@ impl Draft {
     fn belongs_to(&self, slot: &Slot) -> bool {
         self.key == slot.key && self.base == slot.base
     }
+
+    fn saved(self, path: PathBuf) -> Saved {
+        let saved_at = chrono::DateTime::parse_from_rfc3339(&self.timestamp)
+            .ok()
+            .map(|t| t.with_timezone(&chrono::Local));
+        Saved { path, text: self.text, saved_at }
+    }
 }
 
-pub fn write(slot: &Slot, text: &str) -> Result<()> {
+fn load(path: &Path) -> Option<Draft> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Saves `text` as the session's draft: in the file of the task or, where that
+/// holds another one, in a file beside it, which is the session's from then on.
+pub fn write(slot: &mut Slot, text: &str) -> Result<()> {
+    if slot.path.symlink_metadata().is_ok() && !slot.is_own() {
+        slot.path = free_beside(&slot.path);
+    }
     if let Some(parent) = slot.path.parent() {
         // What fails here fails the write below, which says so.
         let _ = crate::scratch::create_private_dir(parent);
@@ -212,11 +245,13 @@ pub fn write(slot: &Slot, text: &str) -> Result<()> {
         crate::atomic::Mode::Private,
     )
     .with_context(|| format!("Failed to write the draft at {}", slot.path.display()))?;
+    slot.text = Some(payload.text);
     Ok(())
 }
 
 /// A draft worth offering back.
 pub struct Saved {
+    pub path: PathBuf,
     pub text: String,
     pub saved_at: Option<chrono::DateTime<chrono::Local>>,
 }
@@ -242,31 +277,56 @@ impl Saved {
     }
 }
 
-/// Reads the draft in `slot`, if there is one that belongs to it.
+/// Reads the drafts that belong to `slot`: the one in its file, and those of
+/// editors that found it taken.
 ///
-/// Any other is not thrown away, but moved out of the way and said so: one
-/// that cannot be parsed, as the text inside may still be readable, and one
-/// that was typed against another text.
-pub fn read(slot: &Slot) -> Option<Saved> {
+/// Any other in the file is not thrown away, but moved out of the way and said
+/// so: one that cannot be parsed, as the text inside may still be readable, and
+/// one that was typed against another text.
+pub fn read(slot: &Slot) -> Vec<Saved> {
     take_over_unnamed(slot);
-    let raw = std::fs::read(&slot.path).ok()?;
-    let Ok(draft) = serde_json::from_slice::<Draft>(&raw) else {
-        keep_aside(&slot.path, &slot.path.with_extension("draft.corrupt"), "could not be read");
-        return None;
-    };
-    if !draft.belongs_to(slot) {
-        let free = (1..)
-            .map(|n| slot.path.with_extension(format!("old-{n}.draft")))
-            .find(|path| path.symlink_metadata().is_err())?;
-        keep_aside(&slot.path, &free, "was typed against another text than the task has now");
-        return None;
+    let mut found = Vec::new();
+    if let Ok(raw) = std::fs::read(&slot.path) {
+        match serde_json::from_slice::<Draft>(&raw) {
+            Ok(draft) if draft.belongs_to(slot) => found.push(draft.saved(slot.path.clone())),
+            Ok(_) => keep_aside(
+                &slot.path,
+                &free_beside(&slot.path),
+                "was typed against another text than the task has now",
+            ),
+            Err(_) => keep_aside(&slot.path, &slot.path.with_extension("draft.corrupt"), "could not be read"),
+        }
     }
-    Some(Saved {
-        text: draft.text,
-        saved_at: chrono::DateTime::parse_from_rfc3339(&draft.timestamp)
-            .ok()
-            .map(|t| t.with_timezone(&chrono::Local)),
-    })
+    found.extend(kept_beside(slot));
+    found
+}
+
+/// A name beside that of a draft which is not in use: `.old-1.draft`.
+fn free_beside(path: &Path) -> PathBuf {
+    (1..)
+        .map(|n| path.with_extension(format!("old-{n}.draft")))
+        .find(|path| path.symlink_metadata().is_err())
+        .expect("there are more numbers than files")
+}
+
+/// The drafts under such names that belong to `slot`.
+fn kept_beside(slot: &Slot) -> Vec<Saved> {
+    let start = slot.path.with_extension("old-");
+    let start = start.file_name().unwrap_or_default().to_string_lossy();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(crate::atomic::parent_dir(&slot.path))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&*start) && name.ends_with(".draft")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    let drafts = paths.into_iter().filter_map(|path| Some((load(&path)?, path)));
+    drafts.filter(|(draft, _)| draft.belongs_to(slot)).map(|(draft, path)| draft.saved(path)).collect()
 }
 
 /// An older rusk left a draft without the database in its name. The one that
@@ -274,9 +334,7 @@ pub fn read(slot: &Slot) -> Option<Saved> {
 /// that of another database in the directory.
 fn take_over_unnamed(slot: &Slot) {
     let unnamed = slot.path.with_file_name(format!("editor-{}.draft", slot.key));
-    let belongs = std::fs::read(&unnamed)
-        .is_ok_and(|raw| serde_json::from_slice::<Draft>(&raw).is_ok_and(|draft| draft.belongs_to(slot)));
-    if belongs && !slot.path.exists() {
+    if load(&unnamed).is_some_and(|draft| draft.belongs_to(slot)) && !slot.path.exists() {
         let _ = std::fs::rename(&unnamed, &slot.path);
     }
 }
@@ -299,26 +357,88 @@ mod tests {
             path: path_for(dir, "tasks.json", key),
             key: key.to_string(),
             base: base_of(base),
+            text: None,
         }
+    }
+
+    fn texts(slot: &Slot) -> Vec<String> {
+        read(slot).into_iter().map(|saved| saved.text).collect()
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(String::from).collect()
     }
 
     #[test]
     fn roundtrip_by_key() {
         let dir = tempfile::tempdir().unwrap();
-        let three = slot(dir.path(), "task-3", "hello");
-        write(&three, "first line\nsecond line").unwrap();
+        let mut three = slot(dir.path(), "task-3", "hello");
+        write(&mut three, "first line\nsecond line").unwrap();
 
-        assert_eq!(
-            read(&three).map(|d| d.text).as_deref(),
-            Some("first line\nsecond line")
-        );
+        assert_eq!(texts(&three), ["first line\nsecond line"]);
         // REVIEW №48: another task is another file, so neither can take
         // the other's place.
-        let four = slot(dir.path(), "task-4", "hello");
-        assert!(read(&four).is_none());
-        write(&four, "task four").unwrap();
-        assert_eq!(read(&three).map(|d| d.text).as_deref(), Some("first line\nsecond line"));
+        let mut four = slot(dir.path(), "task-4", "hello");
+        assert!(texts(&four).is_empty());
+        write(&mut four, "task four").unwrap();
+        assert_eq!(texts(&three), ["first line\nsecond line"]);
         assert_ne!(three.path, four.path);
+    }
+
+    /// Two editors open on one task, or two `rusk add`, had one draft between
+    /// them: each wrote over the other's and removed it, and said that its own
+    /// text was kept.
+    #[test]
+    fn two_editors_have_two_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = || (slot(dir.path(), "task-1", "milk"), Autosave::default());
+        let ((mut a, mut saves_a), (mut b, mut saves_b)) = (opened(), opened());
+        let asked = || texts(&slot(dir.path(), "task-1", "milk"));
+
+        flush(Some(&mut a), &lines("milk and bread"), "milk", &mut saves_a);
+        // The other one is opened, and has nothing typed in it yet.
+        flush(Some(&mut b), &lines("milk"), "milk", &mut saves_b);
+        remove(&b);
+        assert_eq!(asked(), ["milk and bread"]);
+        flush(Some(&mut b), &lines("oat milk"), "milk", &mut saves_b);
+        flush(Some(&mut a), &lines("milk and bread\nand salt"), "milk", &mut saves_a);
+        flush(Some(&mut b), &lines("oat milk, two"), "milk", &mut saves_b);
+        assert_eq!(asked(), ["milk and bread\nand salt", "oat milk, two"]);
+        assert!(a.holds("milk and bread\nand salt") && b.holds("oat milk, two"));
+
+        // Neither takes the other's with it, whichever is stored first.
+        remove(&b);
+        assert_eq!(asked(), ["milk and bread\nand salt"]);
+        flush(Some(&mut b), &lines("oat milk, three"), "milk", &mut saves_b);
+        remove(&a);
+        assert_eq!(asked(), ["oat milk, three"]);
+        assert!(!a.is_own() && b.is_own());
+
+        // Of a task that is deleted nothing is left.
+        flush(Some(&mut a), &lines("milk and bread"), "milk", &mut saves_a);
+        forget(&slot(dir.path(), "task-1", "milk"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(saves_a.error.is_none() && saves_b.error.is_none());
+    }
+
+    /// The draft of an open editor may be thrown away by another rusk. When the
+    /// editor is left, its text is kept all the same, typed on or not.
+    #[test]
+    fn a_draft_that_was_removed_is_saved_again_at_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut slot, mut state) = (slot(dir.path(), "task-1", "milk"), Autosave::default());
+        let typed = lines("milk and bread");
+        flush(Some(&mut slot), &typed, "milk", &mut state);
+        for saved in read(&slot) {
+            remove(&Slot { path: saved.path, text: Some(saved.text), ..slot.clone() });
+        }
+        // Nothing new was typed: no reason to ask about it again just yet.
+        state.last_attempt = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        tick(Some(&mut slot), &typed, "milk", &mut state);
+        assert!(texts(&slot).is_empty());
+
+        flush(Some(&mut slot), &typed, "milk", &mut state);
+        assert_eq!(texts(&slot), ["milk and bread"]);
     }
 
     /// REVIEW №186: a draft belongs to the text it was typed against. The
@@ -326,20 +446,21 @@ mod tests {
     #[test]
     fn a_draft_is_not_offered_for_a_task_that_replaced_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
-        let old = slot(dir.path(), "task-1", "old task about the dentist");
+        let mut old = slot(dir.path(), "task-1", "old task about the dentist");
         let reused = slot(dir.path(), "task-1", "brand new unrelated task");
         for n in 1..=2 {
             let typed = format!("draft {n} about the dentist");
-            write(&old, &typed).unwrap();
-            assert!(read(&reused).is_none());
+            write(&mut old, &typed).unwrap();
+            assert!(texts(&reused).is_empty());
             // ...nor left where the editor of the new task writes and removes
             // its own, whatever is kept there already.
             assert!(!old.path.exists());
             let kept = dir.path().join(format!("editor-tasks.json-task-1.old-{n}.draft"));
             assert!(std::fs::read_to_string(&kept).unwrap().contains(&typed), "{}", kept.display());
         }
-        write(&old, "draft 3").unwrap();
-        assert!(read(&old).is_some_and(|saved| saved.text == "draft 3"));
+        // They are offered again with the text they were typed against.
+        write(&mut old, "draft 3").unwrap();
+        assert_eq!(texts(&old), ["draft 3", "draft 1 about the dentist", "draft 2 about the dentist"]);
     }
 
     /// REVIEW №188: a draft that does not parse keeps its text under a
@@ -351,7 +472,7 @@ mod tests {
         // The second is no UTF-8 at its end.
         for broken in [&b"{\n  \"key\": \"new-task\",\n  \"text\": \"important"[..], b"{\"text\": \"important\xff"] {
             std::fs::write(&slot.path, broken).unwrap();
-            assert!(read(&slot).is_none());
+            assert!(texts(&slot).is_empty());
             assert!(!slot.path.exists());
             let kept = std::fs::read(dir.path().join("editor-tasks.json-new-task.draft.corrupt")).unwrap();
             assert_eq!(kept, broken);
@@ -384,13 +505,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mine = slot(dir.path(), "task-1", "quarterly report");
         let unnamed = dir.path().join("editor-task-1.draft");
-        write(&Slot { path: unnamed.clone(), ..mine.clone() }, "typed").unwrap();
+        write(&mut Slot { path: unnamed.clone(), ..mine.clone() }, "typed").unwrap();
 
         let other = Slot { path: path_for(dir.path(), "home.json", "task-1"), ..slot(dir.path(), "task-1", "plants") };
-        assert!(read(&other).is_none());
+        assert!(texts(&other).is_empty());
         assert!(unnamed.exists() && !other.path.exists());
 
-        assert_eq!(read(&mine).map(|draft| draft.text).as_deref(), Some("typed"));
+        assert_eq!(texts(&mine), ["typed"]);
         assert!(!unnamed.exists() && mine.path.exists());
     }
 
@@ -399,16 +520,11 @@ mod tests {
     #[test]
     fn an_emptied_buffer_is_kept_like_any_other_edit() {
         let dir = tempfile::tempdir().unwrap();
-        let extras = EditorExtras {
-            draft: Some(slot(dir.path(), "task-1", "alpha beta")),
-            ..Default::default()
-        };
-        let mut state = Autosave::default();
+        let mut slot = slot(dir.path(), "task-1", "alpha beta");
 
-        flush(&extras, &[String::new()], "alpha beta", &mut state);
+        flush(Some(&mut slot), &[String::new()], "alpha beta", &mut Autosave::default());
 
-        let saved = read(extras.draft.as_ref().unwrap()).expect("no draft was written");
-        assert_eq!(saved.text, "");
+        assert_eq!(texts(&slot), [""]);
     }
 
     /// REVIEW №119: a buffer brought back to the task's own text has
@@ -416,17 +532,14 @@ mod tests {
     #[test]
     fn a_buffer_back_at_its_prefill_removes_the_draft() {
         let dir = tempfile::tempdir().unwrap();
-        let extras = EditorExtras {
-            draft: Some(slot(dir.path(), "task-1", "hello world")),
-            ..Default::default()
-        };
+        let mut slot = slot(dir.path(), "task-1", "hello world");
         let mut state = Autosave::default();
 
-        flush(&extras, &["abchello world".to_string()], "hello world", &mut state);
-        assert!(extras.draft.as_ref().unwrap().path.exists());
+        flush(Some(&mut slot), &["abchello world".to_string()], "hello world", &mut state);
+        assert!(slot.path.exists());
 
-        flush(&extras, &["hello world".to_string()], "hello world", &mut state);
-        assert!(!extras.draft.as_ref().unwrap().path.exists());
+        flush(Some(&mut slot), &["hello world".to_string()], "hello world", &mut state);
+        assert!(!slot.path.exists());
         assert!(state.error.is_none());
     }
 
@@ -440,13 +553,9 @@ mod tests {
         let locked = dir.path().join("locked");
         std::fs::create_dir(&locked).unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let extras = EditorExtras {
-            draft: Some(slot(&locked, "task-1", "hello")),
-            ..Default::default()
-        };
         let mut state = Autosave::default();
 
-        flush(&extras, &["typed".to_string()], "hello", &mut state);
+        flush(Some(&mut slot(&locked, "task-1", "hello")), &["typed".to_string()], "hello", &mut state);
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         if std::fs::File::create(locked.join("probe")).is_ok() {
@@ -465,14 +574,14 @@ mod tests {
     fn autosave_replaces_the_previous_draft_atomically_and_privately() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let slot = slot(dir.path(), "new-task", "");
-        write(&slot, "previous draft").unwrap();
+        let mut slot = slot(dir.path(), "new-task", "");
+        write(&mut slot, "previous draft").unwrap();
         let witness = dir.path().join("witness");
         std::fs::hard_link(&slot.path, &witness).unwrap();
 
-        write(&slot, "current draft").unwrap();
+        write(&mut slot, "current draft").unwrap();
 
-        assert_eq!(read(&slot).map(|d| d.text).as_deref(), Some("current draft"));
+        assert_eq!(texts(&slot), ["current draft"]);
         assert!(
             std::fs::read_to_string(&witness).unwrap().contains("previous draft"),
             "the previous draft was truncated and rewritten in place"
@@ -532,12 +641,14 @@ mod tests {
     #[test]
     fn the_prompt_shows_how_old_the_draft_is_and_what_is_in_it() {
         let fresh = Saved {
+            path: PathBuf::new(),
             text: "  a fairly long first line that will not fit into the prompt\nmore".to_string(),
             saved_at: Some(chrono::Local::now() - chrono::Duration::minutes(5)),
         };
         assert_eq!(fresh.age().as_deref(), Some("5 minutes ago"));
         assert_eq!(fresh.preview(), "a fairly long first line that will not f…");
         let aged = |seconds| Saved {
+            path: PathBuf::new(),
             text: String::new(),
             saved_at: Some(chrono::Local::now() - chrono::Duration::seconds(seconds)),
         };
@@ -545,7 +656,7 @@ mod tests {
         assert!(age.ends_with(" seconds ago"), "{age}");
         assert_eq!(aged(-3_600).age(), None);
 
-        let undated = Saved { text: "short".to_string(), saved_at: None };
+        let undated = Saved { path: PathBuf::new(), text: "short".to_string(), saved_at: None };
         assert_eq!(undated.age(), None);
         assert_eq!(undated.preview(), "short");
     }

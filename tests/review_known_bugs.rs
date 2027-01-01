@@ -6855,6 +6855,10 @@ fn r22_what_keeps_the_history_from_going_on_is_said() {
     let exclude = sb.path().join(".git").join("info").join("exclude");
     fs::write(&exclude, "").unwrap();
     fs::set_permissions(&exclude, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().append(true).open(&exclude).is_ok() {
+        eprintln!("skipping: running as a user that ignores file modes (root?)");
+        return;
+    }
     let out = sb.cmd().env("RUSK_CONFIG", &config).args(["add", "one"]).output().unwrap();
     assert!(stderr_of(&out).contains("failed to update"), "{}", stderr_of(&out));
     assert!(git_out(sb.path(), &["log", "--oneline"]).contains("rusk: update"), "no commit");

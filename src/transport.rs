@@ -1556,7 +1556,11 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_backup_is_no_copy_of_what_was_swapped_in() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{MetadataExt, symlink};
+        if tempfile::tempdir().unwrap().path().metadata().unwrap().uid() == 0 {
+            eprintln!("skipping: running as root, whose links are followed");
+            return;
+        }
         for (shell, system) in shells().into_iter().flat_map(|shell| SYSTEMS.map(|s| (shell, s))) {
             let elsewhere = tempfile::tempdir().unwrap();
             let victim = elsewhere.path().join("notes");
@@ -1596,8 +1600,13 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn the_write_script_works_where_no_directory_is_private() {
+        use std::os::unix::fs::MetadataExt;
         for system in SYSTEMS {
             let dir = tempfile::tempdir().unwrap();
+            if dir.path().metadata().unwrap().uid() == 0 {
+                eprintln!("skipping: running as root, who is refused where nothing tells what file is open");
+                return;
+            }
             let db = dir.path().join("tasks.json");
             std::fs::write(&db, "[1]").unwrap();
             let command = write_command_on(system, &db, true);

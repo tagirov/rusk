@@ -387,11 +387,16 @@ impl Backend {
                 return Ok(Backend::Sqlite(sqlite::SqliteBackend::new(path)));
             }
             #[cfg(not(feature = "backend-sqlite"))]
-            bail!(
-                "'{}' is a SQLite database; this rusk build does not include \
-                 it — rebuild with `--features backend-sqlite`",
-                path.display()
-            );
+            {
+                if let Some(instead) = crate::codec::json_in_place_of_sqlite(&path) {
+                    bail!("'{}' is not a SQLite database: {instead}", path.display());
+                }
+                bail!(
+                    "'{}' is a SQLite database; this rusk build does not include \
+                     it — rebuild with `--features backend-sqlite`",
+                    path.display()
+                );
+            }
         }
         Ok(Backend::File(file::FileBackend::new(path)?))
     }

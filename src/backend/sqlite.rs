@@ -264,10 +264,15 @@ fn file_id(path: &Path) -> Option<FileId> {
 struct Rejected {
     path: PathBuf,
     reason: String,
+    /// What it is instead, if that is known.
+    instead: Option<&'static str>,
 }
 
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(instead) = self.instead {
+            return write!(f, "'{}' is not a SQLite database: {instead}", self.path.display());
+        }
         write!(
             f,
             "'{}' is not a valid SQLite database ({}): the file appears to be corrupted, or it \
@@ -352,7 +357,7 @@ fn explain(error: rusqlite::Error, step: &str, at: At<'_>) -> anyhow::Error {
         Some(DatabaseBusy | DatabaseLocked) => NotBegun::busy(format!(
             "the {what} '{path}' is locked by another process{nothing_saved} — try again"
         )),
-        Some(NotADatabase | DatabaseCorrupt) => match at.doing {
+        Some(code @ (NotADatabase | DatabaseCorrupt)) => match at.doing {
             // "Restore the last backup" would point at the very file that
             // failed.
             Doing::ReadingBackup(purpose) => anyhow::anyhow!(
@@ -362,6 +367,9 @@ fn explain(error: rusqlite::Error, step: &str, at: At<'_>) -> anyhow::Error {
             Doing::Reading | Doing::Saving => anyhow::Error::new(Rejected {
                 path: at.path.to_path_buf(),
                 reason: error.to_string(),
+                instead: (code == NotADatabase)
+                    .then(|| crate::codec::json_in_place_of_sqlite(at.path))
+                    .flatten(),
             }),
         },
         Some(ReadOnly) => anyhow::anyhow!(
@@ -1300,6 +1308,29 @@ mod tests {
 
     /// Whichever step hits them, the conditions a user can act on read the
     /// same; "nothing was saved" is said only of a save.
+    /// Up to 0.7.3 a database was JSON whatever its name: the error says so,
+    /// and the file stays as it is.
+    #[test]
+    fn json_under_the_name_of_a_sqlite_database_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        // Longer than the header of a database, and shorter.
+        for tasks in [vec![task(1, &"buy milk ".repeat(20))], vec![task(1, "a")], Vec::new()] {
+            let json = serde_json::to_string_pretty(&tasks).unwrap();
+            std::fs::write(&path, &json).unwrap();
+            let backend = SqliteBackend::new(path.clone());
+            for error in [backend.load().unwrap_err(), backend.save(&[task(1, "new")]).unwrap_err()] {
+                let error = format!("{error:#}");
+                assert!(error.contains("is not a SQLite database: it holds JSON"), "{error}");
+                assert!(error.contains(".json") && !error.contains("corrupted"), "{error}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), json);
+        }
+        std::fs::write(&path, "no database and no tasks either, but long enough for a header to be read").unwrap();
+        let error = SqliteBackend::new(path).load().unwrap_err().to_string();
+        assert!(error.contains("not a valid SQLite database") && error.contains("rusk restore"), "{error}");
+    }
+
     #[test]
     fn explain_names_what_the_user_can_act_on() {
         let failure = |code| {

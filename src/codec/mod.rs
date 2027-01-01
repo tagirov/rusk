@@ -268,6 +268,9 @@ impl DbFormat {
         if data.trim().is_empty() {
             return Ok(Vec::new());
         }
+        if self != DbFormat::Json && is_json_list(data) {
+            anyhow::bail!(HOLDS_JSON);
+        }
         match self {
             DbFormat::Json => serde_json::from_str(data).map_err(Into::into),
             DbFormat::Csv => csv::from_csv(data),
@@ -281,6 +284,23 @@ impl DbFormat {
             DbFormat::Ics => ics::decode(data),
         }
     }
+}
+
+/// Whether `data` is a task list in JSON. Up to 0.7.3 there was no other
+/// format, and a database could have any name: as a todo.txt every line of it
+/// is a task, as Markdown or a calendar it holds none, and the next save would
+/// have replaced it.
+fn is_json_list(data: &str) -> bool {
+    data.trim_start().starts_with('[') && serde_json::from_str::<Vec<Task>>(data).is_ok()
+}
+
+const HOLDS_JSON: &str = "it holds JSON, as rusk 0.7.3 and older wrote it whatever the name of \
+    the file. Give the file a name that ends in .json (and the same to rusk_db or RUSK_DB)";
+
+/// What to say of the file at `path`, which was to be a SQLite database, when
+/// it is such a list.
+pub(crate) fn json_in_place_of_sqlite(path: &Path) -> Option<&'static str> {
+    std::fs::read_to_string(path).is_ok_and(|data| is_json_list(content(&data))).then_some(HOLDS_JSON)
 }
 
 #[cfg(test)]
@@ -309,6 +329,29 @@ mod tests {
         assert_eq!(fmt("/a/data.md.csv"), DbFormat::Csv);
         assert_eq!(fmt("/a/tasks.db.json"), DbFormat::Json);
         assert_eq!(fmt("/a/.csv"), DbFormat::Json);
+    }
+
+    /// A database of 0.7.3 under another name is refused, not misread. What
+    /// only looks like one is read as before.
+    #[test]
+    fn json_under_the_name_of_another_format_is_refused() {
+        let old = "[\n  {\n    \"id\": 1,\n    \"text\": \"buy milk\",\n    \"date\": null,\n    \"done\": false\n  }\n]";
+        for name in ["t.csv", "t.md", "t.txt", "t.ndjson", "t.ics"] {
+            let Ok(format) = DbFormat::from_path(&PathBuf::from(name)) else {
+                continue;
+            };
+            for data in [old, "[]", &old.replace('\n', "")] {
+                if format != DbFormat::Json {
+                    let error = format.decode(data).unwrap_err().to_string();
+                    assert!(error.contains("ends in .json"), "{name}: {error}");
+                }
+            }
+        }
+        assert_eq!(DbFormat::Json.decode(old).unwrap().len(), 1);
+        #[cfg(feature = "fmt-todotxt")]
+        for data in ["[1] read the chapter id:1", "[draft] a letter id:1\n[] buy milk id:2"] {
+            assert_eq!(DbFormat::TodoTxt.decode(data).unwrap().len(), data.lines().count(), "{data}");
+        }
     }
 
     #[cfg(feature = "fmt-markdown")]

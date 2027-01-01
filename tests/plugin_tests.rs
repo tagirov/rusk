@@ -232,12 +232,15 @@ mod programs {
     fn a_program_is_a_command_only_as_the_first_word() {
         let sb = Sandbox::with_db(TASKS);
         sb.add_program("rusk-args", ARGS);
-        for line in [&["--json", "args"][..], &["--help", "args"], &["--", "args"], &["help", "args"]] {
+        for line in [&["--json", "args"][..], &["--help", "args"], &["--", "args"], &["help", "args", "x"]] {
             let out = run(&sb, line);
             assert_eq!(out.status.code(), Some(2), "{line:?}: {}", stdout_of(&out));
             assert!(stderr_of(&out).contains("unrecognized subcommand 'args'"), "{line:?}: {}", stderr_of(&out));
         }
         assert_eq!(run_alone(&sb, &["arg"]).status.code(), Some(2));
+        // But for `help`, as with the commands of rusk.
+        assert_eq!(stdout_of(&run(&sb, &["help", "args"])), "<--help>\n");
+        assert_eq!(run_alone(&sb, &["help", "arg"]).status.code(), Some(2));
     }
 
     #[test]
@@ -355,7 +358,8 @@ mod programs {
 
     #[test]
     fn a_program_is_given_the_tasks_as_the_list_prints_them() {
-        let sb = Sandbox::with_db(TASKS);
+        // With control characters that JSON lets stand in a string.
+        let sb = Sandbox::with_db("[{\"id\":1,\"text\":\"DEL \x7f, CSI \u{9b}, NEL \u{85}\"}]");
         let seen = sb.path().join("seen");
         sb.add_program("rusk-list-save", &format!("#!/bin/sh\ncat > '{}'\n", seen.display()));
         let list = stdout_of(&run(&sb, &["list", "--json"]));

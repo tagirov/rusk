@@ -55,7 +55,7 @@ Put it in a directory of your `PATH`, make it executable (`chmod +x`), and run
 
 - The name has to be the first word after `rusk`. Everything after it goes to
   the program as it is, `--help` too: `rusk today --help` is the program's own
-  help.
+  help, and `rusk help today` is the same.
 - rusk is replaced by the program: its output, its questions and its exit code
   are the command's.
 - `RUSK` in the environment is the path of the rusk that was called. With

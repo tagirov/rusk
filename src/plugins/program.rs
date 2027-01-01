@@ -114,11 +114,17 @@ pub(super) fn wanted_by(args: &[OsString], cmd: &clap::Command, is_taken: impl F
         .collect()
 }
 
-/// The program that is the command `args[1]`: only there is a word taken for
-/// one, and only when rusk has no command of that name.
-pub fn command(cmd: &clap::Command, args: &[OsString]) -> Option<Program> {
-    let name = args.get(1)?.to_str()?;
-    if is_own_command(cmd, name) { None } else { Program::find(Kind::Command, name) }
+/// The program that is the command `args[1]`, and its arguments: only there is
+/// a word taken for one, and only when rusk has no command of that name.
+/// `rusk help today` is `rusk today --help`, as with the commands of rusk.
+pub fn command(cmd: &clap::Command, args: &[OsString]) -> Option<(Program, Vec<OsString>)> {
+    let (name, args) = match args {
+        [_, help, name] if help == "help" => (name, vec!["--help".into()]),
+        [_, name, args @ ..] => (name, args.to_vec()),
+        _ => return None,
+    };
+    let name = name.to_str().filter(|name| !is_own_command(cmd, name))?;
+    Some((Program::find(Kind::Command, name)?, args))
 }
 
 /// Case is ignored: where the file system does so, `rusk-add` is found for
@@ -335,7 +341,8 @@ impl Plugin for Program {
     }
 
     fn pick(&self, _flag: &str, tasks: &[Task]) -> Result<Vec<TaskId>> {
-        ids(&self.ask(crate::codec::ndjson::encode(tasks)?)?, &file_name(self.kind, &self.name))
+        let tasks = crate::printable::escape_json(crate::codec::ndjson::encode(tasks)?);
+        ids(&self.ask(tasks)?, &file_name(self.kind, &self.name))
     }
 
     /// It is given the rusk that called it (`$RUSK`).

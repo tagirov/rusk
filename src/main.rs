@@ -236,8 +236,8 @@ fn run() -> Result<()> {
     // own to read. The warnings about the config are left to the rusk it may
     // call.
     #[cfg(feature = "plugins")]
-    if let Some(program) = plugins::program::command(&cmd, &args) {
-        match program.run(&args[2..])? {}
+    if let Some((program, args)) = plugins::program::command(&cmd, &args) {
+        match program.run(&args)? {}
     }
 
     // After the color decision so warnings respect no_color.

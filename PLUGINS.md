@@ -139,6 +139,9 @@ once, where the first of them puts it.
 
 - Some arguments cannot be passed to a batch file safely. rusk says so instead
   of running it.
+- Windows looks for a program in the current directory first. For what a plugin
+  calls rusk turns that off (`NoDefaultCurrentDirectoryInExePath`), or a
+  `python.exe` in the directory you are in would run instead of yours.
 - rusk waits for a command and ends with its exit code. `Ctrl+C` is the
   program's to answer.
 
@@ -159,8 +162,8 @@ once, where the first of them puts it.
 
 ## What is no plugin
 
-The web page, sync, the file formats, the storage backends and the editor stay
-as they were. Each is a Cargo feature already, so a build can do without it,
-and each works on the inside of rusk: the database, its locks, the terminal.
+The web page, sync, the file formats but JSON and CSV, the storage backends and
+the editor are Cargo features, not plugins: a build can do without them, and
+each works on the inside of rusk: the database, its locks, the terminal.
 Through a list of ids they would be slower and no smaller. There are no hooks
 that run on a change either: they would run programs nobody named.

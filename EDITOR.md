@@ -38,6 +38,9 @@ rusk add
 # Add with a due date on the first line pre-filled (same token rules as in `rusk add -d …`).
 rusk add -d 2w
 
+# Add with a dependency. The editor holds the text and the date only.
+rusk add -a 3
+
 # Edit task text and due date (first line) interactively.
 rusk edit 1
 
@@ -74,8 +77,8 @@ third line …
 
 - If the first line starts with a valid due-date token, it is shown in
   color: **green** for today or later, **red** if before today.
-- The other rows are indented by the same width, so cursor math stays
-  accurate.
+- The token is part of the text of that line. The other rows start in the
+  same column as the date, not under the words after it.
 
 **What goes into the buffer**
 
@@ -136,6 +139,7 @@ nothing else; `Ctrl+S` closes it and saves.
 | `Shift+↑` / `Shift+↓` | Extend the selection vertically. |
 | `Shift+Home` / `Shift+End` | Extend to line start / end. |
 | `Shift+Ctrl+Home` / `Shift+Ctrl+End` | Extend to buffer start / end. |
+| `Shift` + any other key of [Navigation](#navigation) | Extend by what that key moves, where the terminal passes it on. |
 | `Ctrl+A` | Select the whole buffer. |
 
 The selection is drawn in reverse video, or on the background color the
@@ -250,7 +254,7 @@ that. To look for something else then, switch to the Latin layout for
 | `Ctrl+C` | Copy the selection to the system clipboard. |
 | `Ctrl+X` | Cut the selection to the system clipboard. |
 | `Ctrl+V` | Paste from the system clipboard. |
-| `Ctrl+Z` | Undo. Consecutive single-character inserts collapse into one step. A key that changed nothing, such as `Backspace` at the start, is no step. |
+| `Ctrl+Z` | Undo. Consecutive single-character inserts collapse into one step, and so do consecutive `Backspace`s. A key that changed nothing, such as `Backspace` at the start, is no step. |
 | `Ctrl+Y` | Redo. |
 
 Where a copy goes:
@@ -326,7 +330,8 @@ text on the command line there. The one-line `rusk rm` question is asked
 there as usual.
 
 After `Ctrl+C` the typed text is kept as a draft, and one blank line
-separates what rusk says about it from the editor's screen.
+separates what rusk says about it from the editor's screen. The exit code is
+130. After `Esc` it is 0.
 
 ## Draft autosave and recovery
 
@@ -336,9 +341,8 @@ exists so that the next edit of that task can offer the text back.
 
 **Where.** One file per task, next to the database and with its name:
 `editor-tasks.json-task-3.draft`, `editor-tasks.json-new-task.draft`.
-`$RUSK_DB` falls back to `./.rusk/` when not set (see
-[STORAGE.md](STORAGE.md#database-location)). For an http(s) or ssh database
-there is no local directory to use, so the drafts go to
+[STORAGE.md](STORAGE.md#database-location) says where the database is. For an
+http(s) or ssh database there is no local directory to use, so the drafts go to
 `$XDG_RUNTIME_DIR/rusk`, or `<temp>/rusk-<uid>` when there is no runtime
 directory, with a hash of the address for the name. That directory is created
 `0700`, never a `/tmp/rusk` shared with everyone on the machine.
@@ -349,7 +353,10 @@ once more whenever the editor stops with something unsaved in it.
 - Each autosave replaces the previous draft atomically: an interrupted write
   never destroys it.
 - The file is readable by its owner only (`0600`).
-- If a draft cannot be written, rusk says so once the terminal is back.
+- If a draft cannot be written, rusk says so once the terminal is back. After
+  `Ctrl+C` or a signal it prints the text itself.
+- Only a regular file is a draft: a link, a FIFO or a directory in its place is
+  left alone. A text of more than 64 MiB is not kept as one.
 - Clearing the buffer is an edit like any other: an empty draft is kept, not
   skipped.
 - An editor writes and removes only its own draft. Two may be open on the same
@@ -389,12 +396,13 @@ take the earlier edits with it.
 says how old the draft is and what is in it:
 
 ```
-Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and…”)? [y/N]:
+Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and bread”)? [y/N]:
 ```
 
 - `y` loads the draft into the buffer. The task's stored text stays the
   baseline, so `●` shows at once, `Esc` asks before discarding, and `Ctrl+R`
   goes back to what the task actually holds.
+- `Ctrl+C` and `Ctrl+D` keep the draft and end the command: no editor opens.
 - Any other answer deletes the draft and opens the stored text. If there are
   more drafts of the task, they are offered first, one after another.
 - A draft is pinned to the text and the due date it was typed against. One
@@ -409,6 +417,9 @@ Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and…”)? [y
 - A draft that cannot be read is not thrown away. It is kept as
   `editor-tasks.json-task-3.draft.corrupt` and rusk says where it went,
   because the text inside it may still be readable by a human.
+- rusk 0.7.3 and older kept one draft for all tasks, `editor.draft` in the
+  directory of the database. It is not offered. If such a file is left there,
+  take your text out of it and delete it.
 
 ## Task date header
 
@@ -429,6 +440,8 @@ command line:
   not colored.
 - The text after the token is the body. A date alone on the first line is
   fine: the text starts on the next one.
+- When only the date is left of a task you edit, the task keeps its text and
+  takes the date. A new task needs a text.
 - Empty lines before and after the text are not stored.
 - A task due in a year outside 1000–9999 (a file an older rusk wrote; see
   [STORAGE.md](STORAGE.md#what-every-format-is-held-to)) opens with that

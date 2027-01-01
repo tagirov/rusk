@@ -69,7 +69,8 @@ another user's), rusk refuses to use it and says so: remove it, or point
 `TMPDIR` at a directory of your own. On Windows `%TEMP%` is yours already.
 
 In debug mode the `RUSK_DB` environment variable is ignored, and the
-database path is printed to the console when the program starts.
+database path is printed to the console when the program starts. An empty
+database is filled with sample tasks.
 
 ## Database formats
 
@@ -93,6 +94,20 @@ export RUSK_DB="$HOME/tasks/tasks.csv"    # or rusk_db = ~/tasks/tasks.csv in th
 All features except `backend-sqlite` (which bundles a C library) are enabled
 by default. Distro builds can trim them (`--no-default-features --features …`).
 
+The extension alone decides, whatever the file holds. rusk 0.7.3 and older
+wrote JSON into a file of any name. If yours ends in another extension of the
+table (`tasks.txt`, `tasks.db`), rusk says so and leaves it as it is: rename it
+to `.json`, and the name in `rusk_db` or `RUSK_DB` with it.
+
+To move a list to another format, copy it into a new database:
+
+```bash
+RUSK_DB=tasks.json rusk --json | RUSK_DB=tasks.md rusk add --json
+```
+
+The tasks get new ids there, and their dependencies follow. Everything else
+is copied.
+
 Backups and atomic writes work the same in every file format
 (`tasks.csv.backup`). SQLite gets the same `.backup` copy per save, made by
 SQLite itself, so it holds what a WAL holds too.
@@ -102,12 +117,19 @@ SQLite itself, so it holds what a WAL holds too.
 - Concurrent commands serialize on the database's own write lock. Each one
   re-reads the table inside its transaction when another process wrote
   after it loaded, and applies its change to that (see
-  [Concurrent writers](#concurrent-writers)).
+  [Concurrent writers](#concurrent-writers)). A database that another
+  program holds for more than five seconds is reported as locked, and
+  nothing is saved.
 - Reading never changes the file: a write-protected database is listed
   fine.
-- A database of an older rusk is brought up to date by the first save. That
-  save also marks the file as rusk's in its header (`application_id`, and
-  the schema in `user_version`).
+- A `tasks` table without the `after` or `done_on` column is read as it is,
+  and the first save adds what is missing. That save also marks the file as
+  rusk's in its header (`application_id`, and the schema in
+  `user_version`).
+- SQLite takes what is called `-journal`, `-wal` or `-shm` beside the database
+  for a part of it. rusk refuses to open the database when one of them belongs
+  to a user who may not change the database, or is no regular file: in a
+  directory like `/tmp` anybody could have put it there.
 - A SQLite file of another program is refused rather than written to: one
   with tables but no `tasks` table, or one its header marks as another
   program's. So is one a newer rusk wrote in a later schema.
@@ -120,10 +142,9 @@ SQLite itself, so it holds what a WAL holds too.
   `YYYY-MM-DD`. The `after` cell takes ids separated by spaces or commas.
   The `done_on` cell is the day the task was marked done, and empty on an
   open task or one done without the day on record.
-- Each column rusk gained went to the end, so the columns of a spreadsheet
-  keep their positions: a file with the header of an earlier rusk, without
-  `done_on` or without `after` and `done_on`, loads as it is (the missing
-  columns read as empty), and the next save writes the full header.
+- The last columns may be missing: a file without `done_on`, or without
+  `after` and `done_on`, loads as it is (the missing columns read as empty),
+  and the next save writes the full header. Any other header is refused.
 - A row typed in with an empty id cell is a new task. Rows of empty cells
   are skipped.
 - LibreOffice edits the file in place and keeps ISO dates as they are.
@@ -161,10 +182,11 @@ SQLite itself, so it holds what a WAL holds too.
 
 ### todo.txt
 
-- A line is `x 2026-10-25 (A) text due:2026-07-15 id:3`. The date after
-  the `x` is the completion date of the spec: the day the task was marked
-  done, written when it is on record. Projects and contexts stay in the
-  task text. Newlines are stored as a literal `\n`.
+- A line is `x 2026-10-25 (A) text due:2026-07-15 after:1,2 id:3`. The date
+  after the `x` is the completion date of the spec: the day the task was
+  marked done, written when it is on record. `after:` holds the
+  dependencies. Projects and contexts stay in the task text. Newlines are
+  stored as a literal `\n`.
 - A word of the text that would read as metadata is written with a `\` in
   front, so the text comes back as it was: `x`, `(B)` or a date as the first
   word, a `due:`/`id:`/`after:` tag anywhere (`\x marks the spot`).
@@ -178,6 +200,9 @@ SQLite itself, so it holds what a WAL holds too.
 
 - One VTODO per task. Foreign components (VEVENT, VALARM), properties and
   relations are ignored and not preserved.
+- `SUMMARY` is the text and `DUE` the due date; of a `DUE` with a time only
+  the date is kept. A `PRIORITY` from 1 to 4 reads as priority and is
+  written back as 1; a lower one (5 to 9) is dropped.
 - `STATUS:COMPLETED` or `CANCELLED` is done. Without a `STATUS`, so is a
   `COMPLETED` time or `PERCENT-COMPLETE:100`.
 - The day of the `COMPLETED` time (its date part, as written, with no
@@ -188,8 +213,7 @@ SQLite itself, so it holds what a WAL holds too.
   but the farthest, so a client anywhere shows the same day.
 - A dependency is `RELATED-TO;RELTYPE=DEPENDS-ON` (or `FINISHTOSTART`). A
   `RELATED-TO` without `RELTYPE` is a dependency only when it names a UID of
-  the form rusk wrote up to 0.7.3 (`rusk-3@rusk`). Otherwise it is the parent
-  of a subtask.
+  the short form `rusk-3@rusk`. Otherwise it is the parent of a subtask.
 - A save keeps the UID rusk gave each task and, while the task is unchanged,
   its `DTSTAMP`. A calendar client therefore sees only what changed as
   changed.
@@ -264,8 +288,8 @@ through the server.
 - The list comes with a revision (`ETag`) and is saved back with
   `If-Match`, so a command never overwrites what another machine, the web
   UI or a cron script stored in the meantime: it fetches the list again and
-  applies its change to that. Both sides need a rusk with this feature; an
-  older server is written unconditionally.
+  applies its change to that. A server that sends no revision is written
+  unconditionally.
 - Requires the network and the server to be up. For offline-first use
   `rusk sync` instead.
 - A `user:password@` in the URL is basic authentication for a reverse proxy
@@ -317,6 +341,10 @@ copy.
   can change, since its config could run anything (a filter,
   `gpg.program`). In your own repository git runs with its config, as
   `git commit` there would.
+- Nothing is committed when the directory of the database is not in a work
+  tree but inside a git directory (a bare repository, or a `.git`). Such a
+  directory, with a config of its own, can come along in a clone as ordinary
+  files.
 - A symlinked database is committed where the file is.
 - Works on a database file on this machine: not SQLite, not a remote one
   (rusk says so). Uses the system `git`, 2.9 or newer.
@@ -328,13 +356,17 @@ copy.
 - Every save first copies the previous state to a `.backup` sibling
   (`tasks.json.backup`), as private as the database itself. `backup = false`
   turns this off.
-- Backups are stored in the same directory as your database. That includes
-  an ssh database or sync remote, where the copy is made on the other side
-  (`rusk restore` cannot reach it, and says where it is).
+- Backups are stored in the same directory as your database (beside the
+  link, where the database path is one). That includes an ssh database or
+  sync remote, where the copy is made on the other side (`rusk restore`
+  cannot reach it, and says where it is).
 - Every file is replaced atomically: written to a uniquely named temp file,
   fsynced and renamed into place. A crash, a full disk or a parallel `rusk`
   leaves the old content or the new one, never a truncated file. The file
   mode (e.g. `0600`) and a symlinked database path survive the save.
+- A symbolic link is followed only when it belongs to you or to root. That
+  holds for every link on the way from the database path to the file. Anybody
+  could have put another one there, to make your save land elsewhere.
 - A database that cannot be replaced (a single file mounted into a
   container) is rewritten in place instead, with a warning. If that is cut
   off, by a power cut as well, the next command completes it from the temp
@@ -369,11 +401,12 @@ copy.
 - Saves take turns without the lock as well, where the filesystem has none
   or keeps it to one machine (network disks), and on Android when rusk was
   built with a Rust older than 1.98, which locks no files there: the temp
-  file of a save, `tasks.json.<hex>.tmp`, tells the others that somebody is
-  at it. Between machines that is as good as the disk is at showing one of
-  them what the other has just written. Where there is a choice, one
-  `rusk serve` with the others [connected to it](#remote-and-git-backed-databases) is the
-  safer way to share a database.
+  file of a save, `tasks.json.<hex>.unlocked.tmp`, tells the others that
+  somebody is at it. Between machines that is as good as the disk is at
+  showing one of them what the other has just written. Where there is a
+  choice, one `rusk serve` with the others
+  [connected to it](#remote-and-git-backed-databases) is the safer way to
+  share a database.
 - A save waits for little more than a minute at the most. If the database
   is never free for that long, the command says that nothing was saved. A
   request to `rusk serve` waits for 20 seconds only: its sender gives up

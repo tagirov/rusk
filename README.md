@@ -57,9 +57,9 @@
 
 ### Ready-made builds
 
-[Releases](https://github.com/tagirov/rusk/releases) after 0.7.3 come with
-one file per system. It holds the program with everything in it, SQLite
-databases included.
+A [release](https://github.com/tagirov/rusk/releases) comes with one file per
+system. It holds the program with everything in it, SQLite databases
+included. `SHA256SUMS` beside them has the checksums.
 
 | System | Intel/AMD | ARM |
 |---|---|---|
@@ -90,7 +90,8 @@ cargo install --git https://github.com/tagirov/rusk
 
 The binary lands in `$HOME/.cargo/bin/rusk` (Windows:
 `%USERPROFILE%\.cargo\bin\rusk.exe`). Make sure that directory is on your
-`PATH`.
+`PATH`. For [SQLite databases](#database-formats) add
+`--features backend-sqlite`, which needs a C compiler.
 
 ### Arch Linux (AUR)
 
@@ -141,9 +142,9 @@ Linux/macOS:
 sudo install -m 755 ./target/release/rusk /usr/local/bin
 ```
 
-Windows:
+Windows, in the Command Prompt:
 
-```bash
+```bat
 copy .\target\release\rusk.exe "%USERPROFILE%\AppData\Local\Microsoft\WindowsApps\"
 ```
 
@@ -151,13 +152,17 @@ copy .\target\release\rusk.exe "%USERPROFILE%\AppData\Local\Microsoft\WindowsApp
 
 ```bash
 rusk add Buy groceries                  # add a task
-rusk add Finish the report -d 31-12-25  # with a due date
+rusk add Finish the report -d tomorrow  # with a due date
 rusk                                    # list the tasks (same as `rusk list`)
 rusk mark 1                             # done; run it again to undo
 rusk edit 2 Finish the quarterly report # new text
 rusk rm 1                               # asks for confirmation first
 rusk --help                             # help; `rusk add --help` for one command
 ```
+
+The tasks are in `.rusk/tasks.json` of the current directory: another
+directory has a list of its own. For one list everywhere set `rusk_db` or
+`RUSK_DB` (see [Database location](#database-location)).
 
 ## Usage
 
@@ -312,6 +317,9 @@ nothing, not even what was answered `y` before. Without a terminal to ask on
 (a script, a pipe) `rusk rm` refuses instead of guessing: `--yes` is how to
 delete there.
 
+Coming from rusk 0.7.3: `rusk del` (`rusk d`) is `rusk rm`, and
+`rusk del --done` is `rusk rm done`.
+
 `rusk rm done` deletes the completed tasks; `--older` and `--newer` narrow
 it down to the day they were marked done. Each takes an age or a date:
 an age is written like a relative date — `7d`, `2w`, `1m`, `1q`, `1y`,
@@ -415,6 +423,8 @@ are a plugin that is built in. How to write one, with an example of each:
 | `last` | — |
 | `restore` | `r` |
 | `gen` | `g` |
+| `serve` | — |
+| `sync` | — |
 | `search` | `s` |
 | `completions` | `c` |
 
@@ -425,10 +435,13 @@ are a plugin that is built in. How to write one, with an example of each:
 | `--compact` | `-c` | `list` (`--no-compact` has no short form) |
 | `--only` | `-o` | `list`, with a flag that puts tasks first (`--todo`) |
 | `--json` | — | `list`, `add`, and `rusk [IDS]` |
+| `--id` | — | `search` |
 | `--priority` | `-p` | `mark` |
 | `--yes` | `-y` | `rm` |
 | `--older`, `--newer` | — | `rm done`, `rm all` |
 | `--output` | `-o` | `gen` |
+| `--host`, `--port` | — | `serve` |
+| `--force` | — | `sync push`, `sync pull` |
 | `--help` | `-h` | everywhere |
 | `--version` | `-V` | `rusk -V` |
 
@@ -512,7 +525,7 @@ export RUSK_DB="$HOME/tasks/tasks.csv"    # or rusk_db = ~/tasks/tasks.csv in th
 | Extension | Format | Interop | Feature |
 |---|---|---|---|
 | `.json` (or anything else) | pretty JSON | the default | built-in |
-| `.csv` | RFC 4180, `id,text,date,done,priority,after` schema | LibreOffice / Excel / Google Sheets | built-in |
+| `.csv` | RFC 4180, `id,text,date,done,priority,after,done_on` schema | LibreOffice / Excel / Google Sheets | built-in |
 | `.md` / `.markdown` | GitHub-style task list | GitHub, Obsidian, any editor | `fmt-markdown` |
 | `.txt` | [todo.txt](http://todotxt.org) | todo.sh, Simpletask, … | `fmt-todotxt` |
 | `.ndjson` / `.jsonl` | one JSON task per line | git diffs, `grep`, `jq` | `fmt-ndjson` |
@@ -599,9 +612,9 @@ priority_marker = accent
 ```
 
 Colors are ANSI names (`red`, `cyan`, `bright_black`, ...), hex
-(`#d75f00`) or `dim`. A broken line never prevents rusk from starting: it produces a
-warning and the default is kept. `RUSK_CONFIG=<path>` overrides the file
-location; an empty `RUSK_CONFIG` disables the config entirely.
+(`#d75f00`) or `dim`. A broken line never prevents rusk from starting: it is
+ignored, with a warning. `RUSK_CONFIG=<path>` overrides the file location; an
+empty `RUSK_CONFIG` disables the config entirely.
 
 ### Shell completion
 
@@ -614,7 +627,7 @@ Tab completes the commands and their aliases, the flags (`--date`,
 `--after`, `--older`, …), after `rusk list` those of your keywords and plugins
 too (`--todo`), and, after `rusk edit <id>`, the task's own text, quoted so that
 running the line stores exactly that text. After an upgrade of rusk run
-`rusk completions install` again: what it installs is a copy.
+`rusk completions install <shell>` again: what it installs is a copy.
 
 In Termux `rusk completions install` works as on Linux, with the files below
 `$HOME`. For bash, put the `source` line it prints into `~/.bashrc`; for zsh,
@@ -684,6 +697,9 @@ export RUSK_NO_COLOR=1
 | [STORAGE.md](STORAGE.md) | database location, formats, remote backends, backups, concurrent writers |
 | [completions/README.md](completions/README.md) | shell completion, per shell |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | how the code is laid out |
+
+`man rusk` comes with the Arch (AUR) and Nix packages. Its source is
+[man/rusk.1](man/rusk.1).
 
 <br />
 

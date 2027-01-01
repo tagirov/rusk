@@ -24,6 +24,7 @@ Cross-platform terminal task/prompt manager with a minimalist interface. Single 
 - [Configuration](#configuration)
   - [Dates](#dates)
 - [Shell completion](#shell-completion)
+- [Tests, CI and packaging](#tests-ci-and-packaging)
 
 ## Module map
 
@@ -37,6 +38,7 @@ src/
 ├── atomic.rs            # The one local write path: unique temp + fsync + rename, mode/owner kept; Claim: the database's, step by step
 ├── lock.rs              # Keeps the writers of a file database apart: the lock (`<db>.lock`) and the claims
 ├── revision.rs          # Content identities: file fingerprint, task-list revision (ETag, sync hash)
+├── scratch.rs           # A directory of the user's own below the temp one: `<temp>/rusk-<uid>`
 ├── width.rs             # Text measured in terminal cells: grapheme clusters, wide chars, cut points
 ├── printable.rs         # Task text on its way to a terminal: control characters escaped
 ├── output.rs            # stdout/stderr of the commands: out!/outln!/errln!, a closed pipe (Closed), the color decision (Colors)
@@ -55,6 +57,7 @@ src/
 │   ├── http.rs          # rusk serve API client   [feature = "backend-http"]
 │   ├── ssh.rs           # File over ssh           [feature = "backend-ssh"]
 │   └── git.rs           # Auto-commit layer for file dbs [feature = "backend-git"]
+├── base64.rs            # Base64: OSC 52 and HTTP basic authentication
 ├── bounded.rs           # Reading up to a limit what another program says
 ├── transport.rs         # System ssh/curl processes: fenced remote read, verified remote write [backend-http/-ssh]
 ├── location.rs          # One reading of rusk_db / RUSK_DB / sync_remote: local path (~ expanded), http base URL, [user@]host:path
@@ -71,7 +74,7 @@ src/
 │   └── program.rs       # Programs on PATH: rusk-<name>, rusk-list-<name> [feature = "plugins"]
 ├── cli/
 │   ├── mod.rs           # HandlerCLI struct, submodule declarations
-│   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, restore
+│   ├── handlers.rs      # Command handlers: add, rm, mark, edit, list, search, restore, `rusk <IDS>`
 │   ├── last.rs          # rusk last: what became of each task from the backup to now (differences, pure), and telling it
 │   ├── report.rs        # What a command says of tasks: `<What>: <ids>`, the words and their colors, id lists, counts
 │   ├── formatter.rs     # The list (format_task_list): rows as byte ranges (by cells), search highlight, compact row; ANSI stripping, terminal width
@@ -108,6 +111,8 @@ main.rs
   ├── plugins     (extend, ListFlags, order; program::command)
   ├── parser      (parse_id_args, parse_edit_args, parse_id_list, is_cli_date_help_value)
   ├── storage     (TaskManager)
+  ├── codec       (ndjson: rusk add --json)
+  ├── output      (Colors, a closed pipe)
   ├── atomic      (rusk gen -o)     [feature = "web"]
   ├── sync        (run)             [feature = "sync"]
   ├── web         (render, server)  [feature = "web"]
@@ -117,7 +122,9 @@ main.rs
 cli/handlers
   ├── model       (Task)
   ├── storage     (TaskManager)
-  ├── parser/date (parse_cli_date)
+  ├── parser/date (parse_cli_date_for_edit)
+  ├── search      (Query)
+  ├── codec       (ndjson: --json)
   ├── cli/report
   ├── cli/formatter
   ├── cli/editor                   [feature = "interactive"]
@@ -138,6 +145,7 @@ cli/formatter
 cli/editor
   ├── crossterm (raw mode, cursor) [feature = "interactive"]
   ├── search    (Query)
+  ├── atomic, scratch, revision    (drafts)
   ├── arboard   (system clipboard) [feature = "clipboard"]
   └── error     (AppError::SkipTask)
 
@@ -148,11 +156,17 @@ cli/dialogs
 storage
   ├── model     (Task)
   ├── backend   (Backend: resolve, load, save, restore)
-  ├── config    (backup, warning color)
-  └── parser/date (parse_cli_date)
+  └── parser/date (parse_cli_date_for_edit)
+
+plugins
+  ├── config    (keywords)          [feature = "keywords"]
+  └── codec, bounded (the tasks for a program, its answer) [feature = "plugins"]
 
 backend
+  ├── location  (what rusk_db names)
   ├── atomic    (database, .backup, .before_restore writes)
+  ├── lock      (the writers of a file database, deadlines)
+  ├── revision  (what was loaded, compared before a write)
   ├── codec     (DbFormat encode/decode by extension)
   ├── transport (ssh/curl helpers)  [backend-http / backend-ssh]
   ├── rusqlite  (SQLite)            [backend-sqlite]
@@ -164,11 +178,15 @@ config
 
 web
   ├── storage   (TaskManager: per-request reload, CRUD)
-  ├── config    (theme → CSS variables, web_host/port/token)
+  ├── revision  (ETag, If-Match)
+  ├── lock      (until: how long a request waits for its turn)
+  ├── config    (theme → CSS variables, web_host/port/token/timeout)
   └── tiny_http (server loop)      [feature = "web"]
 
 sync
   ├── backend   (local Backend + remote ssh/http backends)
+  ├── location  (what sync_remote names)
+  ├── revision, atomic (the hashes of the .sync state file, its write)
   └── config    (sync_remote, sync_token)
 
 completions
@@ -369,6 +387,7 @@ control character from it reaches the terminal.
 | `unicode-width` | Display width of a character in terminal cells |
 | `unicode-segmentation` | Grapheme clusters (the smallest unit a cut may fall between) |
 | `rusqlite`   | SQLite backend (feature `backend-sqlite`, bundled) |
+| `libc`       | Signals, polling the terminal, file owners (cfg(unix)) |
 | `windows-sys`| Windows console API (cfg(windows))     |
 
 The remote backends and `git_backend` deliberately shell out to the system
@@ -420,8 +439,9 @@ first; `plugins::order` makes the list of the answers, whoever gave them.
 - The names of `list`'s own flags are compared by hand (`is_own_flag`): clap
   adds `--help` when it builds the command, after the plugins' flags.
 
-**The http backend.** curl runs with `-q` (no `~/.curlrc`). A stall of 30 s
-ends it; a slow transfer does not. The `Authorization` header (a token, or
+**The http backend.** curl runs with `-q` (no `~/.curlrc`; a config file named
+in `RUSK_CURL_CONFIG` is read). A stall of 30 s ends it; a slow transfer does
+not, for up to 10 minutes. The `Authorization` header (a token, or
 the URL's `user:password`) goes in a private file.
 
 **Output.** Colors come from `config::theme`. Task text goes through
@@ -496,18 +516,22 @@ the default relative path.
 
 ### Atomic writes
 
-SQLite saves run in a transaction. Every other local file rusk writes (the
+SQLite saves run in a transaction. The other files made of the tasks (the
 database, `.backup`, `.before_restore`, `rusk gen -o`, the `.sync` state,
-the editor draft) goes through `atomic.rs`: a uniquely named temp sibling
+the editor draft) go through `atomic.rs`: a uniquely named temp sibling
 created with `create_new` (O_EXCL), fsync, rename, directory fsync.
 Concurrent writers never share a temp file, a crash leaves the old or the
-new content, and the mode of the replaced file is kept.
+new content, and the mode of the replaced file is kept. A temp file that a
+killed process leaves behind is removed by a later write of the same file,
+once it is an hour old.
 
 Two kinds of destination are told apart:
 
 - **Paths the user named** (the database, `gen -o`). The user's own symlink
   is followed and stays a symlink (a dangling one, or one owned by another
-  user, is an error). A device or FIFO is written into directly. Where a
+  user, is an error). Each link of a chain is looked at, and the path behind
+  them is used, not the name of the first once more. A device or FIFO is
+  written into directly. Where a
   rename cannot replace the file (a bind mount) it is rewritten in place
   with a warning, never after a failure a rewrite would hit too (disk
   full). Only `gen -o` also rewrites in place when no temp file can be
@@ -515,6 +539,12 @@ Two kinds of destination are told apart:
 - **Names rusk derives itself** (`.backup`, `.before_restore`, `.sync`,
   drafts). Whatever sits there may have been planted, so a symlink is
   replaced, never followed, and there is no in-place fallback.
+
+Another user who can write to the directory may swap a file between two steps.
+So a file is opened once, without following a link and without waiting at a
+FIFO (`open_as_is`), and what the descriptor says is checked, compared and
+written, not what the name says by then. The lock file and the drafts are
+opened the same way.
 
 ### Backups, git and restore
 
@@ -527,12 +557,14 @@ Two kinds of destination are told apart:
     but no hook runs (hook scripts via `core.hooksPath`, config hooks by
     name, fsmonitor);
   - git does not run at all in a repository other users can change, since
-    its config could run anything;
+    its config could run anything, and none found as a directory in a work
+    tree is used (`safe.bareRepository=explicit`): a clone can bring one;
   - git's own identity is kept;
   - a repository is created only where git says there is none and none git
     would find is above (its ceilings and filesystem boundaries respected),
     never in the home directory, the root or a directory others can write
-    to. The auxiliary files are excluded through `info/exclude`;
+    to. It gets a `.gitignore`. In any repository the auxiliary files are
+    excluded through `info/exclude`;
   - one `rev-parse` tells everything about the repository.
 - `rusk restore` reads the backup strictly and read-only (an empty file,
   unrecognized content or a SQLite file without a `tasks` table is
@@ -570,6 +602,10 @@ Two kinds of destination are told apart:
   copy is read on its own), written through `atomic.rs` with the mode of the
   database. Only a file SQLite rejects is kept byte for byte, with its
   journal/WAL next to it.
+- SQLite finds the journal and the WAL by their names and plays them into the
+  database. `refuse_planted_sidecars` looks at whose they are before every
+  open. The link rule of the other databases holds too (`resolve_own_links`),
+  for a save and for the reset of a file SQLite rejects.
 - Reading a SQLite database changes nothing in it: the file is opened
   without being created, no table is created and no column added, a
   write-protected file reads.
@@ -643,7 +679,7 @@ a change.
   DTSTAMP from there. A task new to the file gets
   `rusk-<id>@<hash of id and text>.rusk`: not the UID of a deleted task
   that had the id (unless one save both deletes and reuses it), the same in
-  a local file and its sync remote, and readable by rusk up to 0.7.3, which
+  a local file and its sync remote, and readable by rusk before 1.0.0, which
   takes the digits before the `@`.
 - The other formats have nothing to keep.
 - Markdown writes a text as it is and takes off exactly what it writes
@@ -773,7 +809,9 @@ Check and write are one step:
   only the login can write to, gets owner and mode there, and is moved out
   before the data comes; after that the script writes to the open file. A
   link in place of the database is followed only if it is the login's own
-  or root's, as it is locally.
+  or root's, as it is locally. The directory of a save that was killed
+  (`.rusk.<hex>`) is removed by a later save of a rusk running there, once it
+  is an hour old.
 - The `.backup` rotation and the git commit happen inside that step, after
   the staleness check, so a refused save leaves the backup alone.
 
@@ -813,6 +851,11 @@ looking at a snapshot:
   for its shape before it counts as a success. A failure reported in the
   banner survives the success of a change queued after it, and a change
   that went through but whose re-read failed is reported as saved.
+- A change that got no answer may have been made. The message says so, and the
+  list is read again, so that the user sees it before repeating the change.
+- The page has colors of its own, for a dark and a light background. Of the
+  theme only what the config sets is handed to it, as CSS variables
+  (`web::theme_css`).
 
 ### Errors
 
@@ -1029,3 +1072,27 @@ looking at a snapshot:
   lines of a text unmarked) byte for byte: scripts installed by an older
   rusk stay behind when the binary is upgraded, and would misread the
   escaped form.
+
+## Tests, CI and packaging
+
+- Unit tests are in the modules, the tests of the binary and the library in
+  `tests/` (see [tests/README.md](tests/README.md)), those of the completion
+  scripts in `tests/completions/` (see
+  [tests/completions/README.md](tests/completions/README.md)).
+- `.github/workflows/rust.yml` runs for every push and pull request to `main`:
+  the tests with `backend-sqlite` on Linux, macOS and Windows, those of the
+  vendored tiny_http, and the tests of a build with the default features and of
+  one without any. It checks that rusk builds with single features and for
+  Android.
+- `.github/workflows/release.yml` builds the files of a release, with
+  `backend-sqlite`: Linux (static, musl), macOS and Windows, each for x86_64 and
+  ARM64. Every file is unpacked and tried out. Started by hand with the tag of a
+  draft, it attaches them and `SHA256SUMS` to that release; it also does so for
+  a release published without files. The tag has to be the version in
+  `Cargo.toml`.
+- `man/rusk.1` is the manual page. A test in `args.rs` holds it to the command
+  line: every command, long option and environment variable is in it.
+- `flake.nix` has the Nix package, with the manual page and the completions of
+  bash, zsh and fish, and a development shell.
+- `vendor/` holds tiny_http with rusk's changes (see
+  [vendor/README.md](vendor/README.md)).

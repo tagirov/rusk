@@ -8,10 +8,11 @@ template: no node toolchain, no build step. Two commands share it:
 - **`rusk serve`** runs a small built-in HTTP server with the same UI plus a
   JSON API: add, edit, complete, prioritize and delete tasks from a phone.
 
-Theme colors come from the configuration file ([CONFIG.md](CONFIG.md)) as CSS
-variables, so the page matches your terminal theme. Light/dark surfaces follow
-the system `prefers-color-scheme`, unless the `web_*` theme keys set them
-(see [CONFIG.md](CONFIG.md#web-mapping)).
+The colors you set in the configuration file ([CONFIG.md](CONFIG.md)) reach
+the page as CSS variables, so it follows your terminal theme. For the others
+the page has values of its own, one for a dark and one for a light background.
+Light/dark surfaces follow the system `prefers-color-scheme`, unless the
+`web_*` theme keys set them (see [CONFIG.md](CONFIG.md#web-mapping)).
 
 - [rusk gen](#rusk-gen)
 - [rusk serve](#rusk-serve)
@@ -55,10 +56,12 @@ rusk serve --host 0.0.0.0     # requires web_token in the config
 Defaults come from the config (`web_host`, `web_port`, `web_token`,
 `web_timeout`); the flags override the first two. `localhost` (in any case)
 binds 127.0.0.1, where clients look for it. An IPv6 address may be given
-with or without brackets (`[::1]`).
+with or without brackets (`[::1]`). The config is read once, at the start: a
+change to it takes a restart of the server.
 
-The server re-reads the database on **every request**, so CLI edits are
-instantly visible in the browser and vice versa. You can even
+The server re-reads the database on **every request**. A CLI edit shows in
+the browser the next time the page reads the list: when it is loaded, after
+a change made on it, and when you come back to its tab. You can even
 `rusk sync push` a new file under a running server.
 
 ### Requests
@@ -106,9 +109,9 @@ listening socket's queue until one closes. The requests of one connection
 are taken one at a time, the next after the answer to the one before, so the
 requests in flight (a thread each) are bounded by the same limit.
 
-`web_timeout = 0` turns all of this off, as it was before: no timeout, no
-pace, no limit on connections. With no timeout to close them, connections a
-client dropped without a word would otherwise fill the limit for good.
+`web_timeout = 0` turns all of this off: no timeout, no pace, no limit on
+connections. With no timeout to close them, connections a client dropped
+without a word would otherwise fill the limit for good.
 
 The limits keep the server up and its threads, memory and file descriptors
 bounded whatever clients do. They do not make it fair. A client that keeps
@@ -133,6 +136,10 @@ and answers and limits them per client (nginx does, see
 - A request in an HTTP version the server does not speak is answered `505`
   once, and the connection ends. HTTP/0.9 (`GET /path` with no version) is
   among them. `HTTP/1.2` to `HTTP/1.9` are served as HTTP/1.1.
+- The head of a request (the request line and the headers) may have 64 KiB and
+  100 headers. A longer request line is answered `414`, more than that after
+  it `431`, and the connection ends. A header that goes on in the next line
+  (folded, as HTTP had it once) gets a `400`.
 - Empty lines before a request line are ignored.
 - An upgrade the server does not take up (curl proposes h2c on every request
   with `--http2`) is answered as any other request, its body read within its
@@ -152,7 +159,7 @@ and answers and limits them per client (nginx does, see
 ### The vendored tiny_http
 
 `rusk serve` runs on [tiny_http](https://github.com/tiny-http/tiny-http)
-0.12.2, vendored under `vendor/` with four changes of rusk's (see
+0.12.2, vendored under `vendor/` with five changes of rusk's (see
 `vendor/README.md`):
 
 - The limits above. The crate as published has nothing of them: every open
@@ -164,6 +171,8 @@ and answers and limits them per client (nginx does, see
 - An answer says what becomes of the connection.
 - A `Connection: upgrade` request's body is read within its headers, and
   the connection goes on when the upgrade is not taken up.
+- The head of a request has a limit, and a folded header is refused. The crate
+  kept a head in memory however long it was.
 
 ### Authentication
 
@@ -177,7 +186,7 @@ With `web_token` set:
   with `Content-Type: application/json`, like every change, so that no
   other site can sign you out.
 - The cookie holds the token itself. To take the access of a copied cookie
-  away, change `web_token`.
+  away, change `web_token` and restart the server.
 - `Authorization: Bearer <token>` (the scheme in any case) is for curl and
   scripts. A request is let in when any token it presents matches, so a
   stale cookie does not hide a valid Bearer token.
@@ -252,7 +261,27 @@ server {
 ```
 
 A zero-config alternative is [Tailscale](https://tailscale.com): bind
-`rusk serve` to the tailnet address and skip the proxy entirely.
+`rusk serve` to the tailnet address, with `web_token` set, and skip the proxy
+entirely.
+
+A systemd unit keeps the server running. Name the database in it (or as
+`rusk_db` in the config of that user): the default, `.rusk/tasks.json`, is
+looked for in the directory the server is started in.
+
+```ini
+# /etc/systemd/system/rusk.service
+[Unit]
+Description=rusk serve
+
+[Service]
+User=alex
+Environment=RUSK_DB=/srv/tasks/tasks.json
+ExecStart=/usr/local/bin/rusk serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
 
 ### Working from the page
 
@@ -268,7 +297,10 @@ The CLI and the web UI can be used side by side:
   different task by now), the change is refused, the list reloads and you
   repeat it on what is actually there. Changes to other tasks do not get in
   the way.
-- The automatic `.backup` copy always keeps the previous state.
+- The automatic `.backup` copy keeps the previous state (unless `backup` is
+  off in the config).
+- The page does not show what a task waits for (`after`). Dependencies are
+  set with the CLI or the [API](#api).
 
 The edit dialog:
 
@@ -286,14 +318,15 @@ The edit dialog:
 
 Errors outside the dialog show in a banner at the top, which stays until a
 change made after it goes through. Its Reload button re-reads the list. If
-the token stops being accepted (it was changed in the config), the page shows
+the token stops being accepted (the server has a new one), the page shows
 the sign-in form right away when nothing is typed on it; otherwise it says so
 in the banner and leaves reloading to you.
 
 ### API
 
 All endpoints return JSON and require the token (when configured) via cookie
-or Bearer header. Dates are ISO `YYYY-MM-DD`, in the years 1000–9999.
+or Bearer header. Dates in bodies are ISO `YYYY-MM-DD`, in the years
+1000–9999; `older` and `newer` are written as on the command line.
 
 | Method & path | Body | Result |
 |---|---|---|
@@ -316,7 +349,6 @@ day the task was marked done (`YYYY-MM-DD`; left out when there is none).
   task done again changes nothing. A list sent with `PUT` is stored as it
   is, a `done_on` on an open task excepted (it is dropped, as every load
   drops one).
-
 - `after` may name only other tasks that exist and must not close a loop (a
   task that waits for itself, or for one that waits for it). Otherwise a
   `400` says what is wrong.
@@ -330,11 +362,10 @@ day the task was marked done (`YYYY-MM-DD`; left out when there is none).
 every list read from a database is held to
 ([STORAGE.md](STORAGE.md#what-every-format-is-held-to)): each task has a
 text and an id of its own (nonzero), and `after` lists only other tasks of
-the list, each once. A list that breaks one is refused with `400` and says
-what is wrong (`not a valid task list: task 3 has no text`). A rusk client
-makes its list follow these rules when it reads it. rusk 0.7.3 and older did
-not check texts and `after`, so their `rusk sync push` of such a list fails
-until the client is updated.
+the list, each once. Loops are not looked for here. A list that breaks a rule
+is refused with `400`, which says what is wrong
+(`not a valid task list: task 3 has no text`). A rusk client makes its list
+follow these rules when it reads it.
 
 **Errors.**
 
@@ -345,6 +376,8 @@ until the client is updated.
   includes the cause
   (`Failed to write the database file '...': ... (os error 28)`), not only
   the step that failed.
+- `409` means that another program replaced the database while the change was
+  being saved. Nothing was changed: send it again.
 - `503` means that the request did not get its turn at the database within
   20 seconds, behind other requests or behind other processes that are
   saving it (5 seconds for a SQLite database that is locked). Nothing was
@@ -367,9 +400,11 @@ until the client is updated.
 
 **Cross-site requests.**
 
-- Mutating requests must send `Content-Type: application/json` (a CSRF
-  guard). The media type is compared without regard to case, parameters
-  such as `; charset=utf-8` aside.
+- `POST`, `PUT` and `PATCH` must send `Content-Type: application/json` (a
+  CSRF guard), or get `415`. The media type is compared without regard to
+  case, parameters such as `; charset=utf-8` aside. A `DELETE` needs none: a
+  browser asks the server before it sends one for a page of another origin,
+  and rusk does not allow it.
 - A change a browser says comes from a page of another origin
   (`Sec-Fetch-Site` other than `same-origin` or `none`) is refused with
   `403`, on any path (`/auth` and `/logout` too). That covers a page of the
@@ -377,8 +412,8 @@ until the client is updated.
   counts as the same site and sends the session cookie from.
 - Browsers send `Sec-Fetch-Site` to https and loopback addresses only. Over
   plain HTTP on a LAN or a tailnet, and in a browser that never sends it,
-  the Content-Type check alone holds such a page back. Clients that are no
-  browser send no such header.
+  the first rule alone holds such a page back. Clients that are no browser
+  send no such header.
 
 **Requests that change nothing** (`PATCH` with the values the task already
 has) are answered as usual but write nothing: no `.backup` rotation, no git
@@ -409,7 +444,8 @@ curl -X PATCH -H 'Content-Type: application/json' -H "If-Match: $etag" \
 ## rusk sync
 
 Synchronizes the local database with a remote, in whole-file units with
-conflict detection (no per-task merging).
+conflict detection (no per-task merging). With a `rusk_db` that is itself
+remote there is nothing to sync, and the command says so.
 
 ```bash
 rusk sync              # fast-forward in whichever direction changed
@@ -428,7 +464,8 @@ mended there. A side that does read and holds the same tasks already is not
 written again (its `.backup` stays), and one that another writer changes
 meanwhile is not overwritten.
 
-The remote comes from `sync_remote` in the config (or `RUSK_SYNC_REMOTE`):
+The remote comes from `sync_remote` in the config (or `RUSK_SYNC_REMOTE`),
+its token from `sync_token` (or `RUSK_SYNC_TOKEN`):
 
 ```
 # over SSH: uses your system ssh binary, keys, agent and ~/.ssh/config
@@ -452,9 +489,9 @@ and sends them to the remote, unless the remote has changed too.
   database.
 - Push streams the file to a temp sibling of its own (`<path>.<hex>.unlocked.tmp`),
   checks that every byte arrived, keeps the previous content as
-  `<path>.backup` and `mv`s the new one into place. A transfer that ends
-  early leaves the remote file exactly as it was and takes its temp file
-  with it.
+  `<path>.backup` (when `backup` is on) and `mv`s the new one into place. A
+  transfer that ends early leaves the remote file exactly as it was and takes
+  its temp file with it.
 - The new file has the mode of the one it replaces (a `0600` list stays
   private, on its way there too). In its owner's directory it keeps the
   owner and the group as well, as far as the login may give a file away:
@@ -466,10 +503,12 @@ and sends them to the remote, unless the remote has changed too.
   login alone in one case: where others can write to the directory, and the
   system has no name for an open file (no `/proc/self/fd` and no `/dev/fd`, as
   on the BSDs).
-- A remote symlink is followed, not replaced. A directory in place of the
-  database is named instead of being filled.
-- A `.csv` remote path is written in CSV, and a path ending in `/` means
-  that directory's `tasks.json`.
+- A remote symlink is followed, not replaced. A push through one that belongs
+  to another user than the login or root is refused. A directory in place of
+  the database is named instead of being filled.
+- The extension of the remote path picks the format, as it does locally
+  (SQLite is local only). A path ending in `/` means that directory's
+  `tasks.json`.
 - Both commands are one POSIX `sh` line with `--` before every path, so they
   survive a remote login shell of any kind (fish, csh/tcsh, dash, busybox)
   and a database whose name starts with a dash.
@@ -485,8 +524,8 @@ and sends them to the remote, unless the remote has changed too.
 - The token reaches curl in a file only its owner can read, created for the
   call (in `$XDG_RUNTIME_DIR` when there is one, else the temp directory)
   and removed after it. Not on its command line, which `ps` shows every
-  user. A Ctrl+C while curl runs leaves the file; the next request removes
-  it.
+  user. A Ctrl+C while curl runs leaves the file; the first request made more
+  than ten minutes later removes it.
 - A `user:password@` in the URL is basic authentication (for a reverse proxy
   that asks for it). It reaches curl the same way, in a file, and rusk names
   the remote with the user alone: in what it prints, in the sync state, and
@@ -508,9 +547,10 @@ and sends them to the remote, unless the remote has changed too.
   length, and as it comes otherwise. A file over ssh the same, whatever the
   remote sends.
 - A server that is its own database (its `rusk_db` names the address it
-  serves on, or that of another server whose database it is) answers `508`
-  with a message saying so, at once. Each request a server makes to reach
-  its database names the servers it came through (`X-Rusk-Serve`).
+  serves on, or that of another server whose database it is) refuses the
+  request it gets from itself with `508`, at once, and its client gets a
+  `500` with that message. Each request a server makes to reach its database
+  names the servers it came through (`X-Rusk-Serve`).
 
 ### Conflict detection
 

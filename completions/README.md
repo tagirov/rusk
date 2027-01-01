@@ -41,6 +41,9 @@ rusk completions show zsh > ~/.zsh/completions/_rusk
 The installed script is a copy that an upgrade of rusk leaves as it is. Install
 it again to have the commands and flags of the new version completed.
 
+The Nix package brings the scripts for bash, zsh and fish with it: nothing is
+to be installed for these three.
+
 ## What is completed
 
 - **Commands**: `add`, `edit`, `mark`, `rm`, `last`, `completions`, etc. and
@@ -62,11 +65,15 @@ it again to have the commands and flags of the new version completed.
 - **Task text**: `rusk edit <id><tab>` appends the text of that task, quoted
   so that running the line stores exactly that text.
   - The text is wrapped in single quotes when it contains shell-special
-    characters (``| ; & > < ( ) [ ] { } $ " ' \` * ? ~ # @ ! % ^ = + - / : ,``),
+    characters (``| ; & > < ( ) [ ] { } $ " ' ` \ * ? ~ # @ ! % ^ = + - / : ,``),
     line breaks, tabs, runs of spaces or spaces at either end. In nu a raw
     string `r#'…'#` is used if the text has a `'`.
   - A text that starts with `-` is put after `--`, so it is not read as
     options.
+  - In nu a text with a `!!`, `!3` or the like is put in double quotes, its `!`
+    written as `\u{21}`: nu would replace them by an old command.
+  - A text with a control character that the shell would send to the terminal as
+    it is (DEL, or one from U+0080 to U+009F) is not offered.
   - In fish the id completes first and the next `<tab>` inserts the text,
     escaped by fish itself (see [Fish](#fish)).
   - Elvish and Xonsh have strings of their own for what single quotes cannot
@@ -85,7 +92,6 @@ it again to have the commands and flags of the new version completed.
     a script what `env` sets.
   - Elvish and Xonsh do not tell a script of the `sudo`: the text is the one of
     your own database there.
-
 - **Variables in front of the command**: `RUSK_CONFIG=other.conf rusk list <tab>`
   offers the flags of that config, `RUSK_DB=other.json rusk edit 1<tab>` the
   text from that database.
@@ -98,22 +104,27 @@ it again to have the commands and flags of the new version completed.
   - PowerShell and Elvish have no such variables.
   - zsh offers no text for a value with a command in it (`RUSK_DB=$(…)`): a
     `<tab>` runs nothing of the line.
+- **After a `cd` on the same line** (`cd ~/work; rusk edit 1<tab>`) zsh offers no
+  text either, unless `RUSK_DB` in front of the command is an absolute path: the
+  tasks may be others there. The same after `source`, `eval` or a function of
+  yours. The other shells give the text of the directory you are in, not of the
+  one the line goes to: run the `cd` first.
 
 ## Windows
 
 - **Git Bash**: works with the `bash` completions (Unix-style paths).
-- **WSL**: works with the `bash`, `zsh`, `fish` and `nu` completions.
+- **WSL**: as on Linux.
 - **Nu Shell**: works natively (`%APPDATA%\nushell\completions\`).
 - **PowerShell**: works natively (`Documents\PowerShell\rusk-completions.ps1`).
 - **Elvish**: `%APPDATA%\elvish\lib\rusk.elv`, where Elvish looks for modules
   on Windows.
 - **Xonsh**: `%USERPROFILE%\.config\xonsh\rc.d\rusk.xsh`, as on the other
   systems.
-- **CMD**: the basic commands work (add, list, mark, rm, edit with text).
-  Due dates go on the first line of the interactive editor (`rusk edit`
-  without text) or in `rusk edit <id> -d <date>`. Interactive editing
-  requires Windows 10+ and may have limited functionality. Tab completion
-  is not supported. Colors work on Windows 10+ (build 1511 and later).
+- **CMD**: the commands of rusk work, without tab completion. A due date is
+  given with `-d <date>` (`rusk add`, `rusk edit <id>`) or on the first line
+  of the interactive editor. Interactive editing requires Windows 10+ and may
+  have limited functionality. Colors work on Windows 10+ (build 1511 and
+  later).
 
 ## Termux (Android)
 
@@ -139,12 +150,14 @@ If you prefer manual installation or need to customize the setup:
 
 ```bash
 # Get the script from rusk and save it
+mkdir -p ~/.bash_completion.d
 rusk completions show bash > ~/.bash_completion.d/rusk
 
 # Or install it system-wide (requires root)
 rusk completions show bash | sudo tee /etc/bash_completion.d/rusk > /dev/null
 
-# Then, in your .bashrc, one of:
+# Then, in your .bashrc, one of (the bash-completion package, where it is
+# installed, reads /etc/bash_completion.d by itself):
 source ~/.bash_completion.d/rusk
 source /etc/bash_completion.d/rusk
 ```
@@ -244,7 +257,7 @@ rusk completions show powershell | Out-File -FilePath "$env:USERPROFILE\Document
 New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\Documents\WindowsPowerShell"
 rusk completions show powershell | Out-File -FilePath "$env:USERPROFILE\Documents\WindowsPowerShell\rusk-completions.ps1" -Encoding utf8
 
-# Add it to your PowerShell profile
+# Add it to your PowerShell profile (5.1: with WindowsPowerShell in the path)
 Add-Content $PROFILE ". `"$env:USERPROFILE\Documents\PowerShell\rusk-completions.ps1`""
 
 # On Linux/macOS with PowerShell Core ($XDG_CONFIG_HOME/powershell when

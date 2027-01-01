@@ -4,13 +4,14 @@ rusk reads an optional configuration file at startup:
 
 | Platform | Default path |
 |---|---|
-| Linux | `~/.config/rusk/cfg` |
+| Linux | `~/.config/rusk/cfg`, or `$XDG_CONFIG_HOME/rusk/cfg` when that is set |
 | macOS | `~/Library/Application Support/rusk/cfg` |
 | Windows | `%APPDATA%\rusk\cfg` |
 
-The file is **auto-created** on first run with every setting listed as a
-commented-out default, so it doubles as documentation. It is safe to edit or
-delete at any time.
+The file is **auto-created** on first run with every setting listed at its
+default, so it doubles as documentation. All of them are commented out but
+`accent` and `priority_marker = accent`. It is safe to edit or delete at any
+time.
 
 - `RUSK_CONFIG=<path>` overrides the location. The file is auto-created there
   if missing (a `<tab>` in the shell creates none).
@@ -20,9 +21,10 @@ delete at any time.
   it, whatever it is called and whatever is in its environment.
 
 Problems in the file are **never fatal**. Every unparseable line produces a
-yellow warning with its line number (`cfg:12: ...`) and the built-in default
-is kept, so a broken theme cannot lock you out of your tasks. The warnings
-come in the order of the lines.
+yellow warning with its line number (`cfg:12: ...`) and changes nothing: the
+setting keeps its built-in default, or what an earlier line set. So a broken
+theme cannot lock you out of your tasks. The warnings come in the order of the
+lines.
 
 - [Syntax](#syntax)
   - [Variables](#variables)
@@ -44,7 +46,8 @@ key =                    # an empty value; the comment is a comment
 title = "quoted value"   # quotes make the value literal (no variable resolution)
 ```
 
-- One `key = value` per line. Keys are lowercase `a-z`, digits and `_`.
+- One `key = value` per line. Keys are lowercase `a-z`, digits and `_`, and do
+  not start with a digit.
 - Duplicate keys: the last one wins.
 - The file is UTF-8. A byte order mark in front of a key is ignored. Bytes
   that are not UTF-8 cost the line they are in, with a warning, when they
@@ -107,18 +110,19 @@ The value is read the same way in the config and in `RUSK_DB`. Its shape
 picks the backend (see
 [STORAGE.md](STORAGE.md#remote-and-git-backed-databases)):
 
-- **A local path**, file or directory. `~` and `~/` expand to the home
-  directory. A relative path is taken from the current directory, like the
-  default `.rusk/tasks.json`. A local file whose name has a `:` in it is
-  written with `./` in front.
+- **A local path**, file or directory; in a directory the database is
+  `tasks.json`. `~` and `~/` expand to the home directory. A relative path is
+  taken from the current directory, like the default `.rusk/tasks.json`. A
+  local file whose name has a `:` in it is written with `./` in front.
 - The **last extension** picks the format: `.csv`, `.md`, `.txt` (todo.txt),
   `.ndjson`/`.jsonl`, `.ics`, `.db`/`.sqlite`/`.sqlite3` (SQLite). Anything
   else is JSON (`notes.txt.json` is JSON). Formats other than JSON and CSV
-  need their build feature. See [STORAGE.md](STORAGE.md#database-formats).
+  need their build feature; a default build has all of them but SQLite. See
+  [STORAGE.md](STORAGE.md#database-formats).
 - **`https://host`**: the API of a running `rusk serve`. The scheme may be in
   any case; a trailing `/api/tasks` is dropped; a query or fragment is
   refused. The token goes in `db_token`. A `user:password@` in the URL is
-  basic authentication (for a reverse proxy) and is never shown.
+  basic authentication (for a reverse proxy); the password is never shown.
 - **`[user@]host:path`**, as `scp` reads it: a file over ssh. IPv6 goes in
   brackets (`user@[::1]:/path`); `~/` is the remote home directory. SQLite
   is local only.
@@ -141,14 +145,16 @@ Seconds a connection of `rusk serve` may wait:
 - for a stalled body or answer to move.
 
 Past that, a body or an answer has to keep up 1 KiB/s. A connection that
-waits longer is closed, with `408` when part of a request had come. At most
-256 connections are open at once. `0` turns all of these limits off. Details
+waits longer is closed, with `408` when part of a request had come. Up to 256
+connections are open at once. `0` turns all of these limits off. Details
 in [WEB.md](WEB.md#rusk-serve).
 
 ### `keywords`
 
 A task whose text starts with a keyword has that word painted in the
-`keyword` color, in the full and in the compact list.
+`keyword` color wherever the terminal shows the text: in the full and in the
+compact list, in search results, in reports and in the delete question. The
+editor and the web page do not paint it.
 
 - The keyword is the first word of the first line. Elsewhere in the text it is
   a word like any other.
@@ -177,10 +183,14 @@ without its feature (`keywords`) warns about a list in the config.
 ## Theme
 
 Each key colors one semantic group of elements. Values are either one of the
-16 ANSI color names or a hex value like `#ffa500`. The names are `black`,
-`red`, `green`, `yellow`, `blue`, `magenta` (alias `purple`), `cyan`, `white`
-and their `bright_*` variants. ANSI names follow your terminal palette; hex
-values render as truecolor.
+16 ANSI color names or a hex value of six digits like `#ffa500`. The names are
+`black`, `red`, `green`, `yellow`, `blue`, `magenta` (alias `purple`), `cyan`,
+`white` and their `bright_*` variants. ANSI names follow your terminal palette.
+
+Hex values render as truecolor when `COLORTERM` is `truecolor` or `24bit`.
+Without it, as is common over ssh, rusk paints the nearest of the 16 ANSI
+colors: the default `#ffa500` is then yellow. If your terminal does have
+truecolor, set `COLORTERM=truecolor`.
 
 The value `dim` is the terminal's own foreground, faint. A key whose
 default is the terminal default (`task_id`, `hint`, ...) leaves its
@@ -195,17 +205,17 @@ elements in the terminal's own foreground color until set; their style
 | `notice` | `dim` | "Unchanged", "Canceled deletion", "Kept", the dependencies a deletion took away; the age and preview in the draft question; in `rusk last` the age, and why there is nothing to compare |
 | `info` | `cyan` | The setup instructions of `rusk completions`, the section titles of the editor help (bold there), "Last change" and "Since the backup" of `rusk last` |
 | `emphasis` | terminal default | IDs and counts in reports and questions (always bold, like the ids of the list) |
-| `accent` | `#ffa500` | The questions of `rusk rm` and of the editor, "Removed" |
+| `accent` | `#ffa500` | The questions of `rusk rm` and of the editor, "Removed"; the main buttons of the web page |
 | `list_header` | `blue` | The `id / date / task` header of `rusk list` |
 | `done_marker` | `dim` | A done task in the list: its `✔`, id, date and dependencies (never bold); the date and the dependencies in a report on one. On the web page the `✔` and the date, in the page's own gray (`web_muted`) by default |
 | `priority_marker` | `#ffa500` | The `p` in the list, and the id of an open priority task that is not overdue (always bold) |
 | `task_id` | terminal default | The other ids of open tasks in the list (always bold) |
 | `search_match` | `yellow` | Matched text in `rusk search` output and in the editor's search (always bold) |
 | `keyword` | `yellow` | A keyword (`TODO`, `FIXME`) at the start of an open task's text, see [`keywords`](#keywords) |
-| `date_overdue` | `red` | The dates and, in the list, the ids of open tasks that are overdue |
+| `date_overdue` | `red` | The dates and, in the list, the ids of open tasks that are overdue; a date before today on the editor's first line (bold there) |
 | `date_today` | `cyan` | Dates due today (same as upcoming by default) |
 | `date_upcoming` | `cyan` | The later dates of open tasks |
-| `editor_date` | `green` | Valid date token on the editor's first line |
+| `editor_date` | `green` | Valid date token on the editor's first line, for today or later (always bold) |
 | `editor_footer` | `#808080` | Editor footer and scroll arrows, the find line around its query |
 | `editor_dirty` | `#b9b9be` | Editor unsaved-changes dot `●` |
 | `editor_clean` | `#646464` | Editor saved dot `○` |
@@ -230,8 +240,8 @@ brings its color back.
 properties (`--rusk-date-overdue`, `--rusk-priority-marker`, ...). Only what you
 set is exported. A key at its built-in value, at the terminal default or `dim`
 leaves the page its own color, which has a value for the dark and one for the
-light scheme. Hex values pass through unchanged. ANSI names map through the
-canonical xterm palette:
+light scheme. A color you set is used in both. Hex values pass through
+unchanged. ANSI names map through the canonical xterm palette:
 
 | Name | CSS | Name | CSS |
 |---|---|---|---|
@@ -246,6 +256,16 @@ canonical xterm palette:
 
 Terminal rendering of named colors follows *your* terminal palette, while
 the web export uses this fixed table.
+
+Besides the `web_*` keys, the page uses these:
+
+- `list_header` for its title, `accent` for the main buttons;
+- `priority_marker`, `done_marker`, `date_overdue`, `date_today`,
+  `date_upcoming`, `task_text` and `task_done_text` for the tasks, as in the
+  list;
+- `date_overdue` also for the delete button and the errors in the edit dialog;
+- `success` and `error` for the connection dot, `error` also for the error
+  banner and the sign-in page's "That is not the access token."
 
 The `web_*` keys color the page itself — its surfaces, text and borders, on
 the sign-in page of `rusk serve` too — and nothing in the terminal. One left

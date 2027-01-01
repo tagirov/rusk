@@ -419,12 +419,13 @@ rusk sync pull --force # discard local changes
 ```
 
 `--force` needs only the side it copies from, so it also replaces a side
-that no longer reads at all: a remote file that is not a task list, or a
-local JSON or other file database that is damaged (kept as `.backup` when
-`backup` is on). A SQLite file that is no database is refused, and a server
-whose own database is damaged has to be mended there. A side that does read
-and holds the same tasks already is not written again (its `.backup` stays),
-and one that another writer changes meanwhile is not overwritten.
+that no longer reads at all: a remote file that is not a task list or that
+the login may not read, or a local JSON or other file database that is
+damaged (kept as `.backup` when `backup` is on). A SQLite file that is no
+database is refused, and a server whose own database is damaged has to be
+mended there. A side that does read and holds the same tasks already is not
+written again (its `.backup` stays), and one that another writer changes
+meanwhile is not overwritten.
 
 The remote comes from `sync_remote` in the config (or `RUSK_SYNC_REMOTE`):
 

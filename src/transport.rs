@@ -501,7 +501,8 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
     // called `-odd.json` is a name and not an option.
     const SCRIPT: &str = concat!(
         "mkdir -p -- \"$2\" || exit 1; ",
-        "unset CDPATH; me=$(id -u); dst=$1; ",
+        // GNU `ls` counts a size in units of a BLOCK_SIZE.
+        "unset CDPATH BLOCK_SIZE LS_BLOCK_SIZE; me=$(id -u); dst=$1; ",
         // Two looks at one link, so that it is the one `readlink` has read.
         "fourth() { printf %s \"$4\"; }; ",
         "if test -L \"$dst\"; then ",
@@ -517,7 +518,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "fi; fi; ",
         "if test -d \"$dst\"; then ",
         "echo \"rusk: $dst is a directory on the remote, not a task file\" >&2; exit 20; fi; ",
-        "look() { set -- $(ls -ldnL -- \"$1\" 2>/dev/null); mode=$1; uid=$3; gid=$4; }; ",
+        "look() { set -- $(ls -ldnL -- \"$1\" 2>/dev/null); mode=$1; uid=$3; gid=$4; size=$5; }; ",
         "bits() { printf %s \"$mode\" | cut -c \"$1\" | tr st xx | tr -dc rwx; }; ",
         // `mine DIR`: nobody but the login can change what is in it.
         "mine() { look \"$1\"; case $uid:$mode in \"$me\":d????-??-*) ;; *) false ;; esac; }; ",
@@ -551,7 +552,8 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "} 3> \"$new\" || { rm -f -- \"$new\"; cd -P .. && rmdir -- \"$work\" 2>/dev/null; false; }; }) || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "test -e \"$tmp\" || exit 24; ",
-        "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
+        // (Not `wc -c`: the file may have the mode of one that the login cannot read.)
+        "look \"$tmp\"; got=$size; ",
         "if test -z \"$got\" || test \"$got\" != \"$3\"; then ",
         "rm -f -- \"$tmp\"; ",
         "echo \"rusk: only $got of $3 bytes reached $dst; it was left as it was\" >&2; ",
@@ -1242,6 +1244,40 @@ mod tests {
             write(&first);
             assert_eq!(mode_of(&first), 0o600, "{shell}");
             assert!(std::fs::symlink_metadata(&first).unwrap().is_symlink(), "{shell}");
+        }
+    }
+
+    /// `rusk sync push --force` replaces a file that does not read at all, one
+    /// that the login may not read too: the new one has its mode, and what
+    /// has arrived was counted by reading it.
+    #[test]
+    #[cfg(unix)]
+    fn the_write_script_replaces_what_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        for (shell, mode) in shells().into_iter().flat_map(|shell| [0o000, 0o200].map(|m| (shell, m))) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            std::fs::write(&db, "[1]").unwrap();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(mode)).unwrap();
+            let save = |len: usize| {
+                let command = ssh_write_command(&db.display().to_string(), len, false);
+                let mut child = shell_command(shell, &command)
+                    .env("BLOCK_SIZE", "1M")
+                    .stdin(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let _ = child.stdin.take().unwrap().write_all(b"[2]");
+                child.wait_with_output().unwrap()
+            };
+            let out = save(99);
+            assert!(stderr_of(&out).contains("only 3 of 99 bytes"), "{shell}: {}", stderr_of(&out));
+            let out = save(3);
+            assert!(out.status.success(), "{shell}, {mode:o}: {}", stderr_of(&out));
+            assert_eq!(std::fs::metadata(&db).unwrap().permissions().mode() & 0o777, mode, "{shell}");
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]", "{shell}, {mode:o}");
+            assert_eq!(crate::atomic::tests::names_in(dir.path()), ["tasks.json"], "{shell}");
         }
     }
 

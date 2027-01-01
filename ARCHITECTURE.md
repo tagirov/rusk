@@ -266,7 +266,10 @@ bracketed paste off, cursor shown.
   and test builds, `debug/tasks.json`, and those of the unit tests, since
   the temp directory itself is every user's.
 - A draft is pinned to the identity of the text it was typed against, so it
-  is never offered for a task that reused the id.
+  is never offered for a task that reused the id. It is moved aside then
+  (`.old-1.draft`), as the editor that opens writes and removes the file of its
+  task. A save that is refused, as another process has changed the task, pins it
+  to the task as it is now.
 - It outlives the editor and is removed by whoever stored the text, so a
   save that fails leaves it where the next edit looks.
 - One that cannot be parsed is kept as `.corrupt` rather than deleted.

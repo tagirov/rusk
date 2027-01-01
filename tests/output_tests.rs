@@ -654,6 +654,73 @@ fn the_next_editor_opens_on_what_the_database_holds_by_then() {
     }
 }
 
+/// A save that is refused, as the task has changed by then, names the command
+/// that offers the text again. That one did not: the draft was pinned to the
+/// task as it had been, and `Esc` deleted it.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_text_of_a_refused_edit_is_offered_again() {
+    let sb = Sandbox::with_db(THREE_DB);
+    let steps = [
+        PtyStep::Keys(400, b"typed "),
+        PtyStep::Run(100, &["edit", "1", "changed", "-d", "01-01-2030"]),
+        PtyStep::Keys(400, CTRL_S),
+    ];
+    let Some((screen, code)) = edited_in_steps(&sb, "1", &steps) else {
+        return;
+    };
+    assert!(screen.contains("changed by another process"), "{screen}");
+    assert!(screen.contains("run `rusk edit 1` to restore it"), "{screen}");
+    assert_eq!(code, 1);
+    let Some(run) = sb.in_pty(&["edit", "1"], b"y/N", &[(100, b"y"), (600, CTRL_S)], false) else {
+        return;
+    };
+    assert!(run.saw("“typed alpha”)?".as_bytes()), "{}", String::from_utf8_lossy(&run.screen));
+    let said = rusk::cli::HandlerCLI::strip_ansi_codes(&run.after_editor()).replace("\r\n", "\n");
+    assert_eq!(said, "Edited: 1\n    typed alpha\nEdited date: 1\n");
+    assert!(!sb.db_dir().join("editor-task-1.draft").exists());
+}
+
+/// There is no command to run again for a task that is gone: the report
+/// carries the text.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn the_text_of_an_edit_whose_task_is_gone_is_printed() {
+    let sb = Sandbox::with_db(THREE_DB);
+    let steps = [
+        PtyStep::Keys(400, b"typed "),
+        PtyStep::Run(100, &["rm", "1", "-y"]),
+        PtyStep::Keys(400, CTRL_S),
+    ];
+    let Some((screen, code)) = edited_in_steps(&sb, "1", &steps) else {
+        return;
+    };
+    assert!(screen.contains("deleted by another process"), "{screen}");
+    assert!(screen.trim_end().ends_with("Here is your text:\ntyped alpha"), "{screen}");
+    assert!(!screen.contains("rusk edit 1"), "{screen}");
+    assert_eq!(code, 1);
+}
+
+/// A draft of the text the task had before is not offered, and not deleted
+/// either by the editor that opens on the task.
+#[test]
+#[cfg(all(unix, feature = "interactive"))]
+fn a_draft_of_an_earlier_text_is_kept_aside() {
+    let sb = Sandbox::with_db(THREE_DB);
+    let Some(run) = sb.in_pty(&["edit", "1"], b"\x1b[?1049h", &[(400, b"typed "), (400, b"\x03")], false) else {
+        return;
+    };
+    assert_eq!(run.code, Some(130), "{}", String::from_utf8_lossy(&run.screen));
+    sb.cmd().args(["edit", "1", "-d", "01-01-2030"]).output().unwrap();
+    let run = sb.in_pty(&["edit", "1"], b"\x1b[?1049h", &[(400, ESC)], false).unwrap();
+    let kept = sb.db_dir().join("editor-task-1.old-1.draft");
+    assert!(std::fs::read_to_string(&kept).unwrap().contains("typed alpha"));
+    let said = String::from_utf8_lossy(&run.screen).replace("\r\n", "\n");
+    assert!(said.contains("another text than the task has now"), "{said}");
+    assert!(said.contains("editor-task-1.old-1.draft"), "{said}");
+    assert!(!sb.db_dir().join("editor-task-1.draft").exists());
+}
+
 /// A buffer that differs from the task by nothing that is stored leaves no
 /// draft: the next `rusk edit` would offer the text the task has.
 #[test]

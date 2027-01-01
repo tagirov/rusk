@@ -369,10 +369,12 @@ does `Ctrl+S` on a new task that has a date and no text, which is an error. A
 stored as soon as its editor is closed, so a later `Esc` or `Ctrl+C` does not
 take the earlier edits with it.
 
-- If the save is refused or fails (another process changed or deleted the
-  task while the editor was open, the database cannot be reached), nothing
-  is overwritten and **the draft is still there**. Run the command again,
-  answer `y`, and merge your text with the task as it is now.
+- If the save is refused or fails (another process changed the task while the
+  editor was open, the database cannot be reached), nothing is overwritten and
+  **the draft is still there**. Run the command again, answer `y`, and merge
+  your text with the task as it is now.
+- If another process deleted the task, there is none to run the command for:
+  the error carries your text.
 - Where not even the draft could be written (a read-only directory refuses
   the database and the draft alike), the error says so and carries your text
   instead, so it is on the screen rather than lost.
@@ -389,9 +391,11 @@ Restore unsaved draft for task 3 (12 minutes ago, “buy oat milk and…”)? [y
   baseline, so `●` shows at once, `Esc` asks before discarding, and `Ctrl+R`
   goes back to what the task actually holds.
 - Any other answer deletes the draft and opens the stored text.
-- A draft is pinned to the text it was typed against. One left over from a
-  task that has since been deleted is never offered for the **new** task
-  that reused its id.
+- A draft is pinned to the text and the due date it was typed against. One
+  left over from a task that has since been deleted is never offered for the
+  **new** task that reused its id, nor one typed before the task was changed
+  (by `rusk edit 3 -d tomorrow`, say). Such a draft is kept as
+  `editor-task-3.old-1.draft`, and rusk says so.
 - `rusk add -d <date>` keeps its date when a draft is restored. The draft
   holds text, not a due date, so the date is put back in front unless the
   draft already begins with one. A draft that begins with `_` (no date) gets

@@ -382,10 +382,10 @@ copy.
 - A command that changes nothing writes nothing (no backup rotation
   either).
 - `rusk edit` in the editor saves each task as soon as you press Ctrl+S. If
-  another process changed or deleted that task while the editor was open,
-  nothing is overwritten: the command stops and your text is kept as a
-  draft, offered again by the next `rusk edit <id>`. If not even the draft
-  can be written (a read-only directory), the text is printed with the
+  another process changed that task while the editor was open, nothing is
+  overwritten: the command stops and your text is kept as a draft, offered
+  again by the next `rusk edit <id>`. If the task is gone, or not even the
+  draft can be written (a read-only directory), the text is printed with the
   error instead.
 - `rusk rm` deletes what you confirmed. A task that was changed, or deleted
   and its id reused, while the prompt was waiting is reported instead.

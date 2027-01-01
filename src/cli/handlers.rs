@@ -191,6 +191,32 @@ impl HandlerCLI {
         }
     }
 
+    /// The same for an edit. A task that another process has changed gets its
+    /// draft pinned to what it is now, or the next edit would not offer it. For
+    /// one that is gone there is no next edit, and the report carries the text.
+    #[cfg(feature = "interactive")]
+    fn draft_survives_failed_edit(
+        error: anyhow::Error,
+        tm: &mut TaskManager,
+        id: TaskId,
+        mut slot: super::editor::draft::Slot,
+        buffer: &str,
+    ) -> anyhow::Error {
+        use super::editor::draft;
+        if let Some(changed) = error.downcast_ref::<crate::storage::TaskChanged>() {
+            // What is in memory is the task as the editor was opened on it.
+            let now = if changed.deleted || tm.reload().is_err() { None } else { tm.find_task_by_id(id) };
+            let Some(idx) = now else {
+                return anyhow::anyhow!("{error:#}. Here is your text:\n{buffer}");
+            };
+            let task = &tm.tasks()[idx];
+            slot.base = draft::base_of(&Self::edit_prefill(&task.text, task.date));
+            // If that fails, the report below carries the text.
+            let _ = draft::write(&slot, buffer);
+        }
+        Self::draft_survives_failed_save(error, &slot, buffer, &format!("rusk edit {id}"))
+    }
+
     pub fn handle_add_task(
         tm: &mut TaskManager,
         text: Vec<String>,
@@ -458,10 +484,10 @@ impl HandlerCLI {
                     // later Esc or Ctrl+C in this batch must not take a
                     // confirmed edit with it. Success is reported only
                     // once the edit is stored.
-                    tm.edit_task_as_seen(id, (&current_text, current_date), (&new_text, new_date))
-                        .map_err(|e| {
-                            Self::draft_survives_failed_save(e, &slot, &buffer, &format!("rusk edit {id}"))
-                        })?;
+                    let seen = (current_text.as_str(), current_date);
+                    if let Err(e) = tm.edit_task_as_seen(id, seen, (&new_text, new_date)) {
+                        return Err(Self::draft_survives_failed_edit(e, tm, id, slot, &buffer));
+                    }
                     stale = false;
                 }
                 // Stored, or no different from what is: nothing unsaved is

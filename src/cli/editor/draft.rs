@@ -12,7 +12,8 @@
 //!   user's, never in a `/tmp/rusk` everyone shares;
 //! * it is pinned to the text it was started from, so a draft left over
 //!   from a task that has since been deleted is not offered for the *new*
-//!   task that reused its id;
+//!   task that reused its id; it is kept aside as `.old-1.draft` then, as
+//!   the editor that opens writes and removes the file of its task;
 //! * it outlives the editor and is removed by whoever stored the text —
 //!   the draft is the copy that survives a save that fails;
 //! * a draft that cannot be read is kept as `.corrupt`, not deleted: the
@@ -211,22 +212,29 @@ impl Saved {
 
 /// Reads the draft in `slot`, if there is one that belongs to it.
 ///
-/// A draft that cannot be parsed is not thrown away: the text inside may
-/// still be readable, so it is kept under a `.corrupt` name and said so.
+/// Any other is not thrown away, but moved out of the way and said so: one
+/// that cannot be parsed, as the text inside may still be readable, and one
+/// that was typed against another text.
 pub fn read(slot: &Slot) -> Option<Saved> {
-    let raw = std::fs::read_to_string(&slot.path).ok()?;
-    let Some(value) = serde_json::from_str::<serde_json::Value>(&raw).ok() else {
-        keep_corrupt(&slot.path);
-        return None;
+    let raw = std::fs::read(&slot.path).ok()?;
+    let corrupt = || {
+        keep_aside(&slot.path, &slot.path.with_extension("draft.corrupt"), "could not be read");
+        None
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return corrupt();
     };
     let field = |name: &str| value.get(name).and_then(|v| v.as_str());
     let (Some(key), Some(text)) = (field("key"), field("text")) else {
-        keep_corrupt(&slot.path);
-        return None;
+        return corrupt();
     };
     // Not this task's, or this task's text is no longer what the draft was
     // typed against — the id was reused, or the task was edited elsewhere.
     if key != slot.key || field("base").unwrap_or_default() != slot.base {
+        let free = (1..)
+            .map(|n| slot.path.with_extension(format!("old-{n}.draft")))
+            .find(|path| path.symlink_metadata().is_err())?;
+        keep_aside(&slot.path, &free, "was typed against another text than the task has now");
         return None;
     }
     Some(Saved {
@@ -237,18 +245,11 @@ pub fn read(slot: &Slot) -> Option<Saved> {
     })
 }
 
-fn keep_corrupt(path: &Path) {
-    let kept = path.with_extension("draft.corrupt");
-    let message = match std::fs::rename(path, &kept) {
-        Ok(()) => format!(
-            "Warning: the draft at {} could not be read; it was kept as {}",
-            path.display(),
-            kept.display()
-        ),
-        Err(e) => format!(
-            "Warning: the draft at {} could not be read, nor moved aside: {e}",
-            path.display()
-        ),
+fn keep_aside(path: &Path, kept: &Path, why: &str) {
+    let path_shown = path.display();
+    let message = match std::fs::rename(path, kept) {
+        Ok(()) => format!("Warning: the draft at {path_shown} {why}; it was kept as {}", kept.display()),
+        Err(e) => format!("Warning: the draft at {path_shown} {why}, and could not be moved aside: {e}"),
     };
     crate::backend::warn_once(&message);
 }
@@ -290,12 +291,19 @@ mod tests {
     fn a_draft_is_not_offered_for_a_task_that_replaced_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
         let old = slot(dir.path(), "task-1", "old task about the dentist");
-        write(&old, "DRAFT old task about the dentist").unwrap();
-
         let reused = slot(dir.path(), "task-1", "brand new unrelated task");
-        assert!(read(&reused).is_none());
-        // ...and the original edit still gets it back.
-        assert!(read(&old).is_some());
+        for n in 1..=2 {
+            let typed = format!("draft {n} about the dentist");
+            write(&old, &typed).unwrap();
+            assert!(read(&reused).is_none());
+            // ...nor left where the editor of the new task writes and removes
+            // its own, whatever is kept there already.
+            assert!(!old.path.exists());
+            let kept = dir.path().join(format!("editor-task-1.old-{n}.draft"));
+            assert!(std::fs::read_to_string(&kept).unwrap().contains(&typed), "{}", kept.display());
+        }
+        write(&old, "draft 3").unwrap();
+        assert!(read(&old).is_some_and(|saved| saved.text == "draft 3"));
     }
 
     /// REVIEW №188: a draft that does not parse keeps its text under a
@@ -304,12 +312,14 @@ mod tests {
     fn an_unreadable_draft_is_kept_aside() {
         let dir = tempfile::tempdir().unwrap();
         let slot = slot(dir.path(), "new-task", "");
-        std::fs::write(&slot.path, "{\n  \"key\": \"new-task\",\n  \"text\": \"important").unwrap();
-
-        assert!(read(&slot).is_none());
-        assert!(!slot.path.exists());
-        let kept = std::fs::read_to_string(dir.path().join("editor-new-task.draft.corrupt")).unwrap();
-        assert!(kept.contains("important"), "{kept}");
+        // The second is no UTF-8 at its end.
+        for broken in [&b"{\n  \"key\": \"new-task\",\n  \"text\": \"important"[..], b"{\"text\": \"important\xff"] {
+            std::fs::write(&slot.path, broken).unwrap();
+            assert!(read(&slot).is_none());
+            assert!(!slot.path.exists());
+            let kept = std::fs::read(dir.path().join("editor-new-task.draft.corrupt")).unwrap();
+            assert_eq!(kept, broken);
+        }
     }
 
     /// REVIEW №160: a buffer the user cleared is an edit, not "nothing

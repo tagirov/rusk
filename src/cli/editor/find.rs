@@ -157,6 +157,19 @@ fn select(state: &mut EditorState, (start, end): Span, vw: usize) {
     state.follow_cursor = true;
 }
 
+/// The frame follows the cursor, the end of the match that is selected: the
+/// start is brought into view with it.
+fn bring_into_view(found: Span, state: &mut EditorState, vw: usize, ctx: &EditorContext<'_>) {
+    state.follow_cursor = true;
+    state.view_top = view::settle_on_match(
+        state.view_top,
+        &view::compute_visuals(&state.lines, vw),
+        &state.lines,
+        found,
+        view::vertical_layout(ctx.cols, ctx.rows).2,
+    );
+}
+
 /// `query` cut to [`QUERY_LIMIT`], not inside a grapheme cluster.
 fn cap(query: &mut String) {
     if let Some((at, _)) = query.char_indices().nth(QUERY_LIMIT) {
@@ -324,7 +337,7 @@ impl Find {
                 if let Some(line) = self.close() {
                     match line.current {
                         // The wheel may have left the match out of sight.
-                        Some(_) => state.follow_cursor = true,
+                        Some(i) => bring_into_view(line.matches[i], state, vw, ctx),
                         None => line.before.restore(state),
                     }
                 }
@@ -446,15 +459,7 @@ impl Find {
         };
         history.break_run();
         select(state, matches[i], vw);
-        // The frame follows the cursor, the end of the match: here the start
-        // is brought into view with it.
-        state.view_top = view::settle_on_match(
-            state.view_top,
-            &view::compute_visuals(&state.lines, vw),
-            &state.lines,
-            matches[i],
-            view::vertical_layout(ctx.cols, ctx.rows).2,
-        );
+        bring_into_view(matches[i], state, vw, ctx);
     }
 }
 
@@ -693,12 +698,18 @@ mod tests {
         assert_eq!(s.state.joined(), "abmilk");
     }
 
+    /// All of it, from its first line to its last.
     #[test]
     fn a_closed_line_brings_the_match_back_into_view() {
-        let mut s = Session::on("milk");
-        s.ctrl('f').typed("milk").state.follow_cursor = false; // the wheel
+        let mut lines = vec!["x"; 60];
+        lines[20] = "buy";
+        lines[21] = "milk";
+        let mut s = Session::on(&lines.join("\n"));
+        s.ctrl('f').typed("buy milk").state.follow_cursor = false; // the wheel
+        s.state.view_top = 46;
         s.keys(&[ESC]);
         assert!(s.state.follow_cursor);
+        assert_eq!(s.state.view_top, 20);
     }
 
     #[test]

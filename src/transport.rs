@@ -481,9 +481,11 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
 ///   only then moves to where the others look for it. From there on it is
 ///   written to by its descriptor. The moves name the directory they go to,
 ///   `..`: a link in place of the file is replaced then, not followed;
-/// - a mount that knows no owners or modes has no such directory. There the
-///   file has to be a regular one before a byte goes into it (`safe`), and
-///   gets its mode by the name Linux has for an open file, or not at all;
+/// - a mount that knows no owners or modes has no such directory, and under a
+///   default ACL, for which Linux ignores the umask, the new one may not be
+///   one. There the file has to be a regular one before a byte goes into it
+///   (`safe`), and gets its mode by the name Linux has for an open file, or
+///   not at all;
 /// - the file takes the mode of the database it replaces before there is
 ///   anything in it to read, and the owner and the group in the directory of
 ///   that very owner (see `atomic::apply_template`): a root login must not
@@ -521,9 +523,12 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "mine() { look \"$1\"; case $uid:$mode in \"$me\":d????-??-*) ;; *) false ;; esac; }; ",
         // `enter DATABASE NEW`: into a new directory next to the database, where
         // the file NEW is to be made; `file` is the name it can be changed by.
+        // (Not `mkdir -m`, which sets the mode of a directory that is there by then:
+        // a mount that shows the files of another user refuses that, and that of
+        // busybox takes the directory's group from it, and so from the file.)
         "work=.rusk.${4%%.*}; ",
         "enter() { case $1 in */*) cd -P -- \"${1%/*}/\" ;; esac && ",
-        "mkdir -m 700 -- \"$work\" && cd -P -- \"$work\" && test -d \"../$work\" && ",
+        "(umask 077; mkdir -- \"$work\") && cd -P -- \"$work\" && test -d \"../$work\" && ",
         "name=${1##*/} && new=$2 && ",
         "if mine .; then file=./$new; else file=/proc/self/fd/0; fi; }; ",
         "safe() { test \"$file\" = \"./$new\" || test -f /proc/self/fd/3 || test -f /dev/fd/3 || ",
@@ -537,11 +542,13 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "chgrp -- \"$gid\" \"$file\" 2>/dev/null 0>&3; fi; ",
         "chmod -- \"u=$(bits 2-4),g=$(bits 5-7),o=$(bits 8-10)\" \"$file\" 2>/dev/null 0>&3; ",
         "return 0 ;; esac; done; }; ",
+        // The shell leaves the directory before that goes: Solaris does not remove
+        // the one a shell is in, and ksh93 may not find the way out of it then.
         "tmp=$dst.$4; ",
         "(set -C; if test -e \"$dst\"; then umask 077; fi; ",
         "enter \"$dst\" \"${tmp##*/}\" && { { safe && like \"../$name\" && ",
         "mv -f -- \"$new\" .. && cd -P .. && { rmdir -- \"$work\" 2>/dev/null; cat >&3; }; ",
-        "} 3> \"$new\" || { rm -f -- \"$new\"; rmdir -- \"../$work\" 2>/dev/null; false; }; }) || { ",
+        "} 3> \"$new\" || { rm -f -- \"$new\"; cd -P .. && rmdir -- \"$work\" 2>/dev/null; false; }; }) || { ",
         "echo \"rusk: cannot write $tmp on the remote\" >&2; rm -f -- \"$tmp\"; exit 21; }; ",
         "test -e \"$tmp\" || exit 24; ",
         "got=$(wc -c < \"$tmp\" | tr -dc 0-9); ",
@@ -558,7 +565,7 @@ fn ssh_write_command(path: &str, len: usize, backup: bool) -> String {
         "if mine ..; then like /proc/self/fd/0 /dev/fd/0 \"../$name\"; ",
         "else like /proc/self/fd/0 /dev/fd/0; fi && mv -f -- \"$new\" ..; ",
         "} 3> \"$new\" || { rm -f -- \"$new\"; false; }; }; ",
-        "kept=$?; rmdir -- \"../$work\"; exit $kept) 2>/dev/null < \"$1\" || ",
+        "kept=$?; cd -P .. && rmdir -- \"$work\"; exit $kept) 2>/dev/null < \"$1\" || ",
         "echo \"rusk: could not keep $1.backup on the remote\" >&2; fi; ",
         "{ test ! -d \"$dst\" && mv -- \"$tmp\" \"$dst\"; } || { test -e \"$tmp\" || exit 24; ",
         "echo \"rusk: cannot put $tmp in place of $dst\" >&2; rm -f -- \"$tmp\"; exit 23; }",
@@ -1418,6 +1425,48 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]");
             assert_eq!(std::fs::read_to_string(dir.path().join("tasks.json.backup")).unwrap(), "[1]");
             assert_eq!(crate::atomic::tests::names_in(dir.path()).len(), 2, "{system:?}");
+        }
+    }
+
+    /// Where the files are shown as another user's (NTFS, vfat, a share) nobody
+    /// can set a mode, and Solaris does not remove the directory a shell is in.
+    /// Every save failed on the first, and left a directory on both.
+    #[test]
+    #[cfg(unix)]
+    fn the_write_script_asks_the_system_for_no_more_than_it_gives() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        for (name, script) in [
+            ("mkdir", "case $1 in -m) shift 2; mkdir \"$@\"; echo no mode >&2; exit 1 ;; esac; exec mkdir \"$@\""),
+            ("chmod", "echo no mode >&2; exit 1"),
+            (
+                "rmdir",
+                "for dir; do :; done; test \"$(cd -P -- \"$dir\" && pwd -P)\" != \"$(pwd -P)\" || exit 1; \
+                 exec rmdir \"$@\"",
+            ),
+        ] {
+            let path = tools.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", tools.path().display(), std::env::var("PATH").unwrap());
+        for (shell, system) in shells().into_iter().flat_map(|shell| SYSTEMS.map(|s| (shell, s))) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("tasks.json");
+            std::fs::write(&db, "[1]").unwrap();
+            let mut child = shell_command(shell, &write_command_on(system, &db, true))
+                .env("PATH", &path)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _ = child.stdin.take().unwrap().write_all(b"[2]");
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{shell}, {system:?}: {}", stderr_of(&out));
+            assert_eq!(stderr_of(&out), "", "{shell}, {system:?}");
+            assert_eq!(std::fs::read_to_string(&db).unwrap(), "[2]");
+            let names = crate::atomic::tests::names_in(dir.path());
+            assert_eq!(names, ["tasks.json", "tasks.json.backup"], "{shell}, {system:?}");
         }
     }
 

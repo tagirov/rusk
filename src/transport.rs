@@ -41,9 +41,23 @@ const CURL_TOO_LARGE: i32 = 63;
 
 /// curl's exit statuses for an answer that did not come, or not whole: cut
 /// short, timed out (while connecting, too), empty, a failure to send, a
-/// failure to receive. The server may have done what it was asked to.
-const CURL_LEFT_UNANSWERED: [i32; 5] = [18, CURL_TIMED_OUT, 52, 55, 56];
+/// failure to receive; over HTTP/2 the connection, or the one stream of it,
+/// was closed, and over HTTP/3. The server may have done what it was asked to.
+const CURL_LEFT_UNANSWERED: [i32; 8] = [18, CURL_TIMED_OUT, 52, 55, 56, 16, 92, 95];
 const CURL_TIMED_OUT: i32 = 28;
+
+/// Whether ssh ended without the exit status of the remote script: it reports
+/// an error of its own as 255, and has no status when it was killed. The script
+/// may have been through by then, unless ssh says that it never got so far.
+fn ssh_left_unanswered(output: &Output) -> bool {
+    const NOT_CONNECTED: [&str; 3] =
+        ["ssh: connect to host ", "ssh: Could not resolve hostname ", "Host key verification failed"];
+    let told = String::from_utf8_lossy(&output.stderr);
+    let not_connected = told.lines().any(|line| {
+        NOT_CONNECTED.iter().any(|start| line.starts_with(start)) || line.contains(": Permission denied (")
+    });
+    matches!(output.status.code(), None | Some(255)) && !not_connected
+}
 
 /// The tool's stderr for a message, trimmed, and cut down to its head and
 /// tail when it goes on for longer than anyone reads.
@@ -445,7 +459,12 @@ pub fn ssh_write_file(target: &str, path: &str, data: &[u8], backup: bool) -> Re
         return Ok(Written::Overtaken);
     }
     if !output.status.success() {
-        bail!("ssh failed ({}): {}", output.status, stderr_of(&output));
+        let failed = format!("ssh failed ({}): {}", output.status, stderr_of(&output));
+        if ssh_left_unanswered(&output) {
+            // "Connection to host closed by remote host."
+            bail!("{}{MAY_HAVE_BEEN_MADE}", failed.trim_end_matches(['.', ':', ' ']));
+        }
+        bail!("{failed}");
     }
     // The write went through, but something rusk asked the remote to
     // attempt on the side did not (a `.backup` it could not copy).

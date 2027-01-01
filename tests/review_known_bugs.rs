@@ -4222,6 +4222,58 @@ fn r15_a_failing_ssh_still_gets_to_say_why_on_a_large_database() {
     assert!(!stderr.contains("failed to stream data"), "{stderr}");
 }
 
+/// A connection that is lost after the remote has done its part: the file is
+/// replaced, and whoever takes the save for failed adds the task twice. An ssh
+/// that never connected has changed nothing, and does not say so.
+#[test]
+#[cfg(all(unix, feature = "sync"))]
+fn a_save_over_ssh_that_lost_its_connection_may_have_been_made() {
+    for (shim, unknown) in [
+        ("sh -c \"$2\"; echo 'Connection to h closed by remote host.' >&2; exit 255", true),
+        ("sh -c \"$2\"; kill -9 $$", true),
+        ("echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255", false),
+        ("echo 'u@h: Permission denied (publickey).' >&2; exit 255", false),
+        ("echo 'rusk: no space left' >&2; exit 1", false),
+    ] {
+        let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+        let remote = sb.path().join("remote.json");
+        fs::write(&remote, "[]").unwrap();
+        // Only the save ends like this; reads go through.
+        let script = format!("#!/bin/sh\ncase \"$2\" in *mkdir*) {shim};; esac\nexec sh -c \"$2\"\n");
+        let out = sb
+            .cmd_with_ssh_shim(&script)
+            .env("RUSK_SYNC_REMOTE", format!("u@h:{}", remote.display()))
+            .args(["sync", "push", "--force"])
+            .output()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success() && stderr.contains("ssh failed ("), "{shim}: {stderr}");
+        assert_eq!(stderr.contains("; the change may still have gone through"), unknown, "{shim}: {stderr}");
+        assert!(!stderr.contains(".;") && !stderr.contains(": ;"), "{shim}: {stderr}");
+        assert_eq!(fs::read_to_string(&remote).unwrap().contains("one"), unknown, "{shim}");
+    }
+}
+
+/// The same over http(s), by what curl says of an answer that was lost: 92 and
+/// 16 over HTTP/2, 56 over HTTP/1.1. After a 7 nobody was asked anything.
+#[test]
+#[cfg(all(unix, feature = "sync"))]
+fn a_save_over_http_that_got_no_answer_may_have_been_made() {
+    for (status, unknown) in [(16, true), (92, true), (95, true), (56, true), (7, false)] {
+        let sb = Sandbox::with_db(r#"[{"id":1,"text":"one","done":false}]"#);
+        sb.add_program("curl", &format!("#!/bin/sh\necho 'curl: ({status}) what happened' >&2; exit {status}\n"));
+        let out = sb
+            .cmd_with_programs()
+            .env("RUSK_SYNC_REMOTE", "http://127.0.0.1:9")
+            .args(["sync", "push", "--force"])
+            .output()
+            .unwrap();
+        let stderr = stderr_of(&out);
+        assert!(!out.status.success() && stderr.contains("what happened"), "{status}: {stderr}");
+        assert_eq!(stderr.contains("; the change may still have gone through"), unknown, "{status}: {stderr}");
+    }
+}
+
 /// The other half of №183: an ssh that talks more than one pipe buffer
 /// full before it reads its stdin used to deadlock — rusk waiting to
 /// finish writing, ssh waiting to finish complaining.

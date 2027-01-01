@@ -336,7 +336,7 @@ impl FileBackend {
                         JSON parsing error: {}{}\n\
                         \n\
                         To fix this issue, correct that value in the file (a date is \
-                        written YYYY-MM-DD), or restore from backup if you have one.",
+                        written YYYY-MM-DD), or bring the last backup back with `rusk restore`.",
                         self.path.display(),
                         json_err,
                         context_line
@@ -347,9 +347,9 @@ impl FileBackend {
                     JSON parsing error: {}{}\n\
                     \n\
                     To fix this issue, you can:\n\
-                    1. Delete the corrupted file: rm '{}'\n\
-                    2. Or restore from backup if you have one\n\
-                    3. The application will create a new empty database on next run",
+                    1. Bring the last backup back: rusk restore\n\
+                    2. Or correct the file in a text editor\n\
+                    3. Delete the corrupted file: rm '{}'; the next `rusk add` makes a new one",
                     self.path.display(),
                     json_err,
                     context_line,

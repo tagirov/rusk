@@ -8,12 +8,12 @@
 //! COMPLETED = the day the task was marked done (kept when the VTODO reads
 //! as done, see below), PRIORITY 1–4 = the
 //! priority flag (written as 1), a rusk UID (`rusk-<id>@<hash>.rusk`, or
-//! `rusk-<id>@rusk` as rusk wrote it up to 0.7.3) pins the rusk id (a
+//! `rusk-<id>@rusk` as rusk wrote it before 1.0.0) pins the rusk id (a
 //! foreign UID gets the lowest free id on load, and a rusk UID on the next
 //! save, which pins that id), `RELATED-TO;RELTYPE=DEPENDS-ON` (or
 //! FINISHTOSTART) with a rusk UID = a `--after` dependency, and so is a
 //! RELATED-TO without RELTYPE to a UID of the old form, the way rusk wrote
-//! one up to 0.7.3; to any other UID a RELATED-TO without RELTYPE is the
+//! one before 1.0.0; to any other UID a RELATED-TO without RELTYPE is the
 //! parent of a subtask (RFC 5545). Other relations, components (VEVENT,
 //! VALARM) and properties are ignored and not preserved — rusk owns the
 //! file. A VTODO without SUMMARY has no text: no task, unless its UID is a
@@ -39,7 +39,7 @@
 //! keeps the UID, as an edit of the old one; and a task renumbered on load
 //! (two VTODOs with one id) gets a new UID, while a dependency on it goes to
 //! the first of the two, as everywhere (see [`crate::model::normalize`]).
-//! rusk up to 0.7.3 reads the id of a UID as the digits in front of its `@`,
+//! rusk before 1.0.0 reads the id of a UID as the digits in front of its `@`,
 //! so it keeps the ids and dependencies of a file this one wrote (and writes
 //! its own UIDs back).
 
@@ -101,7 +101,7 @@ fn fold_into(out: &mut String, line: &str) {
 }
 
 /// The rusk id a UID pins, and whether the UID is of the form rusk wrote
-/// up to 0.7.3: `rusk-<id>@<hex>.rusk`, or `rusk-<id>@rusk` (the old
+/// before 1.0.0: `rusk-<id>@<hex>.rusk`, or `rusk-<id>@rusk` (the old
 /// form). Any other UID is foreign, one that starts with `rusk-<digits>`
 /// too (`rusk-2024-standup@company.example`).
 fn rusk_uid(uid: &str) -> Option<(TaskId, bool)> {
@@ -124,7 +124,7 @@ fn rusk_id(uid: &str) -> Option<TaskId> {
 }
 
 /// The UID of a task new to the file: its id, as a rusk that reads only
-/// the digits in front of the `@` (0.7.3) finds it, and a hash of its id
+/// the digits in front of the `@` (before 1.0.0) finds it, and a hash of its id
 /// and text. A new task that got the id of a deleted one has a text of its
 /// own, and so a UID of its own: a client that knew the deleted task does
 /// not take the new one for it (REVIEW №93). And a task written to two
@@ -411,7 +411,7 @@ fn read_todos(data: &str) -> Result<Vec<Todo>> {
                                     .any(|k| kind.eq_ignore_ascii_case(k)),
                                 // The parent of a subtask a client made —
                                 // unless the UID is of the old form, which
-                                // is how rusk wrote a dependency up to 0.7.3.
+                                // is how rusk wrote a dependency before 1.0.0.
                                 None => old,
                             };
                             if depends {
@@ -551,7 +551,7 @@ mod tests {
         let (one, two) = (uid_of(&first, 1), uid_of(&first, 2));
         assert!(one.starts_with("rusk-1@") && one.ends_with(".rusk"), "{one}");
         assert_ne!(one, two);
-        // Review of R23: rusk up to 0.7.3 reads the id as the digits in
+        // Review of R23: rusk before 1.0.0 reads the id as the digits in
         // front of the `@`, so it keeps ids and dependencies of this file.
         let as_0_7_3 = |uid: &str| uid.strip_prefix("rusk-")?.split('@').next()?.parse::<TaskId>().ok();
         assert_eq!(as_0_7_3(&one), Some(1));
@@ -573,7 +573,7 @@ mod tests {
         let at_once = encode(&[task(1, "brand new"), task(2, "second")], Some(&again));
         assert_eq!(uid_of(&at_once, 1), one);
 
-        // What rusk wrote up to 0.7.3 keeps its UIDs.
+        // What rusk wrote before 1.0.0 keeps its UIDs.
         let old = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:rusk-7@rusk\r\nSUMMARY:old\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         let tasks = decode(old).unwrap();
         assert_eq!(tasks[0].id, 7);
@@ -613,7 +613,7 @@ mod tests {
             );
             decode(&ics).unwrap()[0].after.clone()
         };
-        assert_eq!(related(""), vec![1], "as rusk wrote it up to 0.7.3");
+        assert_eq!(related(""), vec![1], "as rusk wrote it before 1.0.0");
         assert_eq!(related(";RELTYPE=depends-on"), vec![1]);
         assert_eq!(related(";RELTYPE=FINISHTOSTART"), vec![1]);
         // Review of R23: without RELTYPE to a UID rusk writes now, it is the

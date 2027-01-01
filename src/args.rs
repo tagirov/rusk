@@ -125,7 +125,11 @@ fn root_after_long_help() -> String {
     );
     help.push_str(&env_entry(
         "RUSK_DB",
-        &format!("Optional database location: {}.", db_locations()),
+        &format!(
+            "Optional database location: {}. Without it and without `rusk_db` in the config the \
+             tasks are in .rusk/tasks.json of the current directory.",
+            db_locations()
+        ),
     ));
     if cfg!(feature = "backend-http") {
         help.push_str(&env_entry("RUSK_DB_TOKEN", "Optional Bearer token for http(s) database locations."));
@@ -661,12 +665,12 @@ rusk completions show zsh"
 #[cfg(feature = "sync")]
 #[derive(Subcommand, Clone, Copy)]
 pub enum SyncDirection {
-    #[command(about = "Upload local tasks to the remote (refuses when only the remote has something new)")]
+    #[command(about = "Upload local tasks to the remote (refuses when the remote has something new)")]
     Push {
         #[arg(long, help = "Replace the remote with the local tasks, whatever it holds")]
         force: bool,
     },
-    #[command(about = "Replace the local database with the remote tasks (refuses when only the local one has something new)")]
+    #[command(about = "Replace the local database with the remote tasks (refuses when the local one has something new)")]
     Pull {
         #[arg(long, help = "Replace the local tasks with the remote ones, whatever they are")]
         force: bool,

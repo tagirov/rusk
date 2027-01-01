@@ -13,7 +13,7 @@ commented-out default, so it doubles as documentation. It is safe to edit or
 delete at any time.
 
 - `RUSK_CONFIG=<path>` overrides the location. The file is auto-created there
-  if missing.
+  if missing (a `<tab>` in the shell creates none).
 - `RUSK_CONFIG=` (empty) disables the config system entirely.
 - Debug builds and test runs never touch the default config file; only an
   explicit `RUSK_CONFIG` is honored there. A release binary always reads

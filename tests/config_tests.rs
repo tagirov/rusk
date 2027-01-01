@@ -61,6 +61,29 @@ fn test_config_auto_created_and_parses_cleanly() {
     );
 }
 
+/// A completion script asks at a Tab, maybe while the path is being typed.
+/// What it gets is what the first run with that config would use.
+#[test]
+fn a_tab_does_not_write_a_missing_config() {
+    let sb = common::Sandbox::new();
+    sb.write_db(ONE_TASK_DB);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("to/come/cfg");
+    for (flag, told) in [
+        ("--for-completion-lines", "1\tConfig test task\n"),
+        ("--for-completion", "1\tConfig test task\n"),
+        #[cfg(feature = "keywords")]
+        ("--for-completion-flags", "--todo\n"),
+    ] {
+        let out = rusk_with_config(&sb, cfg_path.to_str().unwrap()).args(["list", flag]).output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(stdout.contains(told) && stderr.is_empty(), "{flag}: {stdout:?} {stderr:?}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{flag}");
+    }
+    assert!(rusk_with_config(&sb, cfg_path.to_str().unwrap()).arg("list").output().unwrap().status.success());
+    assert!(cfg_path.exists());
+}
+
 #[test]
 fn test_theme_color_from_config_applies() {
     let sb = common::Sandbox::new();

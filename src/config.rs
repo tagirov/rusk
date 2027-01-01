@@ -758,8 +758,11 @@ pub fn default_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("rusk").join("cfg"))
 }
 
-fn load_from(path: PathBuf) -> LoadOutcome {
+fn load_from(path: PathBuf, create: bool) -> LoadOutcome {
     if !path.exists() {
+        if !create {
+            return LoadOutcome::default();
+        }
         // Best-effort auto-creation: the commented template doubles as docs.
         let created = path
             .parent()
@@ -788,22 +791,23 @@ fn load_from(path: PathBuf) -> LoadOutcome {
     }
 }
 
-/// Resolves the config path and loads it, auto-creating the default file
-/// when missing. `RUSK_CONFIG` overrides the path; when set but empty the
+/// Resolves the config path and loads it. A missing file is made when
+/// `create` says so; otherwise the defaults stand for it, which is what it
+/// would hold. `RUSK_CONFIG` overrides the path; when set but empty the
 /// config system is disabled (defaults only — used by the test harness).
 /// Without `RUSK_CONFIG`, test/debug runs never touch the real config.
-pub fn load() -> LoadOutcome {
+pub fn load(create: bool) -> LoadOutcome {
     // `var_os`: a path does not have to be UTF-8, and one that is not must
     // not be taken for "unset" and replaced by the default config.
     match std::env::var_os("RUSK_CONFIG") {
         Some(path) if path.is_empty() => LoadOutcome::default(),
-        Some(path) => load_from(PathBuf::from(path)),
+        Some(path) => load_from(PathBuf::from(path), create),
         None => {
             if crate::is_test_mode() || cfg!(debug_assertions) {
                 return LoadOutcome::default();
             }
             match default_config_path() {
-                Some(path) => load_from(path),
+                Some(path) => load_from(path, create),
                 None => LoadOutcome::default(),
             }
         }

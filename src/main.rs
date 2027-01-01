@@ -214,7 +214,12 @@ fn run() -> Result<()> {
     rusk::running_as_the_command();
     windows_console::enable_ansi_support();
 
-    let outcome = config::load();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // A completion script asks at a Tab, maybe with a RUSK_CONFIG that is
+    // still being typed: nothing is written for it.
+    let at_a_tab = args.get(1).is_some_and(|command| command == "list")
+        && args.get(2).is_some_and(|flag| flag.to_string_lossy().starts_with("--for-completion"));
+    let outcome = config::load(!at_a_tab);
     config::init(outcome.config);
 
     // One decision for all output, clap's help and errors included; the
@@ -225,7 +230,6 @@ fn run() -> Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
     ));
 
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (mut cmd, list_flags) = cli_command(&args);
 
     // A program on PATH that is a command: everything after its name is its

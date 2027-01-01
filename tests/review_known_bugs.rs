@@ -4239,6 +4239,8 @@ const R11_TEXTS: &[&str] = &[
     // Words that are operators of xonsh, digits it cannot read, letters of
     // another alphabet.
     "cats and dogs or mice",
+    // xonsh puts a number in front of the `async` before it.
+    "use async 10 times",
     "5 m\u{b2} of 1\u{ff12}",
     "купить 5кг муки \u{2014} срочно",
     // What a xonsh string would expand, next to what a raw one cannot hold.

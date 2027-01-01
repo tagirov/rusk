@@ -142,8 +142,9 @@ def _rusk_quote(text):
     """`text` for the command line, where it has to come back as it is.
 
     Plain words stay bare, but for `and` and `or`, which are operators of
-    xonsh. Else a string: xonsh expands `$NAME` and `~` in one, unless it is
-    raw. What a raw string cannot hold goes through Python, as `@('...')`.
+    xonsh, and `async`, which it swaps with a number after it. Else a string:
+    xonsh expands `$NAME` and `~` in one, unless it is raw. What a raw string
+    cannot hold goes through Python, as `@('...')`.
     """
     import re
 
@@ -154,7 +155,7 @@ def _rusk_quote(text):
         return name.isidentifier() if name else word != ""
 
     words = text.split(" ")
-    if all(is_plain(word) for word in words) and not {"and", "or"} & set(words):
+    if all(is_plain(word) for word in words) and not {"and", "or", "async"} & set(words):
         return text
     if not re.search(r"[$~\\]", text):
         return repr(text)

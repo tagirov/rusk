@@ -19,7 +19,7 @@ use std::sync::{Arc, LazyLock};
 use anyhow::Result;
 
 use crate::config::ColorValue;
-use crate::{Task, TaskId};
+use crate::{Task, TaskId, TaskManager};
 
 /// What a plugin may add. Every method has an answer for a plugin that has
 /// nothing to say to it.
@@ -41,6 +41,11 @@ pub trait Plugin: Send + Sync {
     fn pick(&self, flag: &str, tasks: &[Task]) -> Result<Vec<TaskId>> {
         let _ = (flag, tasks);
         Ok(Vec::new())
+    }
+
+    /// Whether the tasks may be others once it has picked.
+    fn may_change_tasks(&self) -> bool {
+        false
     }
 }
 
@@ -145,9 +150,18 @@ impl ListFlags {
     }
 }
 
-/// What each of the flags `given` puts first, for [`order`].
-pub fn pick(given: &[&ListFlag], tasks: &[Task]) -> Result<Vec<Vec<TaskId>>> {
-    given.iter().map(|(flag, plugin)| plugin.pick(&flag.name, tasks)).collect()
+/// What each of the flags `given` puts first, for [`order`]. Where one of them
+/// may have changed the tasks, `tm` reads them again, for the next one and for
+/// the list: an id in it is to be that of the task it stands by.
+pub fn pick(given: &[&ListFlag], tm: &mut TaskManager) -> Result<Vec<Vec<TaskId>>> {
+    let mut picks = Vec::with_capacity(given.len());
+    for (flag, plugin) in given {
+        picks.push(plugin.pick(&flag.name, tm.tasks())?);
+        if plugin.may_change_tasks() {
+            tm.reload()?;
+        }
+    }
+    Ok(picks)
 }
 
 /// The heading of the plugins' flags in `rusk list --help`.
@@ -296,7 +310,9 @@ mod tests {
         // And one that is there already stays the first plugin's.
         flags.add(Arc::new(Two), &list());
         assert_eq!(flags.names().collect::<Vec<_>>(), ["even", "odd"]);
-        let picks = pick(&flags.given(&flags.extend(list()).get_matches_from(["list", "--odd"])), &tasks(&[1, 2, 3]));
+        let mut tm = TaskManager::new_empty_with_path("never-read.json".into());
+        tm.tasks = tasks(&[1, 2, 3]);
+        let picks = pick(&flags.given(&flags.extend(list()).get_matches_from(["list", "--odd"])), &mut tm);
         assert_eq!(picks.unwrap(), [vec![1, 3]]);
     }
 }

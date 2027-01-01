@@ -511,13 +511,13 @@ fn run() -> Result<()> {
             if only && given.is_empty() {
                 exit_with_error(only_needs_a_flag(&list_flags));
             }
-            let tm = TaskManager::new()?;
+            let mut tm = TaskManager::new()?;
             if for_completion_lines {
                 HandlerCLI::handle_list_tasks_for_completion(tm.tasks())?;
             } else if for_completion {
                 HandlerCLI::handle_list_tasks_for_old_completion(tm.tasks())?;
             } else {
-                let picks = plugins::pick(&given, tm.tasks())?;
+                let picks = plugins::pick(&given, &mut tm)?;
                 let tasks = plugins::order(tm.tasks(), &picks, only);
                 if json {
                     return HandlerCLI::handle_tasks_as_json(&tasks);

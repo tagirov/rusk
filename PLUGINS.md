@@ -103,7 +103,8 @@ The protocol:
   0 means that there is nothing to put first. Mind a last command like `grep`
   or `test`, which ends with 1 when it finds nothing: end the script with
   `exit 0`, or with `grep … || true`.
-- `RUSK` and `NO_COLOR` are set as for a command.
+- `RUSK` and `NO_COLOR` are set as for a command. What the program changes
+  with `"$RUSK"` is in the list: the tasks are read again after it.
 - There is no time limit. `Ctrl+C` ends both.
 
 Of several flags the first on the command line comes first; a task is listed

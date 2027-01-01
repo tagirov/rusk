@@ -337,6 +337,11 @@ impl Plugin for Program {
     fn pick(&self, _flag: &str, tasks: &[Task]) -> Result<Vec<TaskId>> {
         ids(&self.ask(crate::codec::ndjson::encode(tasks)?)?, &file_name(self.kind, &self.name))
     }
+
+    /// It is given the rusk that called it (`$RUSK`).
+    fn may_change_tasks(&self) -> bool {
+        true
+    }
 }
 
 /// The ids in the answer of `who`, one per line. One no task has is left to

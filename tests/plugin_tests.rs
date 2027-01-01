@@ -363,6 +363,28 @@ mod programs {
         assert_eq!(std::fs::read_to_string(&seen).unwrap(), list);
     }
 
+    /// A list program has `$RUSK` as well. The list showed the tasks as they
+    /// were before it: task 1 not done, and the removed task 2 by an id that
+    /// was a new task's by then.
+    #[test]
+    fn what_a_program_changes_is_in_the_list() {
+        let sb = Sandbox::with_db(r#"[{"id":1,"text":"one"},{"id":2,"text":"two"},{"id":3,"text":"three"}]"#);
+        sb.add_program(
+            "rusk-list-finish",
+            "#!/bin/sh\n{ \"$RUSK\" mark 1; \"$RUSK\" rm 2 -y; \"$RUSK\" add new; } > /dev/null\necho 3\n",
+        );
+        // The next program is given what the one before it has left.
+        sb.add_program("rusk-list-two", "#!/bin/sh\ngrep '\"id\":2,' | grep -q new && echo 2\nexit 0\n");
+        let out = run(&sb, &["list", "--finish", "--two", "--json"]);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let listed: Vec<(u64, String, bool)> = stdout_of(&out)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|task| (task["id"].as_u64().unwrap(), task["text"].as_str().unwrap().into(), task["done"] == true))
+            .collect();
+        assert_eq!(listed, [(3, "three".into(), false), (2, "new".into(), false), (1, "one".into(), true)]);
+    }
+
     /// More tasks than a pipe holds: a program that ends without reading them
     /// closes the pipe while rusk still writes.
     #[test]

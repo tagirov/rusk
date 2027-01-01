@@ -385,7 +385,8 @@ rusk serve: browser ←→ tiny_http (web/server.rs) → auth → api.rs handler
 
 rusk list --todo --only: main::cli_command → plugins::extend (the flags of
     the plugins added to clap's `list`) → ListFlags::given (which, in the
-    order of the command line) → plugins::pick (the ids each puts first)
+    order of the command line) → plugins::pick (the ids each puts first; the
+    tasks are read again after a program, which may have changed them)
     → plugins::order → the list, or its JSON lines
 
 rusk foo (a program rusk-foo on PATH): plugins::program::command, before clap

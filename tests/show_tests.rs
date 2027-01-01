@@ -109,10 +109,15 @@ fn an_option_of_list_without_the_command_is_told_where_it_belongs() {
     assert!(said(&["-c"]).contains("did you mean `rusk list -c`?"), "{}", said(&["-c"]));
     let after_json = said(&["--json", "--compact"]);
     assert!(after_json.contains("did you mean `rusk list --compact`?"), "{after_json}");
+    assert!(said(&["-cx"]).contains("did you mean `rusk list -c`?"), "{}", said(&["-cx"]));
+    assert!(said(&["--compact=1"]).contains("did you mean `rusk list --compact`?"), "{}", said(&["--compact=1"]));
     #[cfg(feature = "keywords")]
     assert!(said(&["--todo"]).contains("did you mean `rusk list --todo`?"), "{}", said(&["--todo"]));
-    let unknown = said(&["--nonsense"]);
-    assert!(unknown.contains("unexpected argument '--nonsense'") && !unknown.contains("tip:"), "{unknown}");
+    // After an ID it is no option of the list, and no ID either.
+    for args in [&["--nonsense"][..], &["--nonsense=1"], &["3", "--compact"], &["1,2", "-c"]] {
+        let unknown = said(args);
+        assert!(unknown.contains("unexpected argument '-") && !unknown.contains("tip:"), "{args:?}: {unknown}");
+    }
     // Of another command it may be a value: a task's text, say.
     let to_add = said(&["add", "--compact"]);
     assert!(to_add.contains("use '-- --compact'"), "{to_add}");

@@ -145,21 +145,34 @@ fn exit_if_unknown_command(cmd: &clap::Command, args: &[std::ffi::OsString]) {
 /// An option `rusk` does not have, in the place of the COMMAND: clap's tip is
 /// to write `--` before it, which makes an ID of it, and an ID it cannot be.
 /// As `rusk` is `rusk list`, it may well be one of that command's
-/// (`rusk --todo`, `rusk -c`): then the tip says so.
+/// (`rusk --todo`, `rusk -c`): then the tip says so, unless an ID comes before.
 fn point_to_list(cmd: &clap::Command, args: &[std::ffi::OsString], err: &mut clap::Error) {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
     let Some(ContextValue::String(option)) = err.get(ContextKind::InvalidArg) else {
         return;
     };
-    let mut leading = args.iter().skip(1).map_while(|arg| arg.to_str().filter(|arg| arg.starts_with('-')));
-    if err.kind() != ErrorKind::UnknownArgument || !leading.any(|arg| arg == option) {
+    let leading = args.iter().skip(1).map_while(|arg| arg.to_str());
+    let leading: Vec<&str> =
+        leading.take_while(|arg| arg.starts_with(|c: char| c == '-' || c.is_ascii_digit())).collect();
+    // Written as `--todo=1` or `-co`, it is named alone.
+    let given = |arg: &str| match option.strip_prefix("--") {
+        Some(_) => arg.split('=').next() == Some(option),
+        None => arg.strip_prefix('-').is_some_and(|letters| {
+            !letters.starts_with('-') && letters.contains(option.trim_start_matches('-'))
+        }),
+    };
+    let Some(at) = leading.iter().position(|arg| given(arg)) else {
+        return;
+    };
+    if err.kind() != ErrorKind::UnknownArgument {
         return;
     }
     let is_it = |arg: &clap::Arg| {
         arg.get_long().is_some_and(|long| option.strip_prefix("--") == Some(long))
             || arg.get_short().is_some_and(|short| *option == format!("-{short}"))
     };
-    let of_list = cmd.find_subcommand("list").is_some_and(|list| list.get_arguments().any(is_it));
+    let of_list = leading[..at].iter().all(|arg| arg.starts_with('-'))
+        && cmd.find_subcommand("list").is_some_and(|list| list.get_arguments().any(is_it));
     let tip = of_list.then(|| format!("did you mean `rusk list {option}`?"));
     err.remove(ContextKind::Suggested);
     if let Some(tip) = tip {

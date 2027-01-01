@@ -461,9 +461,11 @@ and sends them to the remote, unless the remote has changed too.
   root can save a user's list without taking it from them.
 - A link that somebody plants in that directory, in place of the temp file or
   the `.backup`, is not written through, and what it points at keeps its mode
-  and owner. Linux has a safe way to do all this in any directory. Elsewhere
-  the mode is kept only in a directory nobody but the login can write to; in
-  another one the new file is for the login alone, and rusk says so.
+  and owner: both are made in a new directory that only the login can write
+  to. So the list keeps its mode on every system. The `.backup` is for the
+  login alone in one case: where others can write to the directory, and the
+  system has no name for an open file (no `/proc/self/fd` and no `/dev/fd`, as
+  on the BSDs).
 - A remote symlink is followed, not replaced. A directory in place of the
   database is named instead of being filled.
 - A `.csv` remote path is written in CSV, and a path ending in `/` means

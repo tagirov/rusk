@@ -288,9 +288,8 @@ Reads and writes the remote file over the system `ssh`: keys, agent and
   home directory; IPv6 goes in brackets (`user@[::1]:/srv/tasks.json`).
 - The remote extension picks the format. SQLite is local only.
 - Writes are atomic (temp + `mv`). The new file has the mode of the one it
-  replaces, and its owner where root saves it in its owner's directory (on
-  a remote that is not Linux, only in a directory of the login's own:
-  [WEB.md](WEB.md#ssh-remote)).
+  replaces, and its owner where root saves it in its owner's directory
+  ([WEB.md](WEB.md#ssh-remote)).
 - The file is loaded and saved per command: on flaky links prefer
   `rusk sync`.
 - There is no lock on the remote side. After an editor or a prompt the file

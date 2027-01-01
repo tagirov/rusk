@@ -7,9 +7,9 @@ use crate::backend::NotBegun;
 use crate::bounded::read_at_most;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `s` as one word for the shell that reads it, whichever it is. A backslash is
 /// put outside of the quotes, as a quote is: between them it is a backslash to
@@ -124,13 +124,13 @@ fn brought_back_too_much(tool: &str, limit: u64, answer: Answer) -> anyhow::Erro
 
 /// The `rusk:` lines of what is left of a stream — the reason a remote
 /// script gives for a failed save, or its warning, which come after
-/// whatever else the remote shell had to say — up to a few of them; the
-/// rest is read and dropped.
-fn remote_says_lines(reader: &mut impl Read) -> Vec<u8> {
+/// whatever else the remote shell had to say — up to a few of them, each
+/// handed to `keep`; the rest is read and dropped.
+fn remote_says_lines(reader: &mut impl Read, mut keep: impl FnMut(&[u8])) {
     // A line longer than this is not one of the script's.
     const LINE_BYTES: usize = 4096;
     const KEPT_BYTES: usize = 16 * 1024;
-    let mut kept = Vec::new();
+    let mut kept = 0;
     let mut line = Vec::new();
     let mut overlong = false;
     let mut chunk = [0u8; 8192];
@@ -141,12 +141,10 @@ fn remote_says_lines(reader: &mut impl Read) -> Vec<u8> {
         };
         for &byte in &chunk[..n] {
             if byte == b'\n' {
-                if !overlong
-                    && line.starts_with(REMOTE_SAYS.as_bytes())
-                    && kept.len() + line.len() < KEPT_BYTES
-                {
-                    kept.extend_from_slice(&line);
-                    kept.push(b'\n');
+                line.push(byte);
+                if !overlong && line.starts_with(REMOTE_SAYS.as_bytes()) && kept + line.len() <= KEPT_BYTES {
+                    kept += line.len();
+                    keep(&line);
                 }
                 line.clear();
                 overlong = false;
@@ -157,13 +155,33 @@ fn remote_says_lines(reader: &mut impl Read) -> Vec<u8> {
             }
         }
     }
-    kept
+}
+
+/// Reads what a tool complains about to its end. The first part is kept, of
+/// the rest only what rusk asked the remote to say; each piece is handed to
+/// `keep` as it comes.
+fn read_complaints(stderr: &mut impl Read, mut keep: impl FnMut(&[u8])) {
+    let mut chunk = [0u8; 8192];
+    let mut first = stderr.by_ref().take(KEPT_STDERR_BYTES);
+    loop {
+        match first.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => keep(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+    remote_says_lines(stderr, keep);
 }
 
 /// What the work itself may take, once it was begun in time: `rusk serve`
 /// waits for its database for so long only (`lock::until`), and whoever
 /// sent it the request gives up this much later.
 pub(crate) const FOR_THE_WORK: Duration = Duration::from_secs(10);
+
+/// How long the pipes of a tool that has ended are waited for. All it said is
+/// in them by then; what it started and left behind may hold them open.
+const AFTER_ITS_END: Duration = Duration::from_secs(1);
 
 /// How long a tool may take that is started now, where there is a deadline
 /// (see `lock::until`). An error once that is past: nobody waits for the
@@ -217,18 +235,18 @@ fn spawn_tool(
 /// The data goes into its stdin from a thread of its own, and its stdout and
 /// stderr are read by one each. Writing from here instead would deadlock
 /// against a tool that fills the pipe back before it has read its input
-/// (`ssh -v` on a database of a few megabytes), and it would also hide the ordinary failure: a tool that dies early — ssh that
-/// cannot connect, a remote shell that cannot create the file — leaves the
-/// write with a broken pipe, and reporting *that* buries the tool's own
-/// words about why it died. So the write error is only worth raising when
-/// the tool itself was happy, or when it is something other than the pipe
-/// closing.
+/// (`ssh -v` on a database of a few megabytes), and it would also hide the
+/// ordinary failure: a tool that dies early — ssh that cannot connect, a
+/// remote shell that cannot create the file — leaves the write with a broken
+/// pipe, and reporting *that* buries the tool's own words about why it died.
+/// So the write error is only worth raising when the tool itself was happy.
 ///
-/// A tool that is stopped is not waited for beyond its own end: what it
-/// started and left behind — the real ssh under a wrapper script, a
-/// `ProxyCommand` — may hold its pipes for a while, and its stderr is of
-/// no use to the error that stops it. So the threads are nobody's to wait
-/// for, and have the data to themselves.
+/// Once the tool has ended, its stdin and stderr are waited for no longer
+/// than [`AFTER_ITS_END`]: what it started and left behind — the real ssh
+/// under a wrapper script, a `ProxyCommand` — may hold them for as long as it
+/// runs. So the threads are nobody's to wait for, have the data to themselves,
+/// and hand over what they have as they go. Its stdout is read to the end, or
+/// to the deadline: short of that, nobody can tell that the answer is whole.
 fn spawn_tool_within(
     mut cmd: Command,
     stdin_data: Option<&[u8]>,
@@ -251,25 +269,27 @@ fn spawn_tool_within(
             anyhow::anyhow!("failed to run {tool}: {e}")
         }
     })?;
-    let mut pipe = child.stdin.take();
+    let until = time.map(|time| Instant::now() + time);
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
 
-    let writer = stdin_data.map(|data| {
-        let mut pipe = pipe.take().expect("stdin piped");
+    let wrote = stdin_data.map(|data| {
+        let mut pipe = child.stdin.take().expect("stdin piped");
         let data = data.to_vec();
-        // Dropping the pipe at the end of the closure is the EOF the
-        // remote `cat` waits for.
-        std::thread::spawn(move || pipe.write_all(&data).and_then(|()| pipe.flush()))
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            let wrote = pipe.write_all(&data).and_then(|()| pipe.flush());
+            // The EOF the remote `cat` waits for.
+            drop(pipe);
+            let _ = tell.send(wrote);
+        });
+        told
     });
-    // What it complains about, as it comes: the first part is kept, of the
-    // rest only what rusk asked the remote to say.
-    let complaints = std::thread::spawn(move || {
-        let (mut kept, more) = read_at_most(&mut stderr, KEPT_STDERR_BYTES).unwrap_or_default();
-        if more {
-            kept.extend(remote_says_lines(&mut stderr));
-        }
-        kept
+    let (complain, complaints) = mpsc::channel();
+    std::thread::spawn(move || {
+        read_complaints(&mut stderr, |kept| {
+            let _ = complain.send(kept.to_vec());
+        });
     });
     let (tell, told) = mpsc::channel();
     std::thread::spawn(move || {
@@ -282,28 +302,38 @@ fn spawn_tool_within(
         drop(stdout);
         let _ = tell.send(read);
     });
-    let read = match time {
-        Some(time) => told.recv_timeout(time),
+    let left = |until: Instant| until.saturating_duration_since(Instant::now());
+    let read = match until {
+        Some(until) => told.recv_timeout(left(until)),
         None => told.recv().map_err(Into::into),
     };
     let too_much = matches!(read, Ok(Ok((_, true))));
-    if too_much || !matches!(read, Ok(Ok(_))) {
+    let ended = match read {
+        Ok(Ok((_, false))) => wait_until(&mut child, until),
+        _ => Ok(None),
+    };
+    if !matches!(ended, Ok(Some(_))) {
         // The rest is not wanted, and neither is the tool: it goes, and
         // with it whatever it was still sending or reading (a tool left to
         // fill a pipe nobody reads would never end).
         let _ = child.kill();
+        let _ = child.wait();
     }
-    let status = child
-        .wait()
-        .with_context(|| format!("failed to wait for {tool}"))?;
     if too_much {
         return Err(brought_back_too_much(tool, limit, answer));
     }
-    let read = read.map_err(|_| TookTooLong { tool: tool.to_string() })?;
+    let took_too_long = || TookTooLong { tool: tool.to_string() };
+    let read = read.map_err(|_| took_too_long())?;
     let (stdout, _) = read.with_context(|| format!("failed to read what {tool} said"))?;
-    let stderr = complaints.join().unwrap_or_default();
-    let wrote = writer.map(|handle| handle.join());
-    match wrote {
+    let status = ended.with_context(|| format!("failed to wait for {tool}"))?.ok_or_else(took_too_long)?;
+
+    let enough = Instant::now() + AFTER_ITS_END;
+    let enough = until.map_or(enough, |until| until.min(enough));
+    let mut stderr = Vec::new();
+    while let Ok(kept) = complaints.recv_timeout(left(enough)) {
+        stderr.extend(kept);
+    }
+    match wrote.map(|told| told.recv_timeout(left(enough))) {
         // Only when the tool itself was happy: one that died has already
         // said why on its stderr, and the write that then hit a closed pipe
         // would bury it.
@@ -312,6 +342,25 @@ fn spawn_tool_within(
         }
         Some(Err(_)) if status.success() => bail!("failed to stream data to {tool}"),
         _ => Ok(Output { status, stdout, stderr }),
+    }
+}
+
+/// How the tool ended; `None` when it has not by `until`.
+fn wait_until(child: &mut Child, until: Option<Instant>) -> std::io::Result<Option<ExitStatus>> {
+    let Some(until) = until else {
+        return child.wait().map(Some);
+    };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(50));
     }
 }
 
@@ -1754,6 +1803,44 @@ mod tests {
         assert_eq!(out.stdout, b"[1] done\n");
     }
 
+    /// A wrapper script may leave something behind that holds the pipes it was
+    /// given. It was waited for until it ended, by a server with a deadline too.
+    #[test]
+    #[cfg(unix)]
+    fn what_a_tool_leaves_behind_is_not_waited_for() {
+        let data = vec![b'x'; 1 << 20];
+        let run = |script: &str, stdin: Option<&[u8]>, time: Option<u64>| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(script);
+            let started = Instant::now();
+            let out = spawn_tool(cmd, stdin, "ssh", Answer::TaskList, time.map(Duration::from_millis));
+            assert!(started.elapsed() < Duration::from_secs(10), "{script}: {:?}", started.elapsed());
+            out
+        };
+        let kill = |pid: &[u8]| {
+            let pid = String::from_utf8_lossy(pid).trim().parse().unwrap();
+            // SAFETY: a `sleep` that the script above has started.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        };
+        // Its stderr, with a deadline and without one: what it said is there.
+        for time in [None, Some(20_000)] {
+            let out = run("sleep 30 >/dev/null & echo said >&2; echo $!", None, time).unwrap();
+            kill(&out.stdout);
+            assert!(out.status.success());
+            assert_eq!(out.stderr, b"said\n");
+        }
+        // Its stdin, which nobody reads to the end.
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let script = format!("sleep 30 <&0 >/dev/null 2>&1 & echo $! > '{}'", pid.display());
+        let error = run(&script, Some(&data), None).unwrap_err();
+        kill(&std::fs::read(&pid).unwrap());
+        assert_eq!(format!("{error:#}"), "failed to stream data to ssh");
+        // And a tool that has nothing more to say, but does not end.
+        let error = run("echo done; exec >&- sleep 30", None, Some(300)).unwrap_err();
+        assert!(error.is::<TookTooLong>(), "{error:#}");
+    }
+
     #[test]
     fn curl_output_is_split_into_status_etag_and_body() {
         let res = parse_http_output(
@@ -1805,6 +1892,27 @@ mod tests {
     fn shell_quoting() {
         assert_eq!(shell_quote("/plain/path"), "'/plain/path'");
         assert_eq!(shell_quote("with'quote"), r"'with'\''quote'");
+        assert_eq!(shell_quote(r"back\slash"), r"'back'\\'slash'");
+    }
+
+    /// Whatever shell the login has on the remote, the script gets each path as
+    /// it is. Two backslashes were one to fish: it was another file, in silence.
+    #[test]
+    #[cfg(unix)]
+    fn every_login_shell_reads_what_was_quoted() {
+        let texts = [
+            r"/two\\back.json", r"ends\", r"dir\/t.json", r"\'", r"it\\'s", "it's", r"\n\t", r"\\\\", "'", "''", "",
+            "a  b ", "$HOME `id` $(id)", "*?[a-z]{1,2}~", "\"#;&|<>()", "-n", "%s %%", "список 日本",
+        ];
+        let more = ["fish", "tcsh", "csh", "yash"];
+        let more = more.into_iter().filter(|shell| run_in(shell, "exit 0").is_ok_and(|o| o.status.success()));
+        for shell in shells().into_iter().chain(more) {
+            for text in texts {
+                let line = format!("sh -c 'printf %s \"$1\"' rusk {}", shell_quote(text));
+                let out = run_in(shell, &line).unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), text, "{shell}: {line}");
+            }
+        }
     }
 
     /// SECURITY.md L1: a tool that brings back more than the limit is
@@ -1894,27 +2002,6 @@ mod tests {
         let out = spawn_tool_within(cmd, None, "sh", Answer::TaskList, 4096, None).unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, b"answer\n");
-        assert_eq!(shell_quote(r"back\slash"), r"'back'\\'slash'");
-    }
-
-    /// Whatever shell the login has on the remote, the script gets each path as
-    /// it is. Two backslashes were one to fish: it was another file, in silence.
-    #[test]
-    #[cfg(unix)]
-    fn every_login_shell_reads_what_was_quoted() {
-        let texts = [
-            r"/two\\back.json", r"ends\", r"dir\/t.json", r"\'", r"it\\'s", "it's", r"\n\t", r"\\\\", "'", "''", "",
-            "a  b ", "$HOME `id` $(id)", "*?[a-z]{1,2}~", "\"#;&|<>()", "-n", "%s %%", "список 日本",
-        ];
-        let more = ["fish", "tcsh", "csh", "yash"];
-        let more = more.into_iter().filter(|shell| run_in(shell, "exit 0").is_ok_and(|o| o.status.success()));
-        for shell in shells().into_iter().chain(more) {
-            for text in texts {
-                let line = format!("sh -c 'printf %s \"$1\"' rusk {}", shell_quote(text));
-                let out = run_in(shell, &line).unwrap();
-                assert_eq!(String::from_utf8_lossy(&out.stdout), text, "{shell}: {line}");
-            }
-        }
         let kept = b"rusk: the reason\nrusk: and a warning\n";
         assert_eq!(out.stderr.len() as u64, KEPT_STDERR_BYTES + kept.len() as u64);
         assert!(out.stderr.starts_with(b"complaint\n"));
@@ -1937,7 +2024,8 @@ mod tests {
         for i in 0..2000 {
             noise.extend_from_slice(format!("rusk: line {i}\n").as_bytes());
         }
-        let lines = remote_says_lines(&mut noise.as_slice());
+        let mut lines = Vec::new();
+        remote_says_lines(&mut noise.as_slice(), |line| lines.extend_from_slice(line));
         assert!(lines.starts_with(b"rusk: line 0\n"));
         assert!(lines.len() <= 16 * 1024, "{}", lines.len());
     }
